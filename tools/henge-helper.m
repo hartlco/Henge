@@ -108,11 +108,12 @@ static NSDictionary<NSString *, NSData *> *parseItems(NSData *items) {
 @property(strong) NSDictionary *status;
 @property(strong) NSDate *statusAt, *syncedAt;
 @property NSInteger lastChange;
-@property BOOL audioSaving, audioKnown, busy;
+@property BOOL audioSaving, audioKnown, quietOn, quietKnown, busy;
 @property NSString *alertedHeat;
 @end
 
 static NSString *const SyncKey = @"SyncClipboard";
+static NSString *const QuietOfferedKey = @"QuietMacOffered";
 
 @implementation Helper
 
@@ -132,7 +133,9 @@ static NSString *const SyncKey = @"SyncClipboard";
     [NSTimer scheduledTimerWithTimeInterval:60 repeats:YES block:^(NSTimer *t) { (void)t; [self checkForUpdate]; }];
     [self keepMounted];
     [self refreshAudio];
+    [self refreshQuiet];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self checkForUpdate]; });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self offerQuietOnce]; });
 }
 
 // ---- status ----
@@ -257,6 +260,9 @@ static NSMenuItem *info(NSString *title) {
     NSMenuItem *audio = [self action:@"Audio Power Saving" selector:@selector(toggleAudio:) on:self.audioSaving];
     audio.enabled = !self.busy && self.audioKnown;
     [menu addItem:audio];
+    NSMenuItem *quiet = [self action:@"Quiet Mac" selector:@selector(toggleQuiet:) on:self.quietOn];
+    quiet.enabled = !self.busy && self.quietKnown;
+    [menu addItem:quiet];
     [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *pause = [self action:@"Pause Mac…" selector:@selector(pauseMac:) on:NO];
     pause.enabled = self.connected;
@@ -273,6 +279,7 @@ static NSMenuItem *info(NSString *title) {
     [menu addItem:info(@"Henge Helper " HENGE_HELPER_VERSION)];
     [menu addItem:[[NSMenuItem alloc] initWithTitle:@"Quit Henge Helper" action:@selector(terminate:) keyEquivalent:@""]];
     [self refreshAudio];
+    [self refreshQuiet];
 }
 
 // ---- pausing ----
@@ -514,22 +521,16 @@ static NSString *const AudioTool = @"f=$(mktemp) || exit 1; curl --noproxy '*' -
     });
 }
 
-- (void)toggleAudio:(id)sender {
-    (void)sender;
-    BOOL on = self.audioSaving;
-    NSString *text = on ? @"Sequoia's smart audio routing comes back as it was. macOS asks for your password, and the change takes effect when the Mac restarts."
-                        : @"Sequoia's smart audio routing keeps the emulated CPUs busy. macOS asks for your password, and the change takes effect when the Mac restarts.";
-    if ([self alert:on ? @"Turn off Audio Power Saving?" : @"Turn on Audio Power Saving?" text:text buttons:@[ on ? @"Turn Off" : @"Turn On", @"Cancel" ]] !=
-        NSAlertFirstButtonReturn)
-        return;
-    NSString *command = [NSString stringWithFormat:AudioTool, on ? @"restore" : @"apply"];
-    NSString *escaped = [[command stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"] stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
-    NSString *script = [NSString stringWithFormat:@"do shell script \"%@\" with prompt \"Henge Helper wants to change how Sequoia routes audio.\" with administrator privileges", escaped];
+// A shell command as root, after macOS asks for the Mac's password (prompt says why). done gets whether it ran and
+// worked, and whether the password prompt was cancelled. The command reaches osascript as an argument, so it needs no
+// quoting for AppleScript.
+- (void)asAdmin:(NSString *)command prompt:(NSString *)prompt done:(void (^)(BOOL ok, BOOL cancelled))done {
     self.busy = YES;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSTask *task = [NSTask new];
         task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
-        task.arguments = @[ @"-e", script ];
+        task.arguments = @[ @"-e", @"on run argv", @"-e", @"do shell script (item 1 of argv) with prompt (item 2 of argv) with administrator privileges",
+                            @"-e", @"end run", command, prompt ];
         NSPipe *err = [NSPipe pipe];
         task.standardOutput = NSFileHandle.fileHandleWithNullDevice;
         task.standardError = err;
@@ -543,12 +544,99 @@ static NSString *const AudioTool = @"f=$(mktemp) || exit 1; curl --noproxy '*' -
         BOOL cancelled = [why containsString:@"-128"]; // the password prompt's Cancel
         dispatch_async(dispatch_get_main_queue(), ^{
             self.busy = NO;
-            [self refreshAudio];
-            if (ok) [self alert:@"Restart the Mac to finish" text:@"Sequoia reads this setting when it starts." buttons:@[ @"OK" ]];
-            else if (!cancelled)
-                [self alert:@"Audio Power Saving was not changed" text:@"Henge did not answer, or the change failed. Try again in a moment." buttons:@[ @"OK" ]];
+            done(ok, cancelled);
         });
     });
+}
+
+- (void)toggleAudio:(id)sender {
+    (void)sender;
+    BOOL on = self.audioSaving;
+    NSString *text = on ? @"Sequoia's smart audio routing comes back as it was. macOS asks for your password, and the change takes effect when the Mac restarts."
+                        : @"Sequoia's smart audio routing keeps the emulated CPUs busy. macOS asks for your password, and the change takes effect when the Mac restarts.";
+    if ([self alert:on ? @"Turn off Audio Power Saving?" : @"Turn on Audio Power Saving?" text:text buttons:@[ on ? @"Turn Off" : @"Turn On", @"Cancel" ]] !=
+        NSAlertFirstButtonReturn)
+        return;
+    NSString *command = [NSString stringWithFormat:AudioTool, on ? @"restore" : @"apply"];
+    [self asAdmin:command prompt:@"Henge Helper wants to change how Sequoia routes audio." done:^(BOOL ok, BOOL cancelled) {
+        [self refreshAudio];
+        if (ok) [self alert:@"Restart the Mac to finish" text:@"Sequoia reads this setting when it starts." buttons:@[ @"OK" ]];
+        else if (!cancelled)
+            [self alert:@"Audio Power Saving was not changed" text:@"Henge did not answer, or the change failed. Try again in a moment." buttons:@[ @"OK" ]];
+    }];
+}
+
+// Quiet Mac (tools/guest-quiet-mac.sh, in this app's Resources): no automatic macOS or App Store updates. Reading it
+// needs no password.
+- (NSString *)quietTool { return [NSBundle.mainBundle pathForResource:@"quiet-mac" ofType:@"sh"]; }
+
+- (void)refreshQuiet {
+    NSString *tool = self.quietTool;
+    if (!tool) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSTask *task = [NSTask new];
+        task.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
+        task.arguments = @[ tool, @"status" ];
+        NSPipe *out = [NSPipe pipe];
+        task.standardOutput = out;
+        task.standardError = NSFileHandle.fileHandleWithNullDevice;
+        task.standardInput = NSFileHandle.fileHandleWithNullDevice;
+        NSString *text = nil;
+        if ([task launchAndReturnError:NULL]) {
+            text = [[NSString alloc] initWithData:[out.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding];
+            [task waitUntilExit];
+            if (task.terminationStatus != 0) text = nil;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.quietKnown = text != nil;
+            self.quietOn = [text containsString:@"Quiet Mac: on"];
+        });
+    });
+}
+
+static NSString *const QuietText = @"macOS downloads updates by itself, whole new versions of macOS among them (13 GB and more), and "
+                                   @"unpacking them keeps the emulated CPUs busy for a long time, at a cost in the iPad's battery and storage. A "
+                                   @"new macOS may also not run on this version of Henge.\n\nQuiet Mac turns off automatic update downloads and "
+                                   @"installs, App Store ones too. You can still update from System Settings. macOS asks for your password.";
+
+- (void)setQuiet:(BOOL)on {
+    NSString *tool = self.quietTool;
+    if (!tool) return;
+    NSString *command = [NSString stringWithFormat:@"/bin/sh '%@' %@", [tool stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"],
+                                                   on ? @"apply" : @"restore"];
+    [self asAdmin:command prompt:on ? @"Henge Helper wants to turn off automatic updates." : @"Henge Helper wants to turn automatic updates back on."
+             done:^(BOOL ok, BOOL cancelled) {
+                 [self refreshQuiet];
+                 if (ok && on)
+                     [self alert:@"Quiet Mac is on"
+                            text:@"A download that is already under way stops when the Mac restarts, and macOS deletes what it had. macOS may still say "
+                                 @"an update is available."
+                         buttons:@[ @"OK" ]];
+                 else if (!ok && !cancelled)
+                     [self alert:@"Quiet Mac was not changed" text:@"The change failed. Try again in a moment." buttons:@[ @"OK" ]];
+             }];
+}
+
+- (void)toggleQuiet:(id)sender {
+    (void)sender;
+    [NSUserDefaults.standardUserDefaults setBool:YES forKey:QuietOfferedKey];
+    BOOL on = self.quietOn;
+    NSString *text = on ? @"Automatic update downloads and installs, App Store ones too, go back to how they were before. macOS asks "
+                          @"for your password."
+                        : QuietText;
+    if ([self alert:on ? @"Turn off Quiet Mac?" : @"Turn on Quiet Mac?" text:text buttons:@[ on ? @"Turn Off" : @"Turn On", @"Cancel" ]] !=
+        NSAlertFirstButtonReturn)
+        return;
+    [self setQuiet:!on];
+}
+
+// Once per Mac account, while Quiet Mac is off: most Macs on Henge are downloading something they will never install.
+- (void)offerQuietOnce {
+    if (!self.quietKnown || self.quietOn || self.busy || [NSUserDefaults.standardUserDefaults boolForKey:QuietOfferedKey]) return;
+    [NSUserDefaults.standardUserDefaults setBool:YES forKey:QuietOfferedKey];
+    if ([self alert:@"Turn on Quiet Mac?" text:[QuietText stringByAppendingString:@" You can change this later in the Henge Helper menu."]
+            buttons:@[ @"Turn On", @"Not Now" ]] == NSAlertFirstButtonReturn)
+        [self setQuiet:YES];
 }
 
 // ---- updating itself ----
