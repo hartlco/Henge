@@ -101,6 +101,11 @@ static NSDictionary<NSString *, NSData *> *parseItems(NSData *items) {
     return out;
 }
 
+// MB as the menu shows it.
+static NSString *sizeText(NSInteger mb) {
+    return mb >= 1024 ? [NSString stringWithFormat:@"%.1f GB", mb / 1024.0] : [NSString stringWithFormat:@"%ld MB", (long)mb];
+}
+
 // ---- the app ----
 
 @interface Helper : NSObject <NSApplicationDelegate, NSMenuDelegate>
@@ -109,6 +114,8 @@ static NSDictionary<NSString *, NSData *> *parseItems(NSData *items) {
 @property(strong) NSDate *statusAt, *syncedAt;
 @property NSInteger lastChange;
 @property BOOL audioSaving, audioKnown, quietOn, quietKnown, busy;
+@property NSInteger downloadedMB; /* macOS updates downloaded and kept, -1 unknown */
+@property(weak) NSMenuItem *quietItem, *removeItem; /* in the open menu, updated when their state comes in */
 @property NSString *alertedHeat;
 @end
 
@@ -120,6 +127,7 @@ static NSString *const QuietOfferedKey = @"QuietMacOffered";
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
     [NSUserDefaults.standardUserDefaults registerDefaults:@{SyncKey : @YES}];
+    self.downloadedMB = -1;
     self.lastChange = NSPasteboard.generalPasteboard.changeCount;
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     self.item.menu = [NSMenu new];
@@ -263,6 +271,13 @@ static NSMenuItem *info(NSString *title) {
     NSMenuItem *quiet = [self action:@"Quiet Mac" selector:@selector(toggleQuiet:) on:self.quietOn];
     quiet.enabled = !self.busy && self.quietKnown;
     [menu addItem:quiet];
+    NSString *removeTitle = self.downloadedMB > 0 ? [NSString stringWithFormat:@"Remove Downloaded Updates (%@)…", sizeText(self.downloadedMB)]
+                                                  : @"Remove Downloaded Updates…";
+    NSMenuItem *remove = [self action:removeTitle selector:@selector(removeUpdates:) on:NO];
+    remove.enabled = !self.busy && self.downloadedMB > 0;
+    [menu addItem:remove];
+    self.quietItem = quiet;
+    self.removeItem = remove;
     [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *pause = [self action:@"Pause Mac…" selector:@selector(pauseMac:) on:NO];
     pause.enabled = self.connected;
@@ -570,26 +585,38 @@ static NSString *const AudioTool = @"f=$(mktemp) || exit 1; curl --noproxy '*' -
 // needs no password.
 - (NSString *)quietTool { return [NSBundle.mainBundle pathForResource:@"quiet-mac" ofType:@"sh"]; }
 
+// The tool's output for one action as this user, or nil.
+static NSString *quietOutput(NSString *tool, NSString *action) {
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
+    task.arguments = @[ tool, action ];
+    NSPipe *out = [NSPipe pipe];
+    task.standardOutput = out;
+    task.standardError = NSFileHandle.fileHandleWithNullDevice;
+    task.standardInput = NSFileHandle.fileHandleWithNullDevice;
+    if (![task launchAndReturnError:NULL]) return nil;
+    NSString *text = [[NSString alloc] initWithData:[out.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding];
+    [task waitUntilExit];
+    return task.terminationStatus == 0 ? text : nil;
+}
+
 - (void)refreshQuiet {
     NSString *tool = self.quietTool;
     if (!tool) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSTask *task = [NSTask new];
-        task.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
-        task.arguments = @[ tool, @"status" ];
-        NSPipe *out = [NSPipe pipe];
-        task.standardOutput = out;
-        task.standardError = NSFileHandle.fileHandleWithNullDevice;
-        task.standardInput = NSFileHandle.fileHandleWithNullDevice;
-        NSString *text = nil;
-        if ([task launchAndReturnError:NULL]) {
-            text = [[NSString alloc] initWithData:[out.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding];
-            [task waitUntilExit];
-            if (task.terminationStatus != 0) text = nil;
-        }
+        NSString *status = quietOutput(tool, @"status"), *downloads = quietOutput(tool, @"downloads");
+        NSInteger mb = -1;
+        NSScanner *scan = downloads ? [NSScanner scannerWithString:downloads] : nil;
+        if (scan && [scan scanString:@"Downloaded updates:" intoString:NULL] && ![scan scanInteger:&mb]) mb = -1;
         dispatch_async(dispatch_get_main_queue(), ^{
-            self.quietKnown = text != nil;
-            self.quietOn = [text containsString:@"Quiet Mac: on"];
+            self.quietKnown = status != nil;
+            self.quietOn = [status containsString:@"Quiet Mac: on"];
+            self.downloadedMB = mb;
+            // The menu may be open: measuring takes a moment (du over the downloads).
+            self.quietItem.state = self.quietOn ? NSControlStateValueOn : NSControlStateValueOff;
+            self.quietItem.enabled = !self.busy && self.quietKnown;
+            self.removeItem.title = mb > 0 ? [NSString stringWithFormat:@"Remove Downloaded Updates (%@)…", sizeText(mb)] : @"Remove Downloaded Updates…";
+            self.removeItem.enabled = !self.busy && mb > 0;
         });
     });
 }
@@ -628,6 +655,25 @@ static NSString *const QuietText = @"macOS downloads updates by itself, whole ne
         NSAlertFirstButtonReturn)
         return;
     [self setQuiet:!on];
+}
+
+// macOS keeps updates it downloaded until they are installed, where not even root may delete them; it deletes them
+// itself when it restarts with automatic downloads off (tools/guest-quiet-mac.sh, remove-updates).
+- (void)removeUpdates:(id)sender {
+    (void)sender;
+    NSString *tool = self.quietTool;
+    if (!tool) return;
+    NSString *text = [NSString stringWithFormat:@"macOS keeps %@ of updates it downloaded until they are installed. Henge Helper turns on Quiet Mac "
+                                                @"and restarts the Mac; macOS deletes the downloads as it restarts, and the space goes back to your "
+                                                @"iPad. Save your work first. You can still update from System Settings. macOS asks for your password.",
+                                                self.downloadedMB > 0 ? sizeText(self.downloadedMB) : @"the space"];
+    if ([self alert:@"Remove downloaded updates?" text:text buttons:@[ @"Remove and Restart", @"Cancel" ]] != NSAlertFirstButtonReturn) return;
+    [NSUserDefaults.standardUserDefaults setBool:YES forKey:QuietOfferedKey];
+    NSString *command = [NSString stringWithFormat:@"/bin/sh '%@' remove-updates", [tool stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]];
+    [self asAdmin:command prompt:@"Henge Helper wants to remove downloaded macOS updates and restart the Mac." done:^(BOOL ok, BOOL cancelled) {
+        [self refreshQuiet];
+        if (!ok && !cancelled) [self alert:@"Nothing was changed" text:@"The change failed. Try again in a moment." buttons:@[ @"OK" ]];
+    }];
 }
 
 // Once per Mac account, while Quiet Mac is off: most Macs on Henge are downloading something they will never install.
