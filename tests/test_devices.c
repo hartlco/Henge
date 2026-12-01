@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -429,7 +430,11 @@ static void test_virtio_blk(HvDisk *aux) {
         check("Apple vendor data says: not inline-encrypted", found, 1);
     }
     uint64_t bar = VMAPPLE_PCIE_MMIO + 0x100000;
-    uint64_t ring = setup_virtio(slot, bar, VMAPPLE_MEM + 0x100000);
+    uint64_t ring = setup_virtio_features(slot, bar, VMAPPLE_MEM + 0x100000, 1u << 13); /* the driver takes DISCARD */
+    wr32(bar + 0x00, 0);
+    check("blk offers DISCARD", rd32(bar + 0x04) >> 13 & 1, 1);
+    check("blk max_discard_sectors", rd32(bar + 0x2000 + 36), 1u << 22);
+    check("blk max_discard_seg", rd32(bar + 0x2000 + 40), 64);
     check("blk capacity", rd32(bar + 0x2000), (uint32_t)(aux->size / 512));
     check("apple type in max_secure_erase_sectors", rd32(bar + 0x2000 + 60), HV_VBLK_AUX);
 
@@ -527,6 +532,51 @@ static void test_virtio_blk(HvDisk *aux) {
     uint8_t actual[1024];
     check("read scattered write back", hv_disk_read(aux, 12 * 512, actual, sizeof actual), 0);
     check("scattered write data", memcmp(actual, want, sizeof actual), 0);
+
+    /* Discard: sectors 40-119 lie on whole 4 KB blocks of the file (the 16 KB header shifts them by 32 sectors), so they
+       are deallocated and read as zeros; 130-132 do not fill a block and keep their data, as do the neighbours. */
+    static uint8_t pattern[128 * 512], got[128 * 512];
+    for (size_t i = 0; i < sizeof pattern; i++) pattern[i] = (uint8_t)(i * 13 + 1);
+    hv_disk_write(aux, 32 * 512, pattern, sizeof pattern);
+    hv_disk_flush(aux);
+    struct stat before, after;
+    fstat(aux->fd, &before);
+    uint64_t extents = data + 0x20000;
+    typedef struct { uint64_t sector; uint32_t sectors, flags; } Extent;
+    Extent x[2] = {{40, 80, 0}, {130, 3, 0}};
+    memcpy(ram(extents), x, sizeof x);
+    h[0] = 11, h[2] = 0;
+    memcpy(ram(hdr), h, sizeof h);
+    put_desc(ring, 0, hdr, 16, 1, 1);
+    put_desc(ring, 1, extents, sizeof x, 1, 2);
+    put_desc(ring, 2, status, 1, 2, 0);
+    ram(status)[0] = 0xff;
+    offer(ring, 0);
+    wr16(bar + 0x3000, 0);
+    hv_virtio_blk_drain(board.aux_blk);
+    check("discard status", ram(status)[0], 0);
+    fstat(aux->fd, &after);
+    check("discard gave the whole blocks back to the file system", (uint64_t)(before.st_blocks - after.st_blocks), 80);
+    check("discard counted", aux->discarded, 80 * 512);
+    hv_disk_read(aux, 32 * 512, got, sizeof got);
+    static const uint8_t zeros[80 * 512];
+    check("discarded sectors read as zeros", memcmp(got + 8 * 512, zeros, sizeof zeros), 0);
+    check("sectors before the discard kept", memcmp(got, pattern, 8 * 512), 0);
+    check("sectors after the discard kept", memcmp(got + 88 * 512, pattern + 88 * 512, 40 * 512), 0);
+    /* Malformed: a flag (write-zeroes' unmap), and an extent past the end. */
+    x[0] = (Extent){40, 8, 1};
+    memcpy(ram(extents), x, 16);
+    put_desc(ring, 1, extents, 16, 1, 2);
+    offer(ring, 0);
+    wr16(bar + 0x3000, 0);
+    hv_virtio_blk_drain(board.aux_blk);
+    check("discard with flags UNSUPP", ram(status)[0], 2);
+    x[0] = (Extent){aux->size / 512, 8, 0};
+    memcpy(ram(extents), x, 16);
+    offer(ring, 0);
+    wr16(bar + 0x3000, 0);
+    hv_virtio_blk_drain(board.aux_blk);
+    check("discard past the end IOERR", ram(status)[0], 1);
     rd8(bar + 0x1000);
 }
 

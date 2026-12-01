@@ -12,6 +12,8 @@
 
 int hv_disk_open(HvDisk *d, const char *path, uint64_t offset, int readonly) {
     d->wfd = -1;
+    d->no_punch = 0;
+    d->discarded = 0;
     d->fd = open(path, readonly ? O_RDONLY : O_RDWR);
     if (d->fd < 0) return -1;
     struct stat st;
@@ -97,6 +99,25 @@ int hv_disk_write(HvDisk *d, uint64_t off, const void *buf, uint64_t len) {
         off += (uint64_t)n;
         len -= (uint64_t)n;
     }
+    return 0;
+}
+
+int hv_disk_discard(HvDisk *d, uint64_t off, uint64_t len) {
+    if (d->readonly || off > d->size || len > d->size - off) return -1;
+    if (d->no_punch || !len) return 0;
+#ifdef F_PUNCHHOLE
+    const uint64_t block = 4096; /* APFS on macOS and iOS; F_PUNCHHOLE wants whole blocks */
+    uint64_t start = (d->offset + off + block - 1) / block * block, end = (d->offset + off + len) / block * block;
+    if (end <= start) return 0;
+    fpunchhole_t hole = {.fp_offset = (off_t)start, .fp_length = (off_t)(end - start)};
+    int r;
+    do r = fcntl(d->fd, F_PUNCHHOLE, &hole);
+    while (r == -1 && errno == EINTR);
+    if (r == 0) __atomic_fetch_add(&d->discarded, end - start, __ATOMIC_RELAXED);
+    else if (errno == ENOTSUP || errno == EINVAL || errno == ENOTTY) d->no_punch = 1;
+#else
+    d->no_punch = 1;
+#endif
     return 0;
 }
 

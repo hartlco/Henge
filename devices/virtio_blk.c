@@ -10,16 +10,25 @@
 #define F_RO (1ull << 5)
 #define F_BLK_SIZE (1ull << 6)
 #define F_FLUSH (1ull << 9)
+#define F_DISCARD (1ull << 13)
 
 #define T_IN 0
 #define T_OUT 1
 #define T_FLUSH 4
 #define T_GET_ID 8
+#define T_DISCARD 11
 #define T_APPLE_BARRIER 0x10000
 
 #define S_OK 0
 #define S_IOERR 1
 #define S_UNSUPP 2
+
+/* Discard (TRIM): Apple's driver (AppleVirtIOBlockStorageDevice::doUnmapExtents) sends type 11 with 16-byte extents
+   when the device offers F_DISCARD, reading max_discard_sectors and max_discard_seg from the config. The space goes back
+   to the host (hv_disk_discard), so files deleted in macOS stop taking the iPad's storage. HV_DISCARD=0: not offered. */
+#define DISCARD_MAX_SECTORS (1u << 22) /* 2 GB per extent */
+#define DISCARD_MAX_SEG 64
+#define DISCARD_ALIGN_SECTORS 8 /* 4 KB, a host block */
 
 /* The Mac normally places the header in its own descriptor, ahead of the data buffers. */
 static ssize_t scatter_io(HvVirtioBlk *b, const HvVirtqElem *e, int writable, uint32_t off, uint64_t disk_off, uint32_t len) {
@@ -121,6 +130,28 @@ static int handle(HvVirtioBlk *b, HvVirtqElem *e, uint32_t *written) {
     }
     case T_APPLE_BARRIER: /* a no-op here, as in QEMU: requests complete in order */
         break;
+    case T_DISCARD: {
+        uint32_t rlen = readable(e), n = rlen >= sizeof hdr ? (rlen - (uint32_t)sizeof hdr) / 16 : 0;
+        if (!(v->driver_features & F_DISCARD) || rlen < sizeof hdr || (rlen - sizeof hdr) % 16 || n == 0 || n > DISCARD_MAX_SEG) {
+            status = S_UNSUPP;
+            break;
+        }
+        for (uint32_t i = 0; i < n && status == S_OK; i++) {
+            struct { uint64_t sector; uint32_t sectors, flags; } x;
+            if (hv_virtq_read(v, e, (uint32_t)sizeof hdr + i * 16, &x, 16) != 16) status = S_IOERR;
+            else if (x.flags) status = S_UNSUPP; /* the unmap flag belongs to write-zeroes, not offered */
+            else if (x.sectors > DISCARD_MAX_SECTORS || x.sector > UINT64_MAX / 512 ||
+                     hv_disk_discard(b->disk, x.sector * 512, (uint64_t)x.sectors * 512) != 0)
+                status = S_IOERR;
+        }
+        uint64_t step = __atomic_load_n(&b->disk->discarded, __ATOMIC_RELAXED) >> 28, seen = __atomic_load_n(&b->discard_logged, __ATOMIC_RELAXED);
+        if (step > seen && __atomic_compare_exchange_n(&b->discard_logged, &seen, step, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            fprintf(stderr, "virtio-blk %s: %llu MB given back to the host's storage (discards)\n", b->disk->offset ? "aux" : "root",
+                    (unsigned long long)(b->disk->discarded >> 20));
+        if (b->disk->no_punch && !__atomic_exchange_n(&b->discard_unsupported, 1, __ATOMIC_RELAXED))
+            fprintf(stderr, "virtio-blk %s: the host's file system cannot give space back; discards are ignored\n", b->disk->offset ? "aux" : "root");
+        break;
+    }
     default:
         status = S_UNSUPP;
         break;
@@ -301,7 +332,8 @@ HvVirtioBlk *hv_virtio_blk_create(HvMachine *m, HvPcie *bus, HvDisk *disk, int a
     HvVirtioBlk *b = calloc(1, sizeof *b);
     if (!b) return NULL;
     HvVirtio *v = &b->vio;
-    hv_virtio_init(v, m, 2, 0x010000, 1, F_SEG_MAX | F_BLK_SIZE | F_FLUSH | (disk->readonly ? F_RO : 0));
+    int discard = !disk->readonly && !(getenv("HV_DISCARD") && !atoi(getenv("HV_DISCARD")));
+    hv_virtio_init(v, m, 2, 0x010000, 1, F_SEG_MAX | F_BLK_SIZE | F_FLUSH | (disk->readonly ? F_RO : 0) | (discard ? F_DISCARD : 0));
     v->dev = b;
     v->notify = notify;
     b->disk = disk;
@@ -331,6 +363,12 @@ HvVirtioBlk *hv_virtio_blk_create(HvMachine *m, HvPcie *bus, HvDisk *disk, int a
     memcpy(v->config + 12, &seg_max, 4);
     memcpy(v->config + 20, &blk_size, 4);
     memcpy(v->config + 34, &num_queues, 2);
+    if (discard) {
+        uint32_t max_sectors = DISCARD_MAX_SECTORS, max_seg = DISCARD_MAX_SEG, align = DISCARD_ALIGN_SECTORS;
+        memcpy(v->config + 36, &max_sectors, 4);
+        memcpy(v->config + 40, &max_seg, 4);
+        memcpy(v->config + 44, &align, 4);
+    }
     memcpy(v->config + 60, &apple_type, 4);
     v->config_len = 96;
     if (apple_variant) {
