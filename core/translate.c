@@ -328,10 +328,20 @@ static void put_xjump(Emit *e, uint64_t target, int check) {
         put_ijc_jump(e, 1);
         return;
     }
-    if (!(e->n & 1)) put(e, 0xd503201f); /* nop: the data after the br starts 8-byte aligned */
-    put(e, 0x10000007u | 3u << 5);       /* adr x7, data */
-    put(e, LDR_X(15, 28, HV_CPU_XJUMP_THUNK));
-    put(e, BR_X(15));
+    if (hv_xjump_call) { /* HV_XJUMP_CALL: call the lookup, branch from here (hv_xjump_call_thunk) */
+        put(e, STR_X(30, 28, HV_CPU_X(30)));     /* the guest's x30: the BLR takes the register */
+        if (!(e->n & 1)) put(e, 0xd503201f);     /* nop: the data after the br starts 8-byte aligned */
+        put(e, 0x10000007u | 5u << 5);           /* adr x7, data */
+        put(e, LDR_X(15, 28, HV_CPU_XJUMP_THUNK));
+        put(e, BLR_X(15));                       /* a hit comes back with x6 = the block */
+        put(e, LDR_X(30, 28, HV_CPU_X(30)));
+        put(e, BR_X(6));
+    } else {
+        if (!(e->n & 1)) put(e, 0xd503201f); /* nop: the data after the br starts 8-byte aligned */
+        put(e, 0x10000007u | 3u << 5);       /* adr x7, data */
+        put(e, LDR_X(15, 28, HV_CPU_XJUMP_THUNK));
+        put(e, BR_X(15));
+    }
     put(e, (e->flags & 0x7fffffffu) | (check ? 1u << 31 : 0));
     put(e, 0);
     put(e, (uint32_t)target);

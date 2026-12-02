@@ -20,10 +20,12 @@ extern void hv_helper_thunk(void);
 extern void hv_chain_thunk(void);
 extern void hv_ijc_thunk(void);
 extern void hv_xjump_thunk(void);
+extern void hv_xjump_call_thunk(void);
 
 static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
+int hv_xjump_call;
 static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL"};
 
 static void knobs_init(void) {
@@ -38,6 +40,8 @@ static void knobs_init(void) {
     if (!getenv("HV_DNS_PROXY")) hv_knob[HV_K_DNSPROXY] = 1;
     if (!getenv("HV_RANGE_DROP")) hv_knob[HV_K_RANGEDROP] = 256;
     if (!getenv("HV_SYNC_WAIT")) hv_knob[HV_K_SYNCWAIT] = 1;
+    hv_xjump_call = getenv("HV_XJUMP_CALL") ? atoi(getenv("HV_XJUMP_CALL")) != 0 : 1;
+    if (!hv_xjump_call) fprintf(stderr, "hengevm: HV_XJUMP_CALL=0: cross-page jumps share one branch\n");
 }
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {
@@ -1052,7 +1056,7 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->helper_thunk = (uint64_t)hv_helper_thunk;
     cpu->chain_thunk = (uint64_t)hv_chain_thunk;
     cpu->ijc_thunk = (uint64_t)hv_ijc_thunk;
-    cpu->xjump_thunk = (uint64_t)hv_xjump_thunk;
+    cpu->xjump_thunk = (uint64_t)(hv_xjump_call ? hv_xjump_call_thunk : hv_xjump_thunk);
     cpu->el = 1;
     cpu->spsel = 1;
     cpu->daif = HV_PSTATE_DAIF;

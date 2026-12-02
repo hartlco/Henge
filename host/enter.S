@@ -45,6 +45,7 @@
     .globl _hv_chain_thunk
     .globl _hv_ijc_thunk
     .globl _hv_xjump_thunk
+    .globl _hv_xjump_call_thunk
     .globl _hv_fp_enter
     .globl _hv_fp_leave
 
@@ -417,6 +418,86 @@ _hv_xjump_thunk:
     isb                           // as in hv_ijc_thunk
     br x6
 3:  stp x0, x1, [x28]             // leave with pc = the target (and the guest's x30: hv_exit saves it)
+    ldr x0, [x7, #8]
+    str x0, [x28, #CPU_PC]
+    str xzr, [x28, #CPU_MISS_SITE]
+    ldr x1, [x28, #CPU_EXIT]
+    br x1
+
+// hv_xjump_call_thunk (HV_XJUMP_CALL): hv_xjump_thunk for sites that call it (BLR) with the guest's x30 already
+// stored. A hit returns with x6 = the block, and the site's own BR goes there: one branch per site for the CPU's
+// predictor instead of this one for all of them, and the BLR/RET pair leaves its return stack as it was. A miss and
+// an exit work as in hv_xjump_thunk, with the guest's x30 read back from the HvCpu.
+_hv_xjump_call_thunk:
+    ldr w15, [x7]
+    tbz w15, #31, 2f
+    ldr w6, [x28, #CPU_EXIT_REQ]
+    cbnz w6, 4f
+2:  str x7, [x28, #CPU_REFILL_RET]
+    and x6, x15, #1
+    add x6, x28, x6, lsl #3
+    ldr x6, [x6, #CPU_IJC_SALT]
+    and x15, x15, #15
+    add x15, x28, x15, lsl #3
+    ldr x15, [x15, #CPU_IJC_TAB]  // this flags value's table
+    ldr x7, [x7, #8]
+    eor x7, x7, x6                // the tag
+    eor x6, x7, x7, lsr #16
+    eor x6, x6, x7, lsr #46
+    ubfx x6, x6, #2, #(IJC_BITS - 1)
+    add x6, x15, x6, lsl #5       // the set: two entries
+    ldr x15, [x6]
+    eor x15, x15, x7
+    cbnz x15, 6f
+    ldr x6, [x6, #8]
+    ret                           // to the site, which branches to x6
+6:  ldr x15, [x6, #16]
+    eor x15, x15, x7
+    cbnz x15, 1f
+    ldr x6, [x6, #24]
+    ret
+1:  // a miss: as hv_ijc_thunk, then leave if the block is not made yet
+    ldr x7, [x28, #CPU_REFILL_RET]
+                                  // x30 is the site's return address: the site stored the guest's
+    stp x0, x1, [x28, #0]
+    stp x2, x3, [x28, #16]
+    stp x4, x5, [x28, #32]
+    stp x8, x9, [x28, #64]
+    stp x10, x11, [x28, #80]
+    stp x12, x13, [x28, #96]
+    str x14, [x28, #112]
+    stp x16, x17, [x28, #128]
+    mrs x15, nzcv
+    str x15, [x28, #CPU_NZCV]
+    mov x15, sp
+    str x15, [x28, #CPU_SP]
+    ldr x15, [x28, #CPU_HOST_SP]
+    mov sp, x15
+    mov x0, x28
+    ldr x1, [x7, #8]
+    ldr w2, [x7]
+    and w2, w2, #0x7fffffff
+    bl _hv_ijc_resolve
+    mov x6, x0
+    ldr x0, [x28, #CPU_SP]
+    mov sp, x0
+    ldr x0, [x28, #CPU_NZCV]
+    msr nzcv, x0
+    ldp x0, x1, [x28, #0]
+    ldp x2, x3, [x28, #16]
+    ldp x4, x5, [x28, #32]
+    ldp x8, x9, [x28, #64]
+    ldp x10, x11, [x28, #80]
+    ldp x12, x13, [x28, #96]
+    ldr x14, [x28, #112]
+    ldp x16, x17, [x28, #128]
+    ldr x30, [x28, #240]
+    ldr x7, [x28, #CPU_REFILL_RET]
+    cbz x6, 3f
+    isb                           // as in hv_ijc_thunk
+    br x6
+4:  ldr x30, [x28, #240]          // the guest's, which hv_exit saves
+3:  stp x0, x1, [x28]             // leave with pc = the target
     ldr x0, [x7, #8]
     str x0, [x28, #CPU_PC]
     str xzr, [x28, #CPU_MISS_SITE]
