@@ -127,6 +127,10 @@ test-vm-lifecycle: $(B)/test_vm_lifecycle
 $(B)/test_pvg_lifecycle: tests/test_pvg_lifecycle.m $(ENGINE) $(DEV)
 	$(CC) $(CFLAGS) -fobjc-arc $^ $(METAL_LIBS) -o $@
 
+# Saved Metal pipelines across sessions (needs a GPU, so not in TESTS): make build/test_pvg_archive && build/test_pvg_archive
+$(B)/test_pvg_archive: tests/test_pvg_archive.m $(ENGINE) $(DEV)
+	$(CC) $(CFLAGS) -fobjc-arc $^ $(METAL_LIBS) -o $@
+
 $(B)/hvsparse: tools/hvsparse_main.c host/hvsparse.c host/hvsparse.h | $(B)
 	$(CC) $(CFLAGS) tools/hvsparse_main.c host/hvsparse.c -o $@
 

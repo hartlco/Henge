@@ -186,12 +186,15 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     /* Compiled pipelines kept across sessions (pipelineState:descriptor:). iOS clears its own shader cache between
        launches, so without this every boot compiles each of macOS's pipelines again, about half a second apiece. */
     id<MTLBinaryArchive> archive; /* being filled */
-    NSArray<id<MTLBinaryArchive>> *archives; /* saved: earlier boots' files, and this session's saves */
+    NSMutableArray<id<MTLBinaryArchive>> *archives; /* saved: earlier boots' files, and this session's saves, oldest first */
+    NSMutableArray<NSURL *> *archive_urls;           /* each one's file */
+    NSMutableArray<NSNumber *> *archive_sizes;       /* and its size */
+    NSUInteger archive_old;                          /* how many of them (the first) earlier sessions saved */
     NSURL *archive_dir;
     NSString *archive_prefix;
     int archive_next; /* the next file's number */
     unsigned long long archive_bytes;
-    BOOL archive_dirty, archive_full;
+    BOOL archive_dirty;
     uint32_t archive_save_seq; /* the save scheduled last: earlier ones see a newer one and leave it to that */
     uint64_t pipes_hit, pipes_compiled, pipes_unsaved, pipes_unsaveable;
     double compile_ms, hit_ms;
@@ -607,8 +610,15 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
    made it, and archives from another build are removed rather than loaded.
    Each save writes a new file holding only the pipelines added since the last save, and every file is loaded at start:
    on the Duo, serializing an archive that was loaded from a file wrote only what had been added to it, so one file
-   rewritten in place kept losing the earlier boots' pipelines. Past 32 files or the size cap nothing more is added.
-   HV_PVG_ARCHIVE=0: none (for A/B); HV_PVG_ARCHIVE=reset: start again. HV_PVG_ARCHIVE_MB: the cap (default 768). */
+   rewritten in place kept losing the earlier boots' pipelines. Past HV_PVG_ARCHIVE_FILES files or the size cap the
+   oldest files go to make room. (They used to stop all saving instead: after a macOS update in the Mac, the 32 full
+   files held only the old macOS's pipelines, and Capture One compiled its 5,300 at every launch.) What a dropped file
+   held is compiled and saved again when next asked for, so pipelines in use move to newer files; and if the files
+   earlier sessions saved serve none of a session's first 1000 pipelines, they were made for another macOS and all go.
+   HV_PVG_ARCHIVE=0: none (for A/B); HV_PVG_ARCHIVE=reset: start again. HV_PVG_ARCHIVE_MB: the cap (default 768);
+   HV_PVG_ARCHIVE_DIR: another folder (tests). */
+#define HV_PVG_ARCHIVE_FILES 48 /* every file is searched for each pipeline: about 0.1 ms in all with 32 */
+#define HV_PVG_ARCHIVE_STALE 1000
 static unsigned long long archive_cap(void) {
     const char *mb = getenv("HV_PVG_ARCHIVE_MB");
     return (mb && atoi(mb) > 0 ? (unsigned long long)atoi(mb) : 768ull) << 20;
@@ -628,8 +638,10 @@ static unsigned long long archive_cap(void) {
         return;
     }
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSURL *dir = [[fm URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject
-        URLByAppendingPathComponent:@"Henge/Pipelines" isDirectory:YES];
+    const char *at = getenv("HV_PVG_ARCHIVE_DIR"); /* tests */
+    NSURL *dir = at ? [NSURL fileURLWithPath:@(at) isDirectory:YES]
+                    : [[fm URLsForDirectory:NSApplicationSupportDirectory inDomains:NSUserDomainMask].firstObject
+                          URLByAppendingPathComponent:@"Henge/Pipelines" isDirectory:YES];
     NSError *err = nil;
     if (!dir || ![fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:&err]) {
         fprintf(stderr, "hengevm: pvg-metal: saved pipelines: no folder: %s\n", err.localizedDescription.UTF8String ?: "?");
@@ -644,6 +656,8 @@ static unsigned long long archive_cap(void) {
     archive_dir = dir;
     archive_prefix = [NSString stringWithFormat:@"pipelines-%s-%@-", build, gpu];
     NSMutableArray<id<MTLBinaryArchive>> *loaded = [NSMutableArray new];
+    NSMutableArray<NSURL *> *urls = [NSMutableArray new];
+    NSMutableArray<NSNumber *> *sizes = [NSMutableArray new];
     unsigned long long bytes = 0;
     unsigned unreadable = 0;
     NSArray<NSURL *> *files = [[fm contentsOfDirectoryAtURL:dir includingPropertiesForKeys:nil options:0 error:nil]
@@ -667,17 +681,33 @@ static unsigned long long archive_cap(void) {
             unreadable++;
             continue;
         }
+        unsigned long long size = [[fm attributesOfItemAtPath:u.path error:nil] fileSize];
         [loaded addObject:a];
-        bytes += [[fm attributesOfItemAtPath:u.path error:nil] fileSize];
+        [urls addObject:u];
+        [sizes addObject:@(size)];
+        bytes += size;
         if (n >= archive_next) archive_next = n + 1;
     }
     archive = [self emptyArchive];
     if (!archive) return;
     archives = loaded;
+    archive_urls = urls;
+    archive_sizes = sizes;
+    archive_old = loaded.count;
     archive_bytes = bytes;
-    archive_full = loaded.count >= 32 || bytes > archive_cap();
-    fprintf(stderr, "hengevm: pvg-metal: saved pipelines: %lu files, %.1f MB%s%s\n", (unsigned long)loaded.count, bytes / 1048576.0,
-            unreadable ? " (some unreadable, removed)" : "", archive_full ? " (full: nothing more is added)" : "");
+    fprintf(stderr, "hengevm: pvg-metal: saved pipelines: %lu files, %.1f MB%s\n", (unsigned long)loaded.count, bytes / 1048576.0,
+            unreadable ? " (some unreadable, removed)" : "");
+}
+
+/* The oldest saved file goes: from disk, and from the lookups of this session too. */
+- (void)dropOldestArchive {
+    if (!archives.count) return;
+    [NSFileManager.defaultManager removeItemAtURL:archive_urls[0] error:nil];
+    archive_bytes -= archive_sizes[0].unsignedLongLongValue;
+    [archives removeObjectAtIndex:0];
+    [archive_urls removeObjectAtIndex:0];
+    [archive_sizes removeObjectAtIndex:0];
+    if (archive_old) archive_old--;
 }
 
 - (id)newState:(uint32_t)tag descriptor:(id)descriptor options:(MTLPipelineOption)options error:(NSError **)err {
@@ -702,7 +732,7 @@ static unsigned long long archive_cap(void) {
         }
         if (tag == 0xe && ![(MTLRenderPipelineDescriptor *)descriptor fragmentFunction]) {
             pipes_unsaveable++;
-        } else if (!archive_full) {
+        } else {
             NSError *e = nil;
             BOOL added = tag == 0xe    ? [archive addRenderPipelineFunctionsWithDescriptor:descriptor error:&e]
                          : tag == 0x33 ? [archive addTileRenderPipelineFunctionsWithDescriptor:descriptor error:&e]
@@ -721,6 +751,11 @@ static unsigned long long archive_cap(void) {
     if (state) {
         pipes_compiled++;
         compile_ms += (now_seconds() - t0) * 1e3;
+        if (archive_old && !pipes_hit && pipes_compiled == HV_PVG_ARCHIVE_STALE) {
+            fprintf(stderr, "hengevm: pvg-metal: saved pipelines: the %lu files earlier sessions saved served none of %d pipelines: "
+                            "removed (made for another macOS)\n", (unsigned long)archive_old, HV_PVG_ARCHIVE_STALE);
+            while (archive_old) [self dropOldestArchive];
+        }
         if (pipes_compiled == 1 || pipes_compiled % 100 == 0)
             fprintf(stderr, "hengevm: pvg-metal: pipelines: %llu compiled (%.0f ms each), %llu from the saved archives (%.1f ms each), %llu not saveable\n",
                     pipes_compiled, compile_ms / pipes_compiled, pipes_hit, pipes_hit ? hit_ms / pipes_hit : 0.0, pipes_unsaveable);
@@ -729,8 +764,8 @@ static unsigned long long archive_cap(void) {
 }
 
 /* Written once compiling has been quiet for a few seconds (a boot or an app launch compiles in bursts), or after 400
-   new ones in a long burst, and when the Mac stops or is suspended. On the worker queue, as the archive is added to
-   there. */
+   new ones in a long burst (serializing holds the worker: about 0.25 s for 400 on an M4), and when the Mac stops or is
+   suspended. On the worker queue, as the archive is added to there. */
 - (void)scheduleArchiveSave {
     if (pipes_unsaved >= 400) {
         [self saveArchive];
@@ -753,25 +788,37 @@ static unsigned long long archive_cap(void) {
     NSURL *tmp = [to URLByAppendingPathExtension:@"new"];
     [fm removeItemAtURL:tmp error:nil];
     NSError *err = nil;
-    if (![archive serializeToURL:tmp error:&err] || rename(tmp.fileSystemRepresentation, to.fileSystemRepresentation) != 0) {
-        [self complain:[NSString stringWithFormat:@"saved pipelines: not written: %@", err ? err.localizedDescription : @(strerror(errno))]];
+    if (![archive serializeToURL:tmp error:&err]) {
+        [self complain:[NSString stringWithFormat:@"saved pipelines: not written: %@", err.localizedDescription]];
+        [fm removeItemAtURL:tmp error:nil];
+        return;
+    }
+    unsigned long long bytes = [[fm attributesOfItemAtPath:tmp.path error:nil] fileSize];
+    unsigned dropped = 0;
+    while (archives.count && (archives.count + 1 > HV_PVG_ARCHIVE_FILES || archive_bytes + bytes > archive_cap())) {
+        [self dropOldestArchive];
+        dropped++;
+    }
+    if (rename(tmp.fileSystemRepresentation, to.fileSystemRepresentation) != 0) {
+        [self complain:[NSString stringWithFormat:@"saved pipelines: not written: %s", strerror(errno)]];
         [fm removeItemAtURL:tmp error:nil];
         return;
     }
     id<MTLBinaryArchive> next = [self emptyArchive];
-    if (!next) return; /* keeps filling the same one, and a later save writes it again in full under a new number */
-    unsigned long long bytes = [[fm attributesOfItemAtPath:to.path error:nil] fileSize];
+    if (!next) return; /* keeps filling the same one, and a later save writes it again in full under the same number */
     archive_next++;
     archive_bytes += bytes;
-    archives = [archives arrayByAddingObject:archive];
+    [archives addObject:archive];
+    [archive_urls addObject:to];
+    [archive_sizes addObject:@(bytes)];
     archive = next;
     archive_dirty = NO;
-    if (archives.count >= 32 || archive_bytes > archive_cap()) archive_full = YES;
-    fprintf(stderr, "hengevm: pvg-metal: saved pipelines: %llu added in file %d (%.1f MB, %.1f MB in %lu files) in %.0f ms%s; this session %llu from the "
-                    "archives (%.1f ms each), %llu compiled (%.0f ms each), %llu not saveable\n",
+    fprintf(stderr, "hengevm: pvg-metal: saved pipelines: %llu added in file %d (%.1f MB, %.1f MB in %lu files%s) in %.0f ms; this session %llu "
+                    "from the archives (%.1f ms each), %llu compiled (%.0f ms each), %llu not saveable\n",
             pipes_unsaved, archive_next - 1, bytes / 1048576.0, archive_bytes / 1048576.0, (unsigned long)archives.count,
-            (now_seconds() - t0) * 1e3, archive_full ? " (now full)" : "", pipes_hit, pipes_hit ? hit_ms / pipes_hit : 0.0,
-            pipes_compiled, pipes_compiled ? compile_ms / pipes_compiled : 0.0, pipes_unsaveable);
+            dropped ? [NSString stringWithFormat:@", the oldest %u dropped", dropped].UTF8String : "", (now_seconds() - t0) * 1e3,
+            pipes_hit, pipes_hit ? hit_ms / pipes_hit : 0.0, pipes_compiled, pipes_compiled ? compile_ms / pipes_compiled : 0.0,
+            pipes_unsaveable);
     pipes_unsaved = 0;
 }
 
