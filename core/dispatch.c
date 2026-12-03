@@ -78,6 +78,15 @@ void hv_flush_blocks(HvMachine *m) {
    the indirect-branch caches and return predictions (emptied, as a flush does), exits chained into its blocks from
    blocks elsewhere (sent back to their stubs, as hv_invalidate_code does for a page), and a CPU's chunk of space there
    (seg_epoch). Exits whose own code was there free their slots for new blocks. */
+/* The process's page faults so far (TASK_EVENTS_INFO: about a microsecond). */
+static uint64_t task_faults(uint64_t *pageins) {
+    task_events_info_data_t e;
+    mach_msg_type_number_t n = TASK_EVENTS_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&e, &n) != KERN_SUCCESS) return 0;
+    if (pageins) *pageins = (uint32_t)e.pageins;
+    return (uint32_t)e.faults;
+}
+
 void hv_evict_blocks(HvMachine *m) {
     HvJitRegion *r = &m->jit;
     if (!r->seg_words || r->too_big) {
@@ -85,7 +94,7 @@ void hv_evict_blocks(HvMachine *m) {
         hv_flush_blocks(m);
         return;
     }
-    uint64_t t0 = mach_absolute_time();
+    uint64_t t0 = mach_absolute_time(), faults0 = task_faults(NULL);
     uint32_t seg = hv_jit_evict_next(r);
     m->stats.evictions++;
     reset_retrans();
@@ -187,13 +196,13 @@ void hv_evict_blocks(HvMachine *m) {
                     words = w, nwords_cap = cap;
                 }
                 /* A branch that could not reach its target still points to the stub. */
-                if (*site != insn) {
+                if (hv_jit_read(r, site) != insn) {
                     hv_jit_write(r, site, &insn, 4);
                     words[nwords++] = site;
                 }
                 uint32_t *cond = hv_slot_dec(m, m->slot_cond[idx]);
                 if (cond) {
-                    uint32_t old = *cond, insn = old;
+                    uint32_t old = hv_jit_read(r, cond), insn = old;
                     if (hv_branch_retarget(&insn, site - cond) && insn != old) {
                         hv_jit_write(r, cond, &insn, 4);
                         words[nwords++] = cond;
@@ -216,6 +225,8 @@ void hv_evict_blocks(HvMachine *m) {
         m->gen_checks = 1;
         hv_jit_poison(r, r->base + (size_t)seg * r->seg_words, r->seg_words);
     }
+    uint64_t faults = task_faults(NULL);
+    if (faults >= faults0) m->stats.evict_faults += faults - faults0;
     m->stats.evict_ticks += mach_absolute_time() - t0;
 }
 
@@ -924,13 +935,13 @@ static void print_stats(HvCpu *cpu) {
 #define RATE(f) ((double)(s->f - last->f) / dt)
     fprintf(stderr,
             "stats %5.0fs: blocks %.2fM/s, translated %.0f/s (again: va %.0f%% va+pa %.0f%%; %.0f%% of time, %.1f insns, %.1fx), slow mem %.0fK/s, mrs %.0fK/s msr %.0fK/s sys %.0fK/s, "
-            "exc %.0f/s irq %.0f/s, tlb flush %.0f/s, fetch walks %.0fK/s, wfi %.0f/s (%.0f%% idle), flushes %.0f/s (smc %.0f ic %.0f full %.0f), blocks held %d (%.0f MB, %llu full flushes, %llu evictions: %.0f ms (blocks %.0f, exits %.0f, icache %.0f), %.0fK blocks dropped, %.0fK exits unchained, %.0fK through slot alone), chained %.0f/s ijc fills %.0fK/s resets %.0f/s, el%u pc %llx\n",
+            "exc %.0f/s irq %.0f/s, tlb flush %.0f/s, fetch walks %.0fK/s, wfi %.0f/s (%.0f%% idle), flushes %.0f/s (smc %.0f ic %.0f full %.0f), blocks held %d (%.0f MB, %llu full flushes, %llu evictions: %.0f ms (blocks %.0f, exits %.0f, icache %.0f), %.0fK blocks dropped, %.0fK exits unchained, %.0fK through slot alone, %llu page faults), chained %.0f/s ijc fills %.0fK/s resets %.0f/s, el%u pc %llx\n",
             (double)(now - m->stats_start) / 24e6, RATE(blocks) / 1e6, RATE(translations), 100.0 * RATE(retrans_va) / (RATE(translations) + 1e-9), 100.0 * RATE(retrans_vapa) / (RATE(translations) + 1e-9), 100.0 * (double)(s->translate_ticks - last->translate_ticks) / (double)(now - m->stats_last), RATE(translated_insns) / (RATE(translations) + 1e-9), RATE(translated_words) / (RATE(translated_insns) + 1e-9), RATE(helper[HV_OP_MEM]) / 1e3,
             RATE(helper[HV_OP_MRS]) / 1e3, RATE(helper[HV_OP_MSR]) / 1e3, RATE(helper[HV_OP_SYS]) / 1e3,
             RATE(exceptions), RATE(interrupts), RATE(tlb_flushes), RATE(fetch_walks) / 1e3, RATE(wfi),
             100.0 * (double)(s->wfi_ticks - last->wfi_ticks) / (double)(now - m->stats_last), RATE(block_flushes), RATE(flush_smc),
             RATE(flush_ic), RATE(flush_full), m->nblocks, (double)hv_jit_extent(&m->jit) * 4 / (1 << 20), (unsigned long long)s->flush_full,
-            (unsigned long long)s->evictions, (double)s->evict_ticks / 24e3, (double)s->evict_phase[0] / 24e3, (double)s->evict_phase[1] / 24e3, (double)s->evict_phase[2] / 24e3, (double)s->evict_blocks / 1e3, (double)s->evict_unchained / 1e3, (double)s->evict_slot_only / 1e3, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
+            (unsigned long long)s->evictions, (double)s->evict_ticks / 24e3, (double)s->evict_phase[0] / 24e3, (double)s->evict_phase[1] / 24e3, (double)s->evict_phase[2] / 24e3, (double)s->evict_blocks / 1e3, (double)s->evict_unchained / 1e3, (double)s->evict_slot_only / 1e3, (unsigned long long)s->evict_faults, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
             (unsigned long long)cpu->pc);
     {
         double tot = 0;
@@ -940,6 +951,19 @@ static void print_stats(HvCpu *cpu) {
         if (busy >= m->stats_last_busy)
             fprintf(stderr, "  cpu thread ran %.0f%% of the interval\n", (double)(busy - m->stats_last_busy) / (dt * 1e7));
         m->stats_last_busy = busy;
+        {
+            /* What the host did to this process's memory: pages it compressed (or swapped), and faults to bring pages
+               back or map them again. Guest RAM and the code region both; the code region not if wired. */
+            static uint64_t last_faults, last_pageins;
+            uint64_t pageins = 0, faults = task_faults(&pageins);
+            task_vm_info_data_t v;
+            mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+            if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n) == KERN_SUCCESS && last_faults && faults >= last_faults)
+                fprintf(stderr, "  host memory: %.0f MB resident, %.0f MB compressed, footprint %.0f MB; %.0f faults/s, %.0f pageins/s; code region %s\n",
+                        v.resident_size / 1048576.0, v.compressed / 1048576.0, v.phys_footprint / 1048576.0,
+                        (double)(faults - last_faults) / dt, (double)(pageins - last_pageins) / dt, m->jit.wired ? "wired" : "not wired");
+            last_faults = faults, last_pageins = pageins;
+        }
         if (m->qos.on) {
             HvQos *q = &m->qos;
             static uint64_t last_t[4], last_sw;
@@ -1237,7 +1261,7 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
     }
     uint32_t *cond = hv_slot_dec(m, m->slot_cond[idx]);
     if (!xa && cond) { /* the conditional branch to that stub, too */
-        uint32_t insn = *cond;
+        uint32_t insn = hv_jit_read(&m->jit, cond);
         if (hv_branch_retarget(&insn, b->code - cond)) {
             hv_jit_write(&m->jit, cond, &insn, 4);
             hv_jit_finish(&m->jit, cond, 1);

@@ -74,6 +74,8 @@ typedef struct HvStats {
     uint64_t evictions, evict_ticks, evict_blocks, evict_unchained; /* code-cache segments taken back, host ticks it took, blocks dropped, chained exits undone */
     uint64_t evict_slot_only; /* surviving exits unchained by clearing the slot alone */
     uint64_t evict_phase[3];  /* of those ticks: caches, blocks and hash; the slots; the instruction-cache lines */
+    uint64_t evict_faults;    /* page faults in the process while evicting (the other CPUs are parked): pages that had
+                                 to come back, or be mapped again, for the branches rewritten */
     uint64_t flush_smc, flush_ic, flush_full;  /* why translations were dropped */
     uint64_t chained, ijc_fills, ijc_resets;
     uint64_t xchained;

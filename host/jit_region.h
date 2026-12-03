@@ -26,6 +26,7 @@ typedef struct HvJitRegion {
     size_t used;        /* in instructions */
     size_t limit;       /* in instructions; 0: all of it (HV_JIT_CAP: a smaller cache in the same region, to compare) */
     int owned;          /* mapped here (closed here) rather than handed in */
+    int wired;          /* the writable alias is wired (hv_jit_region_attach): its pages stay in memory */
     /* The ring: seg_words 0 means none. used is where the next reservation goes, end where reservations stop
        (the start of the oldest code still kept), and a reservation never crosses from one segment into the next. */
     size_t seg_words;
@@ -37,9 +38,19 @@ typedef struct HvJitRegion {
 } HvJitRegion;
 
 int hv_jit_region_open(HvJitRegion *region, size_t bytes);
-/* Use memory the host already has: rx executable, rw a writable alias of it (or rx itself on macOS MAP_JIT). */
+/* Use memory the host already has: rx executable, rw a writable alias of it (or rx itself on macOS MAP_JIT).
+   With an alias, on iOS (HV_JIT_WIRE=0: not; =1: on the Mac too), the alias is wired: iOS compresses and swaps out
+   code that has not run for a while, and an eviction rewrites branches all over the region, each one in a page that
+   may first have to come back (on an iPad, 1 to 160 us a branch rather than 0.3, and freezes of up to 1.5 s). */
 int hv_jit_region_attach(HvJitRegion *region, void *rx, void *rw, size_t bytes);
 void hv_jit_region_close(HvJitRegion *region);
+
+/* The word at an executable address, read through the writable alias. Code that never ran (a block's cold part)
+   has no executable mapping yet, and on iOS mapping a page executable goes through the code-signing monitor: an
+   eviction that read the branches it rewrites through the executable view would make those mappings by the thousand. */
+static inline uint32_t hv_jit_read(const HvJitRegion *region, const uint32_t *at) {
+    return *(const volatile uint32_t *)((const uint8_t *)at + region->rw_diff);
+}
 
 /* Copy `words` instructions to start (an executable address) and make them runnable. */
 void hv_jit_write(HvJitRegion *region, uint32_t *start, const void *src, size_t bytes);

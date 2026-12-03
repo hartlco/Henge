@@ -1,12 +1,15 @@
 #include "jit_region.h"
 
 #include <TargetConditionals.h>
+#include <errno.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <time.h>
 
 /* The split shape on a host that can make it itself: plain RW memory, an
    alias, and the original turned R-X. Works for macOS binaries without the
@@ -42,16 +45,48 @@ int hv_jit_region_open(HvJitRegion *region, size_t bytes) {
 #endif
 }
 
+/* Wiring the executable view is refused (EPERM), but the writable alias holds the same pages. Checked afterwards:
+   a word written through the alias must still show in the executable view. */
+static void wire(HvJitRegion *region) {
+    const char *e = getenv("HV_JIT_WIRE");
+#if TARGET_OS_IPHONE
+    if (e && !strcmp(e, "0")) return;
+#else
+    if (!e || strcmp(e, "1")) return;
+#endif
+    size_t bytes = region->capacity * sizeof(uint32_t);
+    uint8_t *rw = (uint8_t *)region->base + region->rw_diff;
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (mlock(rw, bytes) != 0) {
+        fprintf(stderr, "hengevm: jit: code region not wired: %s\n", strerror(errno));
+        return;
+    }
+    uint32_t *last = region->base + region->capacity - 1, old = *(volatile uint32_t *)last;
+    __atomic_store_n((uint32_t *)((uint8_t *)last + region->rw_diff), old ^ 0x5a5a5a5au, __ATOMIC_RELEASE);
+    int same = *(volatile uint32_t *)last == (old ^ 0x5a5a5a5au);
+    __atomic_store_n((uint32_t *)((uint8_t *)last + region->rw_diff), old, __ATOMIC_RELEASE);
+    if (!same) {
+        munlock(rw, bytes);
+        fprintf(stderr, "hengevm: jit: code region not wired: the views no longer matched\n");
+        return;
+    }
+    region->wired = 1;
+    fprintf(stderr, "hengevm: jit: code region wired (%zu MB) in %.0f ms\n", bytes >> 20,
+            (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
+}
+
 int hv_jit_region_attach(HvJitRegion *region, void *rx, void *rw, size_t bytes) {
     memset(region, 0, sizeof *region);
     if (!rx || !rw || bytes < 4096) return -1;
     region->base = rx;
     region->rw_diff = (intptr_t)((uint8_t *)rw - (uint8_t *)rx);
     region->capacity = bytes / sizeof(uint32_t);
+    if (region->rw_diff) wire(region);
     return 0;
 }
 
 void hv_jit_region_close(HvJitRegion *region) {
+    if (region->wired) munlock((uint8_t *)region->base + region->rw_diff, region->capacity * sizeof(uint32_t));
     if (region->owned && region->base) {
         size_t bytes = region->capacity * sizeof(uint32_t);
         if (region->rw_diff) munmap((uint8_t *)region->base + region->rw_diff, bytes);
