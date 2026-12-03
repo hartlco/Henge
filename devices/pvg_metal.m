@@ -763,9 +763,12 @@ static unsigned long long archive_cap(void) {
     return state;
 }
 
-/* Written once compiling has been quiet for a few seconds (a boot or an app launch compiles in bursts), or after 400
-   new ones in a long burst (serializing holds the worker: about 0.25 s for 400 on an M4), and when the Mac stops or is
-   suspended. On the worker queue, as the archive is added to there. */
+/* Written once compiling has been quiet for a few seconds (a boot or an app launch compiles in bursts) if at least
+   HV_PVG_ARCHIVE_BATCH are waiting, or after 400 new ones in a long burst (serializing holds the worker: about 0.25 s
+   for 400 on an M4), and when the Mac stops or is suspended. Fewer wait for more, or for the stop: every save is a
+   file, files are kept by count, and on an iPad a session's stray few (1 to 13 at a time, 17 of 26 saves) would soon
+   have pushed out the files a launch filled. On the worker queue, as the archive is added to there. */
+#define HV_PVG_ARCHIVE_BATCH 64
 - (void)scheduleArchiveSave {
     if (pipes_unsaved >= 400) {
         [self saveArchive];
@@ -775,7 +778,8 @@ static unsigned long long archive_cap(void) {
     HvReplay *__weak weak = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * (int64_t)NSEC_PER_SEC), worker, ^{
         HvReplay *r = weak;
-        if (r && r->archive_save_seq == seq && !atomic_load(&r->stopping)) [r saveArchive];
+        if (r && r->archive_save_seq == seq && !atomic_load(&r->stopping) && r->pipes_unsaved >= HV_PVG_ARCHIVE_BATCH)
+            [r saveArchive];
     });
 }
 
