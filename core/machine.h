@@ -423,6 +423,7 @@ typedef struct HvMachine {
        still starting up: its window server never drew. */
     uint64_t cntvoff;
     HvQos qos;           /* efficiency cores: see HvQos */
+    int kernel_named; /* the guest kernel's version string has been looked for (print_stats) */
 } HvMachine;
 
 /* Where a CPU's own thread counts for --stats: its HvPerCpu copy (CPUs made without one, in some tests: the machine's). */

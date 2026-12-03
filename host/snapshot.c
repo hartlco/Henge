@@ -26,6 +26,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "hostmem.h"
 #include "pvg_lite.h"
 #include "sysreg.h"
 #include "vm.h"
@@ -272,12 +273,16 @@ static void slots_free(Slot *s, int n) {
     for (int i = 0; i < n; i++) free(s[i].stage), free(s[i].out), free(s[i].scratch);
 }
 
+static double mono(void);
+static _Atomic uint64_t gather_ns, lz4_ns; /* for the log, summed over the threads: reading the guest's pages, compressing */
+
 /* One chunk into a slot: which pages have something, and those pages compressed. */
 static void chunk_pack(Slot *s, const uint8_t *base, uint64_t size, uint32_t index, int use_mincore) {
     uint64_t from = (uint64_t)index * CHUNK_BYTES;
     uint32_t pages = (uint32_t)((size - from < CHUNK_BYTES ? size - from : CHUNK_BYTES) / PAGE);
     memset(&s->h, 0, sizeof s->h);
     s->h.index = index;
+    double t0 = mono();
     size_t host_page = (size_t)getpagesize();
     size_t vec_n = (size_t)(pages * PAGE + host_page - 1) / host_page;
     char vec[CHUNK_BYTES / 4096];
@@ -299,8 +304,11 @@ static void chunk_pack(Slot *s, const uint8_t *base, uint64_t size, uint32_t ind
         s->h.stored++;
     }
     size_t raw = (size_t)s->h.stored * PAGE;
+    double t1 = mono();
+    gather_ns += (uint64_t)((t1 - t0) * 1e9);
     if (!raw) return;
     size_t got = compression_encode_buffer(s->out, CHUNK_BYTES, s->stage, raw, s->scratch, COMPRESSION_LZ4);
+    lz4_ns += (uint64_t)((mono() - t1) * 1e9);
     if (got && got < raw) s->h.bytes = (uint32_t)got;
     else s->h.raw = 1, s->h.bytes = (uint32_t)raw;
 }
@@ -670,13 +678,19 @@ int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errl
     save_devices(&w, b);
     uint64_t stored = 0;
     pack_secs = write_secs = wait_secs = 0;
+    gather_ns = lz4_ns = 0;
+    HvHostMem h0, h1;
+    hv_host_mem(&h0);
     for (int i = 0; i < m->nram && !w.err; i++) save_ram(&w, &m->ram[i], &stored, m->ram[i].host == b->ram && b->ram_fd >= 0);
     Trailer t = {TAG('E', 'N', 'D', ' '), 0, w.total + sizeof(Trailer)};
     w_raw(&w, &t, sizeof t);
     w_flush(&w);
     free(w.buf);
     int bad = w.err;
+    double f0 = mono();
     if (!bad && fsync(fd) != 0) bad = errno;
+    double fsync_secs = mono() - f0;
+    hv_host_mem(&h1);
     close(fd);
     if (!bad && rename(tmp, path) != 0) bad = errno;
     if (bad) {
@@ -686,8 +700,15 @@ int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errl
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9;
     fprintf(stderr, "hengevm: snapshot: saved %d CPUs and %llu MB of RAM (%llu pages with data) in %llu MB, %.2f s "
-                    "(compressing %.2f s alongside writing %.2f s; %.2f s waiting for compression)\n", ncpus, (unsigned long long)(b->ram_size >> 20),
-            (unsigned long long)stored, (unsigned long long)(t.total >> 20), secs, pack_secs, write_secs, wait_secs);
+                    "(compressing %.2f s alongside writing %.2f s; %.2f s waiting for compression; fsync %.2f s)\n", ncpus, (unsigned long long)(b->ram_size >> 20),
+            (unsigned long long)stored, (unsigned long long)(t.total >> 20), secs, pack_secs, write_secs, wait_secs, fsync_secs);
+    /* Where compressing went, summed over its threads: reading the guest's pages (slow where the host had compressed
+       or swapped them out: the decompressions and swap-ins) or LZ4. */
+    fprintf(stderr, "hengevm: snapshot: of the compressing, reading guest pages %.2f s and LZ4 %.2f s (thread time); while saving the host "
+                    "took %llu pages out of its compressor, swapped in %llu MB, and %llu page faults; %.0f MB compressed before, %.0f MB after\n",
+            (double)gather_ns / 1e9, (double)lz4_ns / 1e9, (unsigned long long)(h1.decompressions - h0.decompressions),
+            (unsigned long long)((h1.swapins - h0.swapins) >> 20), (unsigned long long)(h1.faults - h0.faults), h0.compressed / 1048576.0,
+            h1.compressed / 1048576.0);
     return 0;
 }
 

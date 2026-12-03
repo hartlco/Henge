@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "exception.h"
+#include "hostmem.h"
 #include "memop.h"
 #include "mmu.h"
 #include "sysreg.h"
@@ -911,6 +912,29 @@ static void print_profile(HvMachine *m) {
     }
 }
 
+/* The guest kernel's version string (it names the macOS build), looked for in the guest RAM 64 MB either side of the
+   kernel's exception vectors: iBoot loads the kernelcache in one piece. With the vectors' address, which gives the
+   kernel's slide. */
+static void log_guest_kernel(HvCpu *cpu) {
+    HvMachine *m = cpu->m;
+    HvWalk w;
+    hv_mmu_walk(cpu, cpu->vbar_el1, HV_ACC_READ, 1, &w);
+    if (w.fsc) return;
+    static const char key[] = "Darwin Kernel Version ";
+    for (int i = 0; i < m->nram; i++) {
+        const HvRam *r = &m->ram[i];
+        if (w.pa < r->pa || w.pa - r->pa >= r->size || !r->host) continue;
+        uint64_t at = w.pa - r->pa, span = 64ull << 20;
+        uint64_t lo = at > span ? at - span : 0, hi = r->size - at > span ? at + span : r->size;
+        const uint8_t *p = memmem(r->host + lo, hi - lo, key, sizeof key - 1);
+        size_t n = 0;
+        while (p && n < 240 && p + n < r->host + hi && p[n] >= ' ' && p[n] < 0x7f) n++;
+        if (p) fprintf(stderr, "hengevm: guest kernel: %.*s (vectors at %llx)\n", (int)n, (const char *)p, (unsigned long long)cpu->vbar_el1);
+        else fprintf(stderr, "hengevm: guest kernel: no version string near its vectors (at %llx)\n", (unsigned long long)cpu->vbar_el1);
+        return;
+    }
+}
+
 static void print_stats(HvCpu *cpu) {
     /* This uses floating point, and the host FP registers hold the guest's state. */
     hv_fp_leave(cpu);
@@ -954,15 +978,22 @@ static void print_stats(HvCpu *cpu) {
         {
             /* What the host did to this process's memory: pages it compressed (or swapped), and faults to bring pages
                back or map them again. Guest RAM and the code region both; the code region not if wired. */
-            static uint64_t last_faults, last_pageins;
-            uint64_t pageins = 0, faults = task_faults(&pageins);
-            task_vm_info_data_t v;
-            mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
-            if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n) == KERN_SUCCESS && last_faults && faults >= last_faults)
-                fprintf(stderr, "  host memory: %.0f MB resident, %.0f MB compressed, footprint %.0f MB; %.0f faults/s, %.0f pageins/s; code region %s\n",
-                        v.resident_size / 1048576.0, v.compressed / 1048576.0, v.phys_footprint / 1048576.0,
-                        (double)(faults - last_faults) / dt, (double)(pageins - last_pageins) / dt, m->jit.wired ? "wired" : "not wired");
-            last_faults = faults, last_pageins = pageins;
+            static HvHostMem last;
+            HvHostMem h;
+            hv_host_mem(&h);
+            if (last.faults && h.faults >= last.faults && h.decompressions >= last.decompressions && h.swapins >= last.swapins)
+                fprintf(stderr, "  host memory: %.0f MB resident, %.0f MB compressed, footprint %.0f MB; %.0f faults/s, %.0f pageins/s; "
+                                "code region %s; %.0f decompressions/s, %.0f swap-ins/s\n",
+                        h.resident / 1048576.0, h.compressed / 1048576.0, h.footprint / 1048576.0, (double)(h.faults - last.faults) / dt,
+                        (double)(h.pageins - last.pageins) / dt, m->jit.wired ? "wired" : "not wired",
+                        (double)(h.decompressions - last.decompressions) / dt, (double)(h.swapins - last.swapins) / dt);
+            last = h;
+        }
+        /* Which macOS the guest runs, so a log's guest PCs (busiest sites, cpus) can be named: once per machine, after
+           its kernel has been up a while. */
+        if (!m->kernel_named && now - m->stats_start > 20 * 24000000ull && cpu->vbar_el1 >> 48 == 0xffff) {
+            m->kernel_named = 1;
+            log_guest_kernel(cpu);
         }
         if (m->qos.on) {
             HvQos *q = &m->qos;
