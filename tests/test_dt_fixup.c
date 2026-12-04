@@ -1,3 +1,4 @@
+#include <sys/mman.h>
 /* host/dt_fixup.c: the identity rewrite, on crafted device trees. The blob
    builder lays out a v17 tree the way the firmware's comes: root `model`,
    /product/product-name, and neighbours that must not move. */
@@ -300,6 +301,31 @@ static void test_vmm(void) {
     setenv("HV_HIDE_VMM", "0", 1);
 }
 
+/* Fresh anonymous RAM (as the Mac's is): the scan finds the tree and the string in the pages that hold them, both
+   page-aligned and at an odd offset, and leaves the pages the host never handed out untouched. */
+static void test_untouched(void) {
+    uint64_t size = 8 << 20, page = 0x4000;
+    uint8_t *ram = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(ram != MAP_FAILED);
+    if (ram == MAP_FAILED) return;
+    b_vmapple("Apple Virtual Machine 1", NULL);
+    memcpy(ram + 0x300000, blob, get32(blob + 4));            /* page-aligned */
+    memcpy(ram + 0x500000 + 0x2004, blob, get32(blob + 4));   /* found through its string */
+    hv_dt_fixup_untouched_zero(1);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "iPhone 17 Pro", "iPhone18,1") == 1);
+    hv_dt_fixup_poll();
+    CHECK(!memcmp(ram + 0x300000 + (memmem(blob, sizeof blob, "Apple Virtual Machine 1", 23) - (void *)blob), "iPhone 17 Pro", 13));
+    CHECK(memmem(ram + 0x500000, 0x10000, "iPhone 17 Pro", 13));
+    char vec[(8 << 20) / 0x4000];
+    CHECK(mincore(ram, size, vec) == 0);
+    int real = 0;
+    for (uint64_t i = 0; i < size / page; i++) real += (vec[i] & (MINCORE_INCORE | MINCORE_PAGED_OUT)) != 0;
+    CHECK(real <= 4); /* the two trees' pages; untouched pages stay untouched */
+    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL) == 0);
+    hv_dt_fixup_untouched_zero(0);
+    munmap(ram, size);
+}
+
 int main(void) {
     setenv("HV_HIDE_VMM", "0", 1); /* the identity tests: nothing else to do */
     test_vmm();
@@ -314,6 +340,7 @@ int main(void) {
     test_string_fallback();
     test_string_tree();
     test_adt();
+    test_untouched();
     if (failures) fprintf(stderr, "test_dt_fixup: %d failure%s\n", failures, failures == 1 ? "" : "s");
     else printf("test_dt_fixup: all pass\n");
     return failures ? 1 : 0;

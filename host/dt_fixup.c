@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -21,6 +22,7 @@
 #define SCAN_WINDOW (256ull << 20)
 #define SCAN_EVERY 0.05
 #define GIVE_UP 120.0
+#define HPAGE 0x4000ull
 
 static uint8_t *ram;
 static uint64_t ram_size, ram_base;
@@ -35,6 +37,34 @@ static uint64_t final_off, final_len; /* the tree boot_args names, once known */
 static int have_final, final_adt; /* final_adt: Apple's magic-less ADT, not an FDT blob */
 static uint64_t passes, magic_seen, magic_valid, string_hits; /* what the scan saw, for the stop summary */
 static int magic_logged, ba_logged;
+
+/* Pages of anonymous RAM the host has never handed out read as zero, and reading one makes it real memory: scanning
+   all of it made every page of the Mac's RAM the host's within two seconds of a boot (lab, 5 GB Mac: 5.3 GB footprint
+   at 3 s, 1.1 GB without it at 25 s), and a pause had to save all of it. With untouched_zero, each pass first asks
+   which pages have ever held anything (mincore: resident or paged out) and reads only those. */
+static int untouched_zero;
+static uint8_t *seen;       /* per host page, this pass: may hold data */
+static uint64_t seen_pages;
+void hv_dt_fixup_untouched_zero(int on) { untouched_zero = on; }
+
+static void look_at_pages(void) {
+    if (!untouched_zero) return;
+    uint64_t n = (ram_size + HPAGE - 1) / HPAGE;
+    if (seen_pages != n) {
+        free(seen);
+        seen = malloc(n);
+        seen_pages = seen ? n : 0;
+    }
+    if (!seen || mincore(ram, ram_size, (char *)seen) != 0) {
+        free(seen);
+        seen = NULL, seen_pages = 0, untouched_zero = 0; /* read everything, as before */
+        fprintf(stderr, "hengevm: device tree: cannot ask which RAM pages are in use; scanning all of it\n");
+    }
+}
+
+static int has_data(uint64_t off) {
+    return !untouched_zero || !seen || off >= ram_size || (seen[off / HPAGE] & (MINCORE_INCORE | MINCORE_PAGED_OUT));
+}
 
 static double now(void) {
     struct timespec ts;
@@ -295,6 +325,7 @@ static int looks_like_tree(const uint8_t *b, uint64_t avail) {
 static void find_boot_args_tree(void) {
     if (have_final) return;
     for (uint64_t off = 0; off + 0x1000 <= ram_size; off += 0x4000) {
+        if (!has_data(off)) continue;
         const uint64_t *q = (const uint64_t *)(ram + off);
         const uint16_t *h = (const uint16_t *)(ram + off);
         if (h[0] < 2 || h[0] > 3 || h[1] < 1 || h[1] > 3) continue; /* revision, version */
@@ -345,8 +376,20 @@ static void find_by_string(void) {
     uint64_t pos = 0;
     int hits = 0;
     while (pos + nlen <= ram_size) {
-        const uint8_t *hit = memmem(ram + pos, ram_size - pos, STOCK_NAME, nlen);
-        if (!hit) break;
+        /* The next run of pages that may hold data. */
+        while (pos < ram_size && !has_data(pos)) pos = (pos & ~(HPAGE - 1)) + HPAGE;
+        uint64_t end = pos;
+        while (end < ram_size && has_data(end)) end = (end & ~(HPAGE - 1)) + HPAGE;
+        if (end > ram_size) end = ram_size;
+        if (pos + nlen > end) {
+            pos = end;
+            continue;
+        }
+        const uint8_t *hit = memmem(ram + pos, end - pos, STOCK_NAME, nlen);
+        if (!hit) {
+            pos = end;
+            continue;
+        }
         uint64_t hoff = (uint64_t)(hit - ram);
         string_hits++;
         if (hits < 3)
@@ -357,6 +400,10 @@ static void find_by_string(void) {
         uint64_t floor = hoff > (1u << 20) ? hoff - (1u << 20) : 0;
         int found = 0;
         for (uint64_t b = hoff & ~3ull; b > floor; b -= 4) {
+            if (!has_data(b)) {
+                b &= ~(HPAGE - 1); /* the loop steps back into the page before */
+                continue;
+            }
             const uint8_t *c = ram + b;
             if (c[0] != 0xd0 || c[1] != 0x0d || c[2] != 0xfe || c[3] != 0xed) continue;
             if (!is_dtb(c, ram_size - b) || b + be32(c + 4) <= hoff) continue;
@@ -378,6 +425,7 @@ static void find_by_string(void) {
 /* One scan pass. Runs on the background thread (or, in tests, inline). */
 static void scan_pass(void) {
     passes++;
+    look_at_pages();
     /* Trees already found may have had a value put back. */
     for (int i = 0; i < ntracked; i++) {
         if (tracked[i] + 40 > ram_size || !is_dtb(ram + tracked[i], ram_size - tracked[i])) continue;
@@ -390,6 +438,10 @@ static void scan_pass(void) {
     }
     /* Page-aligned trees anywhere in RAM: iBoot may load the tree high. */
     for (uint64_t off = 0; off + 40 <= ram_size; off += 0x1000) {
+        if (!has_data(off)) {
+            off = (off & ~(HPAGE - 1)) + HPAGE - 0x1000;
+            continue;
+        }
         const uint8_t *b = ram + off;
         if (b[0] != 0xd0 || b[1] != 0x0d || b[2] != 0xfe || b[3] != 0xed) continue;
         magic_seen++;
@@ -407,6 +459,10 @@ static void scan_pass(void) {
     /* Finer: iBoot's heap allocations are 16-byte aligned, not always page-aligned. */
     uint64_t limit = ram_size < SCAN_WINDOW ? ram_size : SCAN_WINDOW;
     for (uint64_t off = 0; off + 40 <= limit; off += 16) {
+        if (!(off & (HPAGE - 1)) && !has_data(off)) {
+            off += HPAGE - 16;
+            continue;
+        }
         const uint8_t *b = ram + off;
         if (b[0] == 0xd0 && b[1] == 0x0d && b[2] == 0xfe && b[3] == 0xed) consider(off, limit - off);
     }
