@@ -33,6 +33,9 @@ int hv_dt_fixup_tree(uint64_t offset, uint64_t len);
 /* The guest's GPU has drawn: the kernel has the tree in its registry now.
    Logs what became of the rewrite. */
 void hv_dt_fixup_stop(void);
+/* Clears /defaults/vmm-present (kern.hv_vmm_present) in the held boot tree now, if HV_HIDE_VMM allows it (on by
+   default). The scan thread calls this on its own once the guest has booted; tests call it directly. */
+void hv_dt_fixup_clear_vmm(void);
 /* Rewrites one blob in place; returns how many strings changed. (Also tests.) */
 int hv_dt_fixup_blob(uint8_t *blob, uint64_t avail);
 

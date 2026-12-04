@@ -272,7 +272,37 @@ static void test_adt(void) {
     (void)again;
 }
 
+/* /defaults/vmm-present: left alone through boot, cleared on request, nothing else touched. */
+static void test_vmm(void) {
+    apos = 0;
+    memset(adt, 0, sizeof adt);
+    a_u32(1); /* root: model, one child */
+    a_u32(1);
+    a_prop("model", "VirtualMac2,1\0", 14);
+    a_u32(3); /* defaults: three properties */
+    a_u32(0);
+    a_prop("serial-device", "\1\0\0\0", 4);
+    a_prop("vmm-present", "\1\0\0\0", 4);
+    a_prop("force-sep-nonce", "\1\0\0\0", 4);
+    uint8_t *vmm = memmem(adt, apos, "vmm-present", 11);
+    CHECK(vmm != NULL);
+    uint8_t *value = vmm + 36, *after = value + 40; /* force-sep-nonce's value */
+    setenv("HV_HIDE_VMM", "60", 1);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL) == 1); /* the timer alone is work to do */
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    CHECK(value[0] == 1);                                            /* not at boot: watchdogd */
+    hv_dt_fixup_clear_vmm();
+    CHECK(value[0] == 0 && value[1] == 0);
+    CHECK(value[-36 + 32] == 4);                                     /* size kept */
+    CHECK(after[0] == 1 && value[-40] == 1);                         /* neighbours kept */
+    CHECK(memmem(adt, apos, "VirtualMac2,1", 13));                   /* no model asked for: kept */
+    hv_dt_fixup_stop();
+    setenv("HV_HIDE_VMM", "0", 1);
+}
+
 int main(void) {
+    setenv("HV_HIDE_VMM", "0", 1); /* the identity tests: nothing else to do */
+    test_vmm();
     test_both();
     test_name_only();
     test_too_long();

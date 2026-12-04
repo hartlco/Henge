@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -24,6 +25,7 @@
 static uint8_t *ram;
 static uint64_t ram_size, ram_base;
 static char want_name[32], want_model[32];
+static int hide_vmm, vmm_now; /* /defaults/vmm-present 1 -> 0, hide_vmm seconds after the watch starts; see vmm() */
 static _Atomic int active; /* the scan thread reads it; stop() clears it from the guest thread */
 static int total_changed, diag;
 static double started, last_pass;
@@ -63,6 +65,20 @@ static int is_dtb(const uint8_t *b, uint64_t avail) {
    larger than the stock string (a fixed-size field), so only its prefix needs
    to match. Only the stock value is replaced, so another pass changes nothing,
    and a value iBoot put back is replaced again. */
+/* /defaults/vmm-present is what the kernel reports as kern.hv_vmm_present. Core ML's engine (Espresso) reads it and,
+   in a VM, runs every model on the CPU whatever compute units the app asked for ("VM detected: Forcing compute
+   path"), although the paravirtual GPU runs the same convolutions about 7x faster than the emulated CPU. Clearing it
+   lets Core ML pick the GPU. Not at boot: with it 0 from the start watchdogd crashes and the guest panics (24G90). The
+   kernel answers the sysctl from this blob on every call (PE_get_default), so clearing it once launchd's boot-time
+   decisions are made (watchdogd is simply not started in a VM) reaches every app started later. On by default, 120 s
+   after the watch starts; HV_HIDE_VMM=0 leaves the flag alone, HV_HIDE_VMM=N waits N seconds (at least 30). A 4-byte
+   1 becomes 0; nothing else changes. */
+static int vmm(uint8_t *data, uint32_t len) {
+    if (!vmm_now || len != 4 || le32(data) != 1) return 0;
+    memset(data, 0, 4);
+    return 1;
+}
+
 static int replace(uint8_t *data, uint32_t len, const char *stock, const char *want) {
     uint32_t sl = (uint32_t)strlen(stock), n = (uint32_t)strlen(want) + 1;
     if (n > len || len < sl || memcmp(data, stock, sl)) return 0;
@@ -105,6 +121,8 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed) {
                 *changed += replace(p + off, size, STOCK_MODEL, want_model);
             else if (want_name[0] && !strcmp(name, "product-name"))
                 *changed += replace(p + off, size, STOCK_NAME, want_name);
+            else if (!strcmp(name, "vmm-present"))
+                *changed += vmm(p + off, size);
         }
         off += (size + 3) & ~3u;
     }
@@ -162,6 +180,8 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
             int r = replace(data, len, STOCK_NAME, want_name);
             if (r) changed += r;
             else mismatch("product-name", data, len, STOCK_NAME, want_name);
+        } else if (!strcmp(pname, "vmm-present")) {
+            changed += vmm(data, len);
         }
     }
     return changed;
@@ -188,11 +208,14 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
             fprintf(stderr, "hengevm: device tree: \"%s\" is longer than the model slot; leaving it\n", model_id);
         else snprintf(want_model, sizeof want_model, "%s", model_id);
     }
-    active = want_name[0] || want_model[0];
+    const char *hv = getenv("HV_HIDE_VMM");
+    hide_vmm = !hv ? 120 : atoi(hv) <= 0 ? 0 : atoi(hv) < 30 ? 120 : atoi(hv);
+    vmm_now = 0;
+    active = want_name[0] || want_model[0] || hide_vmm;
     if (active) {
         started = now();
-        fprintf(stderr, "hengevm: device tree: watching for the guest's tree (name \"%s\", model \"%s\")\n",
-                want_name[0] ? want_name : "-", want_model[0] ? want_model : "-");
+        fprintf(stderr, "hengevm: device tree: watching for the guest's tree (name \"%s\", model \"%s\"%s)\n",
+                want_name[0] ? want_name : "-", want_model[0] ? want_model : "-", hide_vmm ? ", vmm-present cleared later" : "");
     }
     return active;
 }
@@ -390,6 +413,17 @@ static void scan_pass(void) {
     find_by_string();
 }
 
+/* HV_HIDE_VMM: once boot is far enough along (the GPU drew, or the watch gave up), clear vmm-present. */
+void hv_dt_fixup_clear_vmm(void) {
+    if (!hide_vmm || vmm_now) return;
+    vmm_now = 1;
+    int n = have_final ? patch_final() : 0;
+    if (n) fprintf(stderr, "hengevm: device tree: vmm-present cleared after %.0f s (kern.hv_vmm_present 0: Core ML may use the GPU)\n", now() - started);
+    else fprintf(stderr, "hengevm: device tree: vmm-present: %s\n", have_final ? "not 1 in the boot tree; left as it is"
+                                                                              : "no boot tree held (a resumed Mac keeps what it had)");
+    total_changed += n;
+}
+
 void hv_dt_fixup_poll(void) {
     if (!active) return;
     double t = now();
@@ -415,9 +449,10 @@ void hv_dt_fixup_poll(void) {
 
 static void *scan_thread(void *arg) {
     (void)arg;
-    while (active) {
-        hv_dt_fixup_poll();
-        usleep(1000);
+    while (active || (hide_vmm && !vmm_now)) {
+        if (active) hv_dt_fixup_poll();
+        if (hide_vmm && !vmm_now && now() - started >= hide_vmm) hv_dt_fixup_clear_vmm();
+        usleep(active ? 1000 : 250000);
     }
     return NULL;
 }
