@@ -554,6 +554,7 @@ static void save_devices(W *w, HvVmapple *b) {
     if (b->balloon) {
         save_virtio(w, VBAL, &b->balloon->vio);
         w_section(w, VBAL, RANGE(b->balloon, target, told_pattern));
+        w_section(w, VBAL, RANGE(&b->balloon->vio, msix_n, msix_pba));
     }
     HvVirtioInput *in[2] = {b->keyboard, b->mouse};
     for (int i = 0; i < 2; i++)
@@ -611,7 +612,8 @@ static int load_devices(R *r, HvVmapple *b, void **display, uint64_t *display_le
         atomic_store(&d->written, wc[0]), atomic_store(&d->consumed, wc[1]);
         d->underruns = wc[2], d->xfers = wc[3];
     }
-    if (b->balloon && (load_virtio(r, VBAL, &b->balloon->vio) || R_RANGE(r, VBAL, b->balloon, target, told_pattern))) return -1;
+    if (b->balloon && (load_virtio(r, VBAL, &b->balloon->vio) || R_RANGE(r, VBAL, b->balloon, target, told_pattern) ||
+                       R_RANGE(r, VBAL, &b->balloon->vio, msix_n, msix_pba))) return -1;
     HvVirtioInput *in[2] = {b->keyboard, b->mouse};
     for (int i = 0; i < 2; i++)
         if (in[i] && (load_virtio(r, VINP, &in[i]->vio) || R_RANGE(r, VINP, in[i], ring, dropped))) return -1;

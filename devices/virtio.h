@@ -13,6 +13,7 @@
 #define HV_VIRTQ_MAX_SEGS 128
 
 #define HV_VIRTIO_F_VERSION_1 (1ull << 32)
+#define HV_VIRTIO_MSIX_MAX 8
 
 typedef struct HvVirtq {
     uint16_t size, enabled, last_avail;
@@ -45,6 +46,11 @@ typedef struct HvVirtio {
     void (*notify)(struct HvVirtio *v, int q);
     void (*config_write)(struct HvVirtio *v, uint32_t off, uint64_t val, unsigned size);
     void *dev;
+    /* MSI-X (hv_virtio_enable_msix; 0 vectors: INTx only). Outside the range every device saves (features to
+       config_len), so saved Macs without it still load; a device that offers it saves msix_n to msix_pba itself. */
+    uint16_t msix_n, msix_config, msix_q[HV_VIRTQ_MAX];
+    uint32_t msix_table[HV_VIRTIO_MSIX_MAX][4]; /* address low, high, data, vector control */
+    uint32_t msix_pba;
 } HvVirtio;
 
 /* device_id is the virtio device type (1 net, 2 block); PCI IDs default to the
@@ -55,6 +61,11 @@ void hv_virtio_init(HvVirtio *v, HvMachine *m, int device_id, uint32_t class_cod
 int hv_virtq_pop(HvVirtio *v, int q, HvVirtqElem *e);
 void hv_virtq_push(HvVirtio *v, int q, const HvVirtqElem *e, uint32_t written);
 void hv_virtio_interrupt(HvVirtio *v);
+/* Offer MSI-X with n vectors (at most HV_VIRTIO_MSIX_MAX), after hv_virtio_init. A driver that turns it on gets its
+   interrupts as writes of each vector's data to its address (the GIC's MSI frame on vmapple); one that does not
+   gets INTx as before. macOS's virtio transport hands config changes (a balloon's new target) to a driver only
+   with message interrupts: AppleVirtIOPCITransport::setConfigAction does nothing with INTx. */
+void hv_virtio_enable_msix(HvVirtio *v, int n);
 /* The device's config changed (a new value the driver should read): ISR bit 1 and a new generation. */
 void hv_virtio_config_changed(HvVirtio *v);
 

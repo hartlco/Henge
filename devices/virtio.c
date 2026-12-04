@@ -11,6 +11,10 @@
 #define DEVICE 0x2000
 #define NOTIFY 0x3000
 #define NOTIFY_MULT 4
+#define MSIX_TABLE 0x3800 /* MSI-X table and pending bits, after the notify area (16 bytes) */
+#define MSIX_PBA 0x3c00
+#define MSIX_CAP 0x80
+#define NO_VECTOR 0xffff
 
 #define DESC_F_NEXT 1
 #define DESC_F_WRITE 2
@@ -38,6 +42,8 @@ static void reset(HvVirtio *v) {
     v->isr = 0;
     v->qsel = 0;
     for (int i = 0; i < v->nq; i++) v->q[i] = (HvVirtq){.size = HV_VIRTQ_MAX_SIZE};
+    v->msix_config = NO_VECTOR;
+    for (int i = 0; i < HV_VIRTQ_MAX; i++) v->msix_q[i] = NO_VECTOR;
     hv_pci_set_intx(&v->pci, 0);
 }
 
@@ -48,13 +54,13 @@ static uint64_t common_read(HvVirtio *v, uint64_t off) {
     case 0x04: return v->dfsel < 2 ? (uint32_t)(v->features >> (32 * v->dfsel)) : 0;
     case 0x08: return v->gfsel;
     case 0x0c: return v->gfsel < 2 ? (uint32_t)(v->driver_features >> (32 * v->gfsel)) : 0;
-    case 0x10: return 0xffff;                  /* config_msix_vector: no MSI-X */
+    case 0x10: return v->msix_n ? v->msix_config : NO_VECTOR; /* config_msix_vector */
     case 0x12: return v->nq;
     case 0x14: return v->status;
     case 0x15: return v->config_gen;
     case 0x16: return v->qsel;
     case 0x18: return q ? q->size : 0;
-    case 0x1a: return 0xffff;
+    case 0x1a: return v->msix_n && v->qsel < v->nq ? v->msix_q[v->qsel] : NO_VECTOR; /* queue_msix_vector */
     case 0x1c: return q ? q->enabled : 0;
     case 0x1e: return v->qsel;                 /* queue_notify_off = queue index */
     case 0x20: return q ? (uint32_t)q->desc : 0;
@@ -88,6 +94,8 @@ static void common_write(HvVirtio *v, uint64_t off, uint64_t val, unsigned size)
         if ((uint8_t)val == 0) reset(v);
         else v->status = (uint8_t)val;
         break;
+    case 0x10: if (v->msix_n) v->msix_config = (uint16_t)val < v->msix_n ? (uint16_t)val : NO_VECTOR; break;
+    case 0x1a: if (v->msix_n && q) v->msix_q[v->qsel] = (uint16_t)val < v->msix_n ? (uint16_t)val : NO_VECTOR; break;
     case 0x16: v->qsel = (uint16_t)val; break;
     case 0x18:
         if (q && val && val <= HV_VIRTQ_MAX_SIZE && !(val & (val - 1))) q->size = (uint16_t)val;
@@ -105,10 +113,38 @@ static void common_write(HvVirtio *v, uint64_t off, uint64_t val, unsigned size)
     }
 }
 
+static int msix_on(const HvVirtio *v) { return v->msix_n && (v->pci.config[MSIX_CAP + 3] & 0x80); }
+
+/* Send vector vec, or hold it as pending while it (or the function) is masked. */
+static void msix_send(HvVirtio *v, uint16_t vec) {
+    if (vec >= v->msix_n) return;
+    if ((v->pci.config[MSIX_CAP + 3] & 0x40) || (v->msix_table[vec][3] & 1)) {
+        v->msix_pba |= 1u << vec;
+        return;
+    }
+    v->msix_pba &= ~(1u << vec);
+    uint64_t addr = v->msix_table[vec][0] | (uint64_t)v->msix_table[vec][1] << 32;
+    uint32_t data = v->msix_table[vec][2];
+    if (addr) hv_phys_write(v->m, addr, &data, 4);
+}
+
+/* After a mask bit changed: send what waited. */
+static void msix_unmasked(HvVirtio *v) {
+    for (uint16_t i = 0; i < v->msix_n; i++)
+        if ((v->msix_pba >> i) & 1) msix_send(v, i);
+}
+
 static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
     HvVirtio *v = d->opaque;
     if (bar != BAR) return ~0ull;
     if (off < ISR) return common_read(v, off);
+    if (v->msix_n && off >= MSIX_TABLE && off < MSIX_TABLE + 16u * v->msix_n) {
+        uint32_t i = (uint32_t)(off - MSIX_TABLE) / 16, w = (uint32_t)(off - MSIX_TABLE) % 16 / 4;
+        uint64_t r = v->msix_table[i][w];
+        if (size == 8 && w % 2 == 0) r |= (uint64_t)v->msix_table[i][w + 1] << 32;
+        return r;
+    }
+    if (v->msix_n && off >= MSIX_PBA && off < MSIX_PBA + 8) return off == MSIX_PBA ? v->msix_pba : 0;
     if (off < DEVICE) { /* ISR: reading clears it and drops the line */
         uint8_t isr = v->isr;
         v->isr = 0;
@@ -132,6 +168,14 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
 static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t val, unsigned size) {
     HvVirtio *v = d->opaque;
     if (bar != BAR) return;
+    if (v->msix_n && off >= MSIX_TABLE && off < MSIX_TABLE + 16u * v->msix_n) {
+        uint32_t i = (uint32_t)(off - MSIX_TABLE) / 16, w = (uint32_t)(off - MSIX_TABLE) % 16 / 4;
+        v->msix_table[i][w] = (uint32_t)val;
+        if (size == 8 && w % 2 == 0) v->msix_table[i][w + 1] = (uint32_t)(val >> 32);
+        if (w == 3 || (size == 8 && w == 2)) msix_unmasked(v);
+        return;
+    }
+    if (off >= MSIX_TABLE) return; /* the pending bits are read-only */
     if (off < ISR) {
         common_write(v, off, val, size);
     } else if (off >= DEVICE && off < NOTIFY) {
@@ -163,13 +207,45 @@ void hv_virtio_init(HvVirtio *v, HvMachine *m, int device_id, uint32_t class_cod
 
 void hv_virtio_interrupt(HvVirtio *v) {
     v->isr |= 1;
-    hv_pci_set_intx(&v->pci, 1);
+    if (!msix_on(v)) {
+        hv_pci_set_intx(&v->pci, 1);
+        return;
+    }
+    /* Which queue has news is not said here: each vector the queues use (a driver looks at its rings). */
+    uint32_t sent = 0;
+    for (int i = 0; i < v->nq; i++) {
+        uint16_t vec = v->msix_q[i];
+        if (vec < v->msix_n && !((sent >> vec) & 1)) {
+            sent |= 1u << vec;
+            msix_send(v, vec);
+        }
+    }
 }
 
 void hv_virtio_config_changed(HvVirtio *v) {
     v->config_gen++;
     v->isr |= 2;
-    hv_pci_set_intx(&v->pci, 1);
+    if (msix_on(v)) msix_send(v, v->msix_config);
+    else hv_pci_set_intx(&v->pci, 1);
+}
+
+void hv_virtio_enable_msix(HvVirtio *v, int n) {
+    if (n < 1) return;
+    if (n > HV_VIRTIO_MSIX_MAX) n = HV_VIRTIO_MSIX_MAX;
+    v->msix_n = (uint16_t)n;
+    v->msix_config = NO_VECTOR;
+    for (int i = 0; i < HV_VIRTQ_MAX; i++) v->msix_q[i] = NO_VECTOR;
+    for (int i = 0; i < n; i++) v->msix_table[i][3] = 1; /* masked until the driver sets it up */
+    uint8_t *c = v->pci.config;
+    c[0x71] = MSIX_CAP; /* after the notify capability, the last one */
+    c[MSIX_CAP] = 0x11;
+    c[MSIX_CAP + 1] = 0;
+    c[MSIX_CAP + 2] = (uint8_t)(n - 1); /* table size - 1; enable and function mask in the high byte */
+    c[MSIX_CAP + 3] = 0;
+    v->pci.wmask[MSIX_CAP + 3] = 0xc0;
+    uint32_t table = MSIX_TABLE | BAR, pba = MSIX_PBA | BAR;
+    memcpy(c + MSIX_CAP + 4, &table, 4);
+    memcpy(c + MSIX_CAP + 8, &pba, 4);
 }
 
 int hv_virtq_pop(HvVirtio *v, int qi, HvVirtqElem *e) {

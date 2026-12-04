@@ -16,6 +16,8 @@ struct SessionView: View {
     @State private var blocksPerSecond: Double = 0
     @State private var framesOut: UInt64 = 0
     @State private var framesIn: UInt64 = 0
+    @State private var balloonMB: Int = -1 // what the Mac has handed back; -1: no balloon
+    @State private var balloonAsk: Int = 0
     @State private var log: [String] = []
     @State private var started = Date()
     @State private var thermalState = ProcessInfo.processInfo.thermalState
@@ -534,6 +536,7 @@ struct SessionView: View {
         cpusOn = henge_vm_cpus_on()
         framesOut = henge_vm_net_frames(1)
         framesIn = henge_vm_net_frames(0)
+        balloonMB = henge_vm_balloon(-1)
         helperRunning = Sharing.helperRunning
         helperVersion = Sharing.helperVersion
         log = HengeLog.recentLines(30)
@@ -548,6 +551,20 @@ struct SessionView: View {
                     LabeledContent("Translated blocks", value: String(format: "%.1f M/s", blocksPerSecond / 1e6))
                     LabeledContent("Network frames", value: "\(framesOut) out, \(framesIn) in")
                     LabeledContent("Up", value: "\(Int(Date().timeIntervalSince(started))) s")
+                }
+                if balloonMB >= 0 {
+                    Section("Memory") {
+                        LabeledContent("Taken back", value: balloonAsk > balloonMB ? "\(balloonMB) of \(balloonAsk) MB" : "\(balloonMB) MB")
+                        Button("Take Back 1 GB More") {
+                            balloonAsk = max(balloonAsk, balloonMB) + 1024
+                            balloonMB = henge_vm_balloon(balloonAsk)
+                            HengeLog.log("session", "memory: asked the Mac for \(balloonAsk) MB back")
+                        }
+                        .disabled(bootRAM > 0 && max(balloonAsk, balloonMB) + 1024 > Int(bootRAM) / 2)
+                        LabeledContent("Free for Henge", value: ByteText.string(UInt64(henge_available_memory())))
+                        Text("The Mac's memory is this iPad's memory too. Taking some back makes macOS drop caches and swap a little sooner, and gives iPadOS room, so it swaps Henge less and Pause saves faster. macOS hands it over a gigabyte at a time and does not take it back: the Mac has it again once it restarts. Up to half the Mac's memory.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                 }
                 Section("Display") {
                     Toggle("Color matching", isOn: $matchScreenColors)

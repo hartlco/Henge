@@ -326,9 +326,12 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     if (!order) b->mouse = hv_virtio_input_create(m, b->pcie, HV_VINPUT_MOUSE);
     if (!cfg->omit_sound_device && !getenv("HV_NO_SOUND")) b->snd = hv_virtio_snd_create(m, b->pcie);
     if ((aux && !b->aux_blk) || (root && !b->root_blk)) return -1;
-    if (getenv("HV_BALLOON")) {
+    /* The memory balloon, asked for nothing until the host wants memory back. HV_BALLOON=off leaves it out;
+       HV_BALLOON=MB asks for that much from the start. */
+    const char *bal = getenv("HV_BALLOON");
+    if (!bal || strcmp(bal, "off")) {
         b->balloon = hv_virtio_balloon_create(m, b->pcie, b->ram, VMAPPLE_MEM, ram_size, b->ram_fd);
-        hv_virtio_balloon_set_target(b->balloon, (uint64_t)atoll(getenv("HV_BALLOON")) << 20);
+        if (bal) hv_virtio_balloon_set_target(b->balloon, (uint64_t)atoll(bal) << 20);
     }
     /* Installer boots (the ROM goes to DFU) get the USB device port, as VZ gives it. */
     if (cfg->run_installer1 || cfg->run_installer2) {

@@ -872,7 +872,7 @@ static void test_virtio_balloon(void) {
     rd8(bar + 0x1000); /* clear the ISR */
     hv_virtio_balloon_set_target(b, 1 << 20);
     hv_virtio_balloon_poll(b);
-    check("num_pages in 4 KB pages", rd32(bar + 0x2000), 256);
+    check("num_pages: actual + the 16 KB pages wanted (macOS's)", rd32(bar + 0x2000), 64);
     check("config change in the ISR", rd8(bar + 0x1000) & 2, 2);
     /* three 16 KB pages of 0x5a: the first and third listed whole, the second missing a quarter */
     memset(ram(pages), 0x5a, 3 * 0x4000);
@@ -883,6 +883,9 @@ static void test_virtio_balloon(void) {
     offer(inq, 0);
     wr16(bar + 0x3000, 0);
     check("inflate element used", used_idx(inq), 1);
+    check("used length: the bytes of page numbers (macOS counts them)", rd32(inq + 0x2000 + 4 + 4), 44);
+    check("num_pages: what the driver will hold, so it stops", rd32(bar + 0x2000), 11);
+    wr32(bar + 0x2000 + 4, 11); /* the driver counts them */
     check("two whole pages given back", b->given_back, 2);
     check("the page missing a quarter kept", b->partial, 1);
     check("given-back page reads zero", rd32(pages), 0);
@@ -899,9 +902,23 @@ static void test_virtio_balloon(void) {
     check("one number per 16 KB page: both given back", b->given_back, 4);
     check("...and read zero", rd8(pages + 0x10000) | rd8(pages + 0xc000), 0);
     /* the driver says how much it holds */
+    check("actual counted", hv_virtio_balloon_actual(b), 11 << 12);
     wr32(bar + 0x2000 + 4, 256);
     check("actual read back", hv_virtio_balloon_actual(b), 1 << 20);
-    check("num_pages stays the host's", (wr32(bar + 0x2000, 7), rd32(bar + 0x2000)), 256);
+    check("num_pages stays the host's", (wr32(bar + 0x2000, 7), rd32(bar + 0x2000)), 13);
+    hv_virtio_balloon_poll(b);
+    check("a step under way: nothing new asked", rd32(bar + 0x2000), 13);
+    hv_virtio_balloon_set_target(b, 0);
+    hv_virtio_balloon_poll(b);
+    check("resting after the driver counted pages: nothing asked", rd32(bar + 0x2000), 13);
+    b->counted_at = 0; /* rested */
+    hv_virtio_balloon_poll(b);
+    check("less wanted: nothing asked (macOS never gives pages back)", rd32(bar + 0x2000), 256);
+    wr32(bar + 0x2000 + 4, 256);
+    b->counted_at = 0;
+    hv_virtio_balloon_set_target(b, 1 << 20);
+    hv_virtio_balloon_poll(b);
+    check("holds what is wanted: num_pages = actual", rd32(bar + 0x2000), 256);
     /* deflate the first page */
     put_pfns(list, pfn, 4);
     put_desc(deq, 0, list, 16, 0, 0);
@@ -910,6 +927,13 @@ static void test_virtio_balloon(void) {
     check("deflate element used", used_idx(deq), 1);
     check("deflated page taken back", b->taken_back, 1);
     check("page numbers outside RAM ignored", b->out_of_ram, 0);
+    /* the Mac restarts: the driver resets the device and has all its memory again */
+    uint8_t st = rd8(bar + 0x14);
+    wr8(bar + 0x14, 0);
+    hv_virtio_balloon_poll(b);
+    check("restart: actual cleared", hv_virtio_balloon_actual(b), 0);
+    check("restart: nothing wanted", b->target, 0);
+    wr8(bar + 0x14, st);
     /* anonymous RAM (the phone's): pages are marked reusable */
     HvVirtioBalloon *a = hv_virtio_balloon_create(&m, board.pcie, board.ram, VMAPPLE_MEM, RAM_SIZE, -1);
     int aslot = (int)find_slot(0x1af4, 0x1045, 1);
@@ -921,6 +945,46 @@ static void test_virtio_balloon(void) {
     wr16(abar + 0x3000, 0);
     check("anonymous: page given back", a->given_back, 1);
     check("anonymous: madvise did not fail", a->failed, 0);
+
+    /* MSI-X (what macOS uses: it hears of config changes no other way): table entry 0 -> the GIC's MSI frame */
+    uint64_t cfg = VMAPPLE_PCIE_ECAM + ((uint64_t)slot << 15);
+    uint8_t cap = rd8(cfg + 0x34), msix = 0;
+    while (cap) {
+        if (rd8(cfg + cap) == 0x11) msix = cap;
+        cap = rd8(cfg + cap + 1);
+    }
+    check("MSI-X capability", msix != 0, 1);
+    check("MSI-X: three vectors", (rd16(cfg + msix + 2) & 0x7ff) + 1, 3);
+    check("MSI-X table in BAR 4", rd32(cfg + msix + 4) & 7, 4);
+    uint64_t table = bar + (rd32(cfg + msix + 4) & ~7u);
+    const int intid = VMAPPLE_MSI_BASE + 5;
+    wr32(table + 0, (uint32_t)(VMAPPLE_GIC_MSI + 0x40));
+    wr32(table + 4, 0);
+    wr32(table + 8, (uint32_t)intid);
+    wr32(table + 12, 0); /* unmasked */
+    wr16(bar + 0x10, 0); /* config vector 0 */
+    check("config vector set", rd16(bar + 0x10), 0);
+    wr16(bar + 0x10 + 0x6, 0); /* queue_select 0 */
+    wr16(bar + 0x1a, 0);
+    check("queue vector set", rd16(bar + 0x1a), 0);
+    wr16(bar + 0x10, 9);
+    check("a vector past the table: NO_VECTOR", rd16(bar + 0x10), 0xffff);
+    wr16(bar + 0x10, 0);
+    wr16(cfg + msix + 2, 0x8000); /* enable */
+    board.gic->latch[intid] = 0;
+    check("not pending before", board.gic->latch[intid], 0);
+    hv_virtio_balloon_set_target(b, 1 << 21);
+    hv_virtio_balloon_poll(b);
+    check("config change: the message reached the GIC", board.gic->latch[intid], 1);
+    board.gic->latch[intid] = 0;
+    wr32(table + 12, 1); /* masked: held as pending */
+    hv_virtio_balloon_set_target(b, 1 << 22);
+    hv_virtio_balloon_poll(b);
+    check("masked: not sent", board.gic->latch[intid], 0);
+    check("masked: pending bit", rd32(table + 0x400) & 1, 1);
+    wr32(table + 12, 0);
+    check("unmasked: sent", board.gic->latch[intid], 1);
+    board.gic->latch[intid] = 0;
 }
 
 /* FIPS-197 appendix C.1: AES-128, key 000102..0f, plaintext 00112233..ff. */

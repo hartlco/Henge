@@ -9,15 +9,16 @@
    number of pages; the guest's kernel takes that many from its own free memory (dropping caches if it must)
    and says which; their host pages go back to the OS. Guest RAM is real memory on the phone, outside Henge's
    footprint, so this is the one way to get it back from a running Mac when iOS runs short.
-   Pages are 4 KB in the protocol (num_pages, actual and the page numbers), 16 KB on the host: a host page is
-   given back once all four of its quarters are in the balloon. */
+   Pages are 4 KB in the protocol (actual and the page numbers), 16 KB on the host: a host page is given back
+   once all four of its quarters are in the balloon. num_pages is how macOS reads it (see virtio_balloon.c). */
 typedef struct HvVirtioBalloon {
     HvVirtio vio;
     uint8_t *ram;
     uint64_t ram_pa, ram_size;
     int ram_fd;                  /* the file under guest RAM (holes are punched in it), or -1: madvise */
-    uint32_t target;             /* 4 KB pages wanted, set from any thread; applied under the device lock */
-    uint32_t applied;            /* the target the guest was last told */
+    uint32_t target;             /* 16 KB pages wanted (TARGET_SHIFT), set from any thread; applied under the device lock */
+    uint32_t applied;            /* the target the last step was asked for */
+    uint64_t counted_at;         /* when the driver last counted pages (CLOCK_MONOTONIC ns) */
     /* Counters (16 KB host pages unless said otherwise) */
     uint64_t inflated_pfns, deflated_pfns, given_back, taken_back, partial, out_of_ram, failed;
     int told_pattern;
