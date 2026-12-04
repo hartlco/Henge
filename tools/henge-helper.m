@@ -115,6 +115,7 @@ static NSString *sizeText(NSInteger mb) {
 @property NSInteger lastChange;
 @property BOOL audioSaving, audioKnown, quietOn, quietKnown, busy;
 @property NSInteger downloadedMB; /* macOS updates downloaded and kept, -1 unknown */
+@property BOOL mlGPU; /* the CoreML MLE5Engine feature flag is off (see toggleMLGPU:) */
 @property(weak) NSMenuItem *quietItem, *removeItem; /* in the open menu, updated when their state comes in */
 @property NSString *alertedHeat;
 @end
@@ -278,6 +279,10 @@ static NSMenuItem *info(NSString *title) {
     [menu addItem:remove];
     self.quietItem = quiet;
     self.removeItem = remove;
+    self.mlGPU = self.mlGPUOn;
+    NSMenuItem *ml = [self action:@"Machine Learning on the GPU" selector:@selector(toggleMLGPU:) on:self.mlGPU];
+    ml.enabled = !self.busy;
+    [menu addItem:ml];
     [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *pause = [self action:@"Pause Mac…" selector:@selector(pauseMac:) on:NO];
     pause.enabled = self.connected;
@@ -683,6 +688,45 @@ static NSString *const QuietText = @"macOS downloads updates by itself, whole ne
     if ([self alert:@"Turn on Quiet Mac?" text:[QuietText stringByAppendingString:@" You can change this later in the Henge Helper menu."]
             buttons:@[ @"Turn On", @"Not Now" ]] == NSAlertFirstButtonReturn)
         [self setQuiet:YES];
+}
+
+// Machine Learning on the GPU. Core ML runs ML Program models (Capture One's Enhanced Denoise among them) through its
+// newer engine, E5, which never uses the Mac's paravirtual GPU: MPSGraph's ahead-of-time compile wants a native
+// applegpu_g* architecture and this GPU reports AIR (air64_v27). The classic engine does use it once Henge has cleared
+// kern.hv_vmm_present (host/dt_fixup.c, 2 minutes after the Mac starts). Core ML picks the engine from the feature flag
+// CoreML/MLE5Engine, which macOS reads from this file when it starts. Lab, 4 conv layers: GPU 13 ms, E5 on the
+// emulated CPU 62 ms; a model the app keeps on the CPU runs slower on the classic engine (91 ms).
+static NSString *const MLFlagFile = @"/Library/Preferences/FeatureFlags/Domain/CoreML.plist";
+
+- (BOOL)mlGPUOn {
+    NSDictionary *flags = [NSDictionary dictionaryWithContentsOfFile:MLFlagFile];
+    NSDictionary *e5 = flags[@"MLE5Engine"];
+    return [e5 isKindOfClass:NSDictionary.class] && [e5[@"Enabled"] isKindOfClass:NSNumber.class] && ![e5[@"Enabled"] boolValue];
+}
+
+- (void)toggleMLGPU:(id)sender {
+    (void)sender;
+    BOOL on = self.mlGPUOn;
+    NSString *text = on ? @"Core ML goes back to its newer engine, which runs on the emulated CPU here. macOS asks for your password; restart the Mac "
+                          @"to finish."
+                        : @"Apps that use Core ML, Capture One's Enhanced Denoise among them, run their models on the GPU instead of the emulated "
+                          @"CPU: several times faster in Henge's tests. A model an app keeps on the CPU gets slower; if an app does, turn this off "
+                          @"again. macOS asks for your password. Restart the Mac to finish, and wait about two minutes after it starts before "
+                          @"opening such an app.";
+    if ([self alert:on ? @"Turn off Machine Learning on the GPU?" : @"Turn on Machine Learning on the GPU?" text:text
+            buttons:@[ on ? @"Turn Off" : @"Turn On", @"Cancel" ]] != NSAlertFirstButtonReturn)
+        return;
+    NSString *plist = @"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+                      @"\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>MLE5Engine</key><dict>"
+                      @"<key>Enabled</key><false/></dict></dict></plist>\n";
+    NSString *command = on ? [NSString stringWithFormat:@"rm -f '%@'", MLFlagFile]
+                           : [NSString stringWithFormat:@"mkdir -p '%@' && printf '%%s' '%@' > '%@' && chmod 644 '%@'",
+                                                        MLFlagFile.stringByDeletingLastPathComponent, plist, MLFlagFile, MLFlagFile];
+    [self asAdmin:command prompt:on ? @"Henge Helper wants to put Core ML back on its newer engine." : @"Henge Helper wants to let Core ML use the GPU."
+             done:^(BOOL ok, BOOL cancelled) {
+                 if (ok) [self alert:@"Restart the Mac to finish" text:@"macOS reads this setting when it starts." buttons:@[ @"OK" ]];
+                 else if (!cancelled) [self alert:@"Nothing was changed" text:@"The change failed. Try again in a moment." buttons:@[ @"OK" ]];
+             }];
 }
 
 // ---- updating itself ----
