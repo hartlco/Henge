@@ -9,7 +9,7 @@
    back out of the compressor, and swap-ins (iPads with M-series chips swap compressed memory to storage). Counters
    are since the process started; the sizes are now. About two microseconds. */
 typedef struct HvHostMem {
-    uint64_t faults, pageins, decompressions, swapins;
+    uint64_t faults, pageins, decompressions, swapins; /* swapins: bytes */
     uint64_t resident, compressed, footprint; /* bytes */
 } HvHostMem;
 

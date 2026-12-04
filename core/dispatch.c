@@ -983,10 +983,10 @@ static void print_stats(HvCpu *cpu) {
             hv_host_mem(&h);
             if (last.faults && h.faults >= last.faults && h.decompressions >= last.decompressions && h.swapins >= last.swapins)
                 fprintf(stderr, "  host memory: %.0f MB resident, %.0f MB compressed, footprint %.0f MB; %.0f faults/s, %.0f pageins/s; "
-                                "code region %s; %.0f decompressions/s, %.0f swap-ins/s\n",
+                                "code region %s; %.0f decompressions/s, %.1f MB/s swapped in\n",
                         h.resident / 1048576.0, h.compressed / 1048576.0, h.footprint / 1048576.0, (double)(h.faults - last.faults) / dt,
                         (double)(h.pageins - last.pageins) / dt, m->jit.wired ? "wired" : "not wired",
-                        (double)(h.decompressions - last.decompressions) / dt, (double)(h.swapins - last.swapins) / dt);
+                        (double)(h.decompressions - last.decompressions) / dt, (double)(h.swapins - last.swapins) / dt / 1048576.0);
             last = h;
         }
         /* Which macOS the guest runs, so a log's guest PCs (busiest sites, cpus) can be named: once per machine, after
