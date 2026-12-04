@@ -70,9 +70,10 @@ static int is_dtb(const uint8_t *b, uint64_t avail) {
    path"), although the paravirtual GPU runs the same convolutions about 7x faster than the emulated CPU. Clearing it
    lets Core ML pick the GPU. Not at boot: with it 0 from the start watchdogd crashes and the guest panics (24G90). The
    kernel answers the sysctl from this blob on every call (PE_get_default), so clearing it once launchd's boot-time
-   decisions are made (watchdogd is simply not started in a VM) reaches every app started later. On by default, 120 s
-   after the watch starts; HV_HIDE_VMM=0 leaves the flag alone, HV_HIDE_VMM=N waits N seconds (at least 30). A 4-byte
-   1 becomes 0; nothing else changes. */
+   decisions are made (watchdogd is simply not started in a VM) reaches every app started later. On by default, 60 s
+   after the watch starts (an iPad cold boot draws its first screen by 21 s, a lab boot is settled by 30 s; launchd
+   decides about watchdogd long before either); HV_HIDE_VMM=0 leaves the flag alone, HV_HIDE_VMM=N waits N seconds
+   (at least 30). A 4-byte 1 becomes 0; nothing else changes. */
 static int vmm(uint8_t *data, uint32_t len) {
     if (!vmm_now || len != 4 || le32(data) != 1) return 0;
     memset(data, 0, 4);
@@ -209,7 +210,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
         else snprintf(want_model, sizeof want_model, "%s", model_id);
     }
     const char *hv = getenv("HV_HIDE_VMM");
-    hide_vmm = !hv ? 120 : atoi(hv) <= 0 ? 0 : atoi(hv) < 30 ? 120 : atoi(hv);
+    hide_vmm = !hv ? 60 : atoi(hv) <= 0 ? 0 : atoi(hv) < 30 ? 60 : atoi(hv);
     vmm_now = 0;
     active = want_name[0] || want_model[0] || hide_vmm;
     if (active) {
