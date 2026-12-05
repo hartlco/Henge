@@ -76,6 +76,9 @@ typedef struct HvStats {
     uint64_t evict_phase[3];  /* of those ticks: caches, blocks and hash; the slots; the instruction-cache lines */
     uint64_t evict_faults;    /* page faults in the process while evicting (the other CPUs are parked): pages that had
                                  to come back, or be mapped again, for the branches rewritten */
+    uint64_t evict_phase_faults[2];  /* of evict_faults: in phase 0 (caches, blocks and hash), in phase 1 (the slots) */
+    uint64_t evict_warm_ticks, evict_warm_faults; /* reading those pages back first, with the other CPUs running on
+                                                     (evict_warm): host ticks, and the process's page faults meanwhile */
     uint64_t flush_smc, flush_ic, flush_full;  /* why translations were dropped */
     uint64_t chained, ijc_fills, ijc_resets;
     uint64_t xchained;

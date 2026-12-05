@@ -132,6 +132,8 @@ void hv_evict_blocks(HvMachine *m) {
     m->stats.evict_blocks += dropped;
     uint64_t t1 = mach_absolute_time();
     m->stats.evict_phase[0] += t1 - t0;
+    uint64_t faults1 = task_faults(NULL);
+    if (faults1 >= faults0) m->stats.evict_phase_faults[0] += faults1 - faults0;
     /* The words rewritten below, for one instruction-cache pass at the end. */
     static uint32_t **words;
     static size_t nwords_cap;
@@ -220,6 +222,8 @@ void hv_evict_blocks(HvMachine *m) {
     m->slot_take = 0;
     uint64_t t2 = mach_absolute_time();
     m->stats.evict_phase[1] += t2 - t1;
+    uint64_t faults2 = task_faults(NULL);
+    if (faults2 >= faults1) m->stats.evict_phase_faults[1] += faults2 - faults1;
     hv_jit_finish_words(r, words, nwords);
     m->stats.evict_phase[2] += mach_absolute_time() - t2;
     if (poison_on()) { /* HV_JIT_POISON: anything still leading into the segment faults there */
@@ -230,6 +234,114 @@ void hv_evict_blocks(HvMachine *m) {
     if (faults >= faults0) m->stats.evict_faults += faults - faults0;
     m->stats.evict_ticks += mach_absolute_time() - t0;
 }
+
+/* Before every CPU stops for an eviction: read back the pages it will touch, on the CPU that needs the room, while
+   the others run on. Under memory pressure iPadOS compresses what Henge has not used for a while, and the
+   bookkeeping of the oldest segment's exits is just that: editing photos on an iPad (build 178, 8 GB guest, 4-8 GB of
+   the app compressed), evictions took 100-700 ms each with every guest CPU stopped, nearly all of it in the slot
+   arrays (174K page faults over 189 evictions) -- the Mac froze for that long, every minute or two. Read first, the
+   stopped part is the work alone.
+   Only reads, of arrays that never move, with every index read checked: the other CPUs change them as it goes. The
+   one list that can move (seg_slots, should a CPU with room left in the segment add a block there) is copied under the
+   translation lock. The CPU is parked meanwhile, so nobody waits for its acknowledgements, and a flush can go ahead. */
+static void park(HvCpu *cpu);
+static void unpark(HvCpu *cpu);
+#define WARM(p) (sink += *(const volatile uint8_t *)(p))
+static uint64_t warm_sink; /* so the reads are not optimized away */
+
+static void warm_xlist(HvMachine *m, uint32_t idx, uint64_t *sinkp) {
+    uint64_t sink = 0, xpa = m->slot_xpa[idx];
+    if (xpa) {
+        uint32_t prev = m->slot_xprev[idx], next = m->slot_xnext[idx];
+        if (prev && prev - 1u < m->max_slots) WARM(&m->slot_xnext[prev - 1u]);
+        else {
+            HvRam *ram = hv_ram_lookup(m, xpa & ~1ull);
+            uint64_t pg = ram ? (xpa - ram->pa) >> HV_TLB_PAGE_BITS : 0;
+            if (ram && pg < ram->npages) WARM(&ram->xhead[pg]);
+        }
+        if (next && next - 1u < m->max_slots) WARM(&m->slot_xprev[next - 1u]);
+    }
+    *sinkp += sink;
+}
+
+static void evict_warm(HvCpu *cpu) {
+    HvMachine *m = cpu->m;
+    HvJitRegion *r = &m->jit;
+    if (!r->seg_words || r->too_big) return; /* a full flush: nothing old to read back */
+    static int on = -1; /* HV_EVICT_WARM=0: stop at once, as before */
+    if (on < 0) on = !getenv("HV_EVICT_WARM") || atoi(getenv("HV_EVICT_WARM")) != 0;
+    if (!on) return;
+    uint64_t t0 = mach_absolute_time(), f0 = task_faults(NULL), sink = 0;
+    uint32_t seg = hv_jit_evict_peek(r), max = m->max_slots;
+    pthread_mutex_lock(&m->tr_mu);
+    uint32_t nown = m->seg_slots_len[seg];
+    uint32_t *own = nown ? malloc((size_t)nown * sizeof *own) : NULL;
+    if (own) memcpy(own, m->seg_slots[seg], (size_t)nown * sizeof *own);
+    else nown = 0;
+    pthread_mutex_unlock(&m->tr_mu);
+    if (cpu->pc_state) {
+        hv_big_unlock(m);
+        park(cpu);
+    }
+    /* Phase 0: the segment's blocks, and their neighbours on the hash chains. */
+    uint32_t c = m->seg_chunk_head[seg];
+    for (uint32_t n = 0; c < m->nblock_chunks && n < m->nblock_chunks; n++, c = m->chunk_next[c]) {
+        uint32_t len = m->chunk_len[c];
+        if (len > m->block_chunk) len = m->block_chunk;
+        const HvBlock *arr = &m->blocks[(size_t)c * m->block_chunk];
+        for (uint32_t i = 0; i < len; i++) {
+            const HvBlock *b = &arr[i], *next = b->next;
+            uint32_t prev = b->hash_prev;
+            if (prev && prev - 1u < m->max_blocks) WARM(&m->blocks[prev - 1u]);
+            else WARM(&m->hash[hv_block_hash(b->va, b->pa, b->flags)]);
+            if (next >= m->blocks && next < m->blocks + m->max_blocks) WARM(next);
+        }
+    }
+    /* Phase 1: the free and discarded slots... */
+    uint32_t nfree = __atomic_load_n(&m->nslot_free, __ATOMIC_RELAXED);
+    for (size_t i = 0, end = (size_t)nfree + nown < max ? (size_t)nfree + nown : max; i < end; i += 1024) WARM(&m->slot_free[i]);
+    uint32_t k = __atomic_load_n(&m->slot_trash_head, __ATOMIC_RELAXED);
+    for (uint32_t n = 0; k && k - 1u < max && n < max; n++) k = m->slot_xnext[k - 1u];
+    /* ...the exits of the segment's own blocks... */
+    for (uint32_t i = 0; i < nown; i++) {
+        uint32_t idx = own[i];
+        if (idx >= max) continue;
+        uint8_t tag = m->slot_tseg[idx] & (uint8_t)~HV_SLOT_PATCHED;
+        if (!tag) continue;
+        if (tag - 1u < HV_JIT_MAX_SEGS) WARM(&hv_incoming_bits(m, tag - 1u)[idx >> 6]);
+        WARM(&m->slots[idx]);
+        warm_xlist(m, idx, &sink);
+    }
+    free(own);
+    /* ...and the exits elsewhere chained into it. */
+    const uint64_t *incoming = hv_incoming_bits(m, seg);
+    uint32_t used = m->incoming_used[seg];
+    if (used > m->incoming_stride) used = m->incoming_stride;
+    for (uint32_t w = 0; w < used; w++) {
+        uint64_t bits = __atomic_load_n(&incoming[w], __ATOMIC_RELAXED);
+        while (bits) {
+            uint32_t idx = w * 64 + (uint32_t)__builtin_ctzll(bits);
+            bits &= bits - 1;
+            if (idx >= max) break;
+            WARM(&m->slot_tseg[idx]);
+            WARM(&m->slots[idx]);
+            warm_xlist(m, idx, &sink);
+            WARM(&m->slot_site[idx]);
+            WARM(&m->slot_stub[idx]);
+            WARM(&m->slot_cond[idx]);
+        }
+    }
+    __atomic_add_fetch(&warm_sink, sink + k, __ATOMIC_RELAXED);
+    if (cpu->pc_state) {
+        unpark(cpu);
+        hv_big_lock(m);
+    }
+    HvStats *st = hv_cpu_stats(cpu);
+    uint64_t f1 = task_faults(NULL);
+    st->evict_warm_ticks += mach_absolute_time() - t0;
+    if (f1 >= f0) st->evict_warm_faults += f1 - f0;
+}
+#undef WARM
 
 /* Ask for room: an eviction, unless something wants (or the ring needs) a full flush. */
 static void request_evict(HvMachine *m) {
@@ -442,6 +554,15 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     pthread_mutex_unlock(&m->tr_mu);
     return b;
 evict:
+    if (!__atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST)) {
+        /* Read back what the eviction will touch first (others run on), unless one is already on its way. If another
+           CPU took a segment back meanwhile, there is room again: no second eviction. */
+        uint64_t before = m->stats.evictions + m->stats.block_flushes;
+        pthread_mutex_unlock(&m->tr_mu);
+        evict_warm(cpu);
+        pthread_mutex_lock(&m->tr_mu);
+        if (m->stats.evictions + m->stats.block_flushes != before) goto flush;
+    }
     request_evict(m);
     goto flush;
 flush_unlocked:
@@ -959,13 +1080,13 @@ static void print_stats(HvCpu *cpu) {
 #define RATE(f) ((double)(s->f - last->f) / dt)
     fprintf(stderr,
             "stats %5.0fs: blocks %.2fM/s, translated %.0f/s (again: va %.0f%% va+pa %.0f%%; %.0f%% of time, %.1f insns, %.1fx), slow mem %.0fK/s, mrs %.0fK/s msr %.0fK/s sys %.0fK/s, "
-            "exc %.0f/s irq %.0f/s, tlb flush %.0f/s, fetch walks %.0fK/s, wfi %.0f/s (%.0f%% idle), flushes %.0f/s (smc %.0f ic %.0f full %.0f), blocks held %d (%.0f MB, %llu full flushes, %llu evictions: %.0f ms (blocks %.0f, exits %.0f, icache %.0f), %.0fK blocks dropped, %.0fK exits unchained, %.0fK through slot alone, %llu page faults), chained %.0f/s ijc fills %.0fK/s resets %.0f/s, el%u pc %llx\n",
+            "exc %.0f/s irq %.0f/s, tlb flush %.0f/s, fetch walks %.0fK/s, wfi %.0f/s (%.0f%% idle), flushes %.0f/s (smc %.0f ic %.0f full %.0f), blocks held %d (%.0f MB, %llu full flushes, %llu evictions: %.0f ms (blocks %.0f, exits %.0f, icache %.0f), %.0fK blocks dropped, %.0fK exits unchained, %.0fK through slot alone, %llu page faults (%llu in caches and blocks, %llu in slots); read back first in %.0f ms with %llu page faults), chained %.0f/s ijc fills %.0fK/s resets %.0f/s, el%u pc %llx\n",
             (double)(now - m->stats_start) / 24e6, RATE(blocks) / 1e6, RATE(translations), 100.0 * RATE(retrans_va) / (RATE(translations) + 1e-9), 100.0 * RATE(retrans_vapa) / (RATE(translations) + 1e-9), 100.0 * (double)(s->translate_ticks - last->translate_ticks) / (double)(now - m->stats_last), RATE(translated_insns) / (RATE(translations) + 1e-9), RATE(translated_words) / (RATE(translated_insns) + 1e-9), RATE(helper[HV_OP_MEM]) / 1e3,
             RATE(helper[HV_OP_MRS]) / 1e3, RATE(helper[HV_OP_MSR]) / 1e3, RATE(helper[HV_OP_SYS]) / 1e3,
             RATE(exceptions), RATE(interrupts), RATE(tlb_flushes), RATE(fetch_walks) / 1e3, RATE(wfi),
             100.0 * (double)(s->wfi_ticks - last->wfi_ticks) / (double)(now - m->stats_last), RATE(block_flushes), RATE(flush_smc),
             RATE(flush_ic), RATE(flush_full), m->nblocks, (double)hv_jit_extent(&m->jit) * 4 / (1 << 20), (unsigned long long)s->flush_full,
-            (unsigned long long)s->evictions, (double)s->evict_ticks / 24e3, (double)s->evict_phase[0] / 24e3, (double)s->evict_phase[1] / 24e3, (double)s->evict_phase[2] / 24e3, (double)s->evict_blocks / 1e3, (double)s->evict_unchained / 1e3, (double)s->evict_slot_only / 1e3, (unsigned long long)s->evict_faults, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
+            (unsigned long long)s->evictions, (double)s->evict_ticks / 24e3, (double)s->evict_phase[0] / 24e3, (double)s->evict_phase[1] / 24e3, (double)s->evict_phase[2] / 24e3, (double)s->evict_blocks / 1e3, (double)s->evict_unchained / 1e3, (double)s->evict_slot_only / 1e3, (unsigned long long)s->evict_faults, (unsigned long long)s->evict_phase_faults[0], (unsigned long long)s->evict_phase_faults[1], (double)s->evict_warm_ticks / 24e3, (unsigned long long)s->evict_warm_faults, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
             (unsigned long long)cpu->pc);
     {
         double tot = 0;

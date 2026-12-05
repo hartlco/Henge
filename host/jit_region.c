@@ -243,6 +243,12 @@ uint32_t hv_jit_evict_next(HvJitRegion *region) {
     return k;
 }
 
+uint32_t hv_jit_evict_peek(const HvJitRegion *region) {
+    size_t seg = region->seg_words, total = seg * region->nseg;
+    size_t end = __atomic_load_n(&region->end, __ATOMIC_RELAXED);
+    return !seg || end >= total ? 0 : (uint32_t)(end / seg);
+}
+
 size_t hv_jit_extent(const HvJitRegion *region) {
     if (region->wrapped) return (size_t)region->seg_words * region->nseg;
     size_t used = region->used, cap = region_cap(region);
