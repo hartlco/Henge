@@ -10,8 +10,11 @@
 
 #define DISK_IO_CHUNK (128u << 20)
 
+uint64_t hv_disk_read_bytes, hv_disk_written_bytes;
+#define COUNT(c, n) __atomic_fetch_add(&(c), (uint64_t)(n), __ATOMIC_RELAXED)
+
 int hv_disk_open(HvDisk *d, const char *path, uint64_t offset, int readonly) {
-    d->wfd = -1;
+    d->wfd = d->rfd = -1;
     d->no_punch = 0;
     d->discarded = 0;
     d->fd = open(path, readonly ? O_RDONLY : O_RDWR);
@@ -37,13 +40,26 @@ int hv_disk_open(HvDisk *d, const char *path, uint64_t offset, int readonly) {
             d->wfd = -1;
         }
     }
+    /* Reads skip the host's cache (F_NOCACHE); HV_READ_CACHE=1 reads through it as before. The guest keeps its own
+       cache of what it reads, in its RAM, so the host's copy is a second one, and on an iPad iPadOS makes room for it
+       partly by compressing the guest's RAM. On the lab Mac, cold and warm reads took as long either way, and the
+       disk image's pages in the host's cache before a big write stayed at 0.4-0.8 GB (what the guest had written), against 0.9-1.5 GB. */
+    const char *rc = getenv("HV_READ_CACHE");
+    if (!rc || !atoi(rc)) {
+        d->rfd = open(path, O_RDONLY);
+        if (d->rfd >= 0 && fcntl(d->rfd, F_NOCACHE, 1) == -1) {
+            close(d->rfd);
+            d->rfd = -1;
+        }
+    }
     return 0;
 }
 
 void hv_disk_close(HvDisk *d) {
     if (d->fd >= 0) close(d->fd);
     if (d->wfd >= 0) close(d->wfd);
-    d->fd = d->wfd = -1;
+    if (d->rfd >= 0) close(d->rfd);
+    d->fd = d->wfd = d->rfd = -1;
 }
 
 int hv_disk_read(HvDisk *d, uint64_t off, void *buf, uint64_t len) {
@@ -51,9 +67,10 @@ int hv_disk_read(HvDisk *d, uint64_t off, void *buf, uint64_t len) {
     uint8_t *p = buf;
     while (len) {
         size_t count = len > DISK_IO_CHUNK ? DISK_IO_CHUNK : (size_t)len;
-        ssize_t n = pread(d->fd, p, count, (off_t)(d->offset + off));
+        ssize_t n = pread(d->rfd >= 0 ? d->rfd : d->fd, p, count, (off_t)(d->offset + off));
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return -1;
+        COUNT(hv_disk_read_bytes, n);
         p += n;
         off += (uint64_t)n;
         len -= (uint64_t)n;
@@ -73,9 +90,13 @@ static ssize_t disk_vector(HvDisk *d, uint64_t off, const struct iovec *buffers,
     do {
         off_t pos = (off_t)(d->offset + off);
         n = write ? pwritev(d->wfd >= 0 ? d->wfd : d->fd, buffers, count, pos)
-                  : preadv(d->fd, buffers, count, pos);
+                  : preadv(d->rfd >= 0 ? d->rfd : d->fd, buffers, count, pos);
     } while (n < 0 && errno == EINTR);
     if (n < 0 && (errno == ENOTSUP || errno == ENOSYS || errno == EINVAL)) return 0;
+    if (n > 0) {
+        if (write) COUNT(hv_disk_written_bytes, n);
+        else COUNT(hv_disk_read_bytes, n);
+    }
     return n > 0 ? n : -1;
 }
 
@@ -95,6 +116,7 @@ int hv_disk_write(HvDisk *d, uint64_t off, const void *buf, uint64_t len) {
         ssize_t n = pwrite(d->wfd >= 0 ? d->wfd : d->fd, p, count, (off_t)(d->offset + off));
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return -1;
+        COUNT(hv_disk_written_bytes, n);
         p += n;
         off += (uint64_t)n;
         len -= (uint64_t)n;

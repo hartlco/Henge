@@ -36,7 +36,7 @@ static os_unfair_lock display_lock = OS_UNFAIR_LOCK_INIT;
 static CFTypeRef display_layer;
 static int display_layer_set;
 static _Atomic(HvPvgLite *) display_pvg; /* published only when the board is ready */
-static HvDisk disk = {.fd = -1, .wfd = -1}, aux = {.fd = -1, .wfd = -1};
+static HvDisk disk = {.fd = -1, .wfd = -1, .rfd = -1}, aux = {.fd = -1, .wfd = -1, .rfd = -1};
 static int machine_created, signals_installed;
 static uint64_t boot_args_offset;
 static double boot_last_scan;

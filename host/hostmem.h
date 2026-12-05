@@ -35,4 +35,29 @@ static inline void hv_host_mem(HvHostMem *o) {
     if (n >= TASK_VM_INFO_REV6_COUNT) o->swapins = (uint64_t)v.ledger_swapins;
 }
 
+/* The whole host's memory, for the logs: what is free, the file cache, wired memory, and the compressor (the memory it
+   takes and what it holds), with its counters since boot. Bytes and counts. */
+typedef struct HvSysMem {
+    uint64_t free, file, wired, compressor, compressed;
+    uint64_t compressions, decompressions, swapouts, swapins;
+} HvSysMem;
+
+static inline int hv_sys_mem(HvSysMem *o) {
+    static mach_port_t host;
+    memset(o, 0, sizeof *o);
+    if (!host) host = mach_host_self();
+    vm_statistics64_data_t v;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&v, &n) != KERN_SUCCESS) return -1;
+    uint64_t page = vm_kernel_page_size;
+    o->free = (uint64_t)(v.free_count - v.speculative_count) * page;
+    o->file = (uint64_t)v.external_page_count * page;
+    o->wired = (uint64_t)v.wire_count * page;
+    o->compressor = (uint64_t)v.compressor_page_count * page;
+    o->compressed = v.total_uncompressed_pages_in_compressor * page;
+    o->compressions = v.compressions, o->decompressions = v.decompressions;
+    o->swapouts = v.swapouts, o->swapins = v.swapins;
+    return 0;
+}
+
 #endif

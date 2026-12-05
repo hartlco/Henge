@@ -12,6 +12,8 @@
 
 #include "exception.h"
 #include "hostmem.h"
+#include "../host/disk.h"
+#include <dispatch/dispatch.h>
 #include "memop.h"
 #include "mmu.h"
 #include "sysreg.h"
@@ -1133,6 +1135,29 @@ static void log_guest_kernel(HvCpu *cpu) {
     }
 }
 
+/* The host's memory pressure level as it changes (DISPATCH_MEMORYPRESSURE_*), for the stats; logged when it changes. */
+static int pressure_level = DISPATCH_MEMORYPRESSURE_NORMAL, pressure_changes;
+
+static const char *pressure_name(int level) {
+    return level & DISPATCH_MEMORYPRESSURE_CRITICAL ? "critical" : level & DISPATCH_MEMORYPRESSURE_WARN ? "warning" : "normal";
+}
+
+static void watch_pressure(void) {
+    static dispatch_source_t src;
+    if (src) return;
+    src = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+                                 DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+                                 dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    if (!src) return;
+    dispatch_source_set_event_handler(src, ^{
+        int level = (int)dispatch_source_get_data(src);
+        __atomic_store_n(&pressure_level, level, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&pressure_changes, 1, __ATOMIC_RELAXED);
+        fprintf(stderr, "hengevm: host memory pressure: %s\n", pressure_name(level));
+    });
+    dispatch_resume(src);
+}
+
 static void print_stats(HvCpu *cpu) {
     /* This uses floating point, and the host FP registers hold the guest's state. */
     hv_fp_leave(cpu);
@@ -1187,6 +1212,25 @@ static void print_stats(HvCpu *cpu) {
                         (double)(h.decompressions - last.decompressions) / dt, (double)(h.swapins - last.swapins) / dt / 1048576.0,
                         h.graphics / 1048576.0, h.graphics_compressed / 1048576.0, h.internal / 1048576.0);
             last = h;
+            /* The whole host: is the room the guest's RAM lost taken by the file cache, by wired memory (another app's
+               graphics, say), or by the compressor itself; and how hard the host is compressing, with its memory
+               pressure level. With the guest's disk traffic (the host caches what the guest writes; its reads too with HV_READ_CACHE=1). */
+            static HvSysMem lsys;
+            static uint64_t lread, lwritten;
+            HvSysMem y;
+            uint64_t rd = __atomic_load_n(&hv_disk_read_bytes, __ATOMIC_RELAXED), wr = __atomic_load_n(&hv_disk_written_bytes, __ATOMIC_RELAXED);
+            if (hv_sys_mem(&y) == 0) {
+                if (lsys.wired && y.compressions >= lsys.compressions && y.decompressions >= lsys.decompressions && y.swapouts >= lsys.swapouts && y.swapins >= lsys.swapins)
+                    fprintf(stderr, "  host system: %.0f MB free, file cache %.0f MB, wired %.0f MB, compressor %.0f MB holding %.0f MB; "
+                                    "%.0f compressions/s, %.0f decompressions/s, %.0f swap-outs/s, %.0f swap-ins/s; pressure %s (%d changes); disk read %.1f MB/s, written %.1f MB/s\n",
+                            y.free / 1048576.0, y.file / 1048576.0, y.wired / 1048576.0, y.compressor / 1048576.0, y.compressed / 1048576.0,
+                            (double)(y.compressions - lsys.compressions) / dt, (double)(y.decompressions - lsys.decompressions) / dt,
+                            (double)(y.swapouts - lsys.swapouts) / dt, (double)(y.swapins - lsys.swapins) / dt, pressure_name(__atomic_load_n(&pressure_level, __ATOMIC_RELAXED)),
+                            __atomic_load_n(&pressure_changes, __ATOMIC_RELAXED), (double)(rd - lread) / dt / 1048576.0, (double)(wr - lwritten) / dt / 1048576.0);
+                lsys = y;
+            }
+            lread = rd, lwritten = wr;
+            watch_pressure();
         }
         /* Which macOS the guest runs, so a log's guest PCs (busiest sites, cpus) can be named: once per machine, after
            its kernel has been up a while. */

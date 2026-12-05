@@ -9,12 +9,16 @@
 typedef struct HvDisk {
     int fd;
     int wfd;         /* writes, past the host's cache (F_NOCACHE); -1: through fd */
+    int rfd;         /* reads, past the host's cache (F_NOCACHE); -1: through fd */
     uint64_t offset;
     uint64_t size;   /* bytes visible to the guest */
     int readonly;
     int no_punch;    /* the file system cannot deallocate ranges: discards are ignored */
     uint64_t discarded; /* bytes given back to the host's file system */
 } HvDisk;
+
+/* Bytes the guest has read and written, all disks together, for the stats. */
+extern uint64_t hv_disk_read_bytes, hv_disk_written_bytes;
 
 int hv_disk_open(HvDisk *d, const char *path, uint64_t offset, int readonly);
 void hv_disk_close(HvDisk *d);
