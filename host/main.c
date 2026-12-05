@@ -546,7 +546,7 @@ static void both_hook(HvCpu *c) {
 }
 
 /* Debugging: HV_INPUT_FILE=path follows a file of lines, for driving a running guest:
-   "click x y", "move x y", "key code" (Linux), "hidkey usage", "hiddown usage", "hidup usage", "shiftkey code", "type words", "wait seconds". */
+   "click x y", "move x y", "scroll dx dy", "steps dx dy n", "fingers dx dy n", "abs x y" (1/10000ths), "key code" (Linux), "hidkey usage", "hiddown usage", "hidup usage", "shiftkey code", "type words", "wait seconds". */
 static void *input_thread(void *unused) {
     (void)unused;
     FILE *f = fopen(getenv("HV_INPUT_FILE"), "a+");
@@ -566,13 +566,30 @@ static void *input_thread(void *unused) {
         }
         at = ftell(f);
         line[strcspn(line, "\n")] = 0;
-        int x, y;
+        int x, y, n;
         /* Input reaches the efficiency cores' policy (HvQos) as the app's does: moves as the pointer, the rest as input. */
         if (sscanf(line, "click %d %d", &x, &y) == 2) hv_qos_input(hv_vm_machine()), pointer_to(x, y), click_here();
         else if (sscanf(line, "move %d %d", &x, &y) == 2) hv_qos_pointer(hv_vm_machine()), pointer_to(x, y);
         else if (sscanf(line, "scroll %d %d", &x, &y) == 2) {
             if (y) hv_vm_mouse_wheel(y);
             if (x) hv_vm_mouse_hwheel(x);
+        }
+        else if (sscanf(line, "abs %d %d", &x, &y) == 2) /* the USB absolute pointer, at x/10000 and y/10000 of the screen */
+            hv_vm_pointer_at(x / 10000.0, y / 10000.0);
+        /* "steps dx dy n": n wheel steps as the iPad's hardware scrolling sends them, 24 a second */
+        else if (sscanf(line, "steps %d %d %d", &x, &y, &n) == 3)
+            for (int i = 0; i < n; i++) hv_vm_scroll_step(x, y), usleep(1000000 / 24);
+        /* "fingers dx dy n": two fingers on the trackpad, as the iPad's two-finger scrolling puts them, moved dx, dy
+           (sensor units) a frame for n frames at 120 a second, then lifted */
+        else if (sscanf(line, "fingers %d %d %d", &x, &y, &n) == 3) {
+            int fx = x > 0 ? 1526 : x < 0 ? 6608 : 4067, fy = y > 0 ? 781 : y < 0 ? 3644 : 2603;
+            uint32_t ms = (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000);
+            hv_vm_scroll_pair(14, 0, fx - 550, fx + 550, fy, ms);
+            for (int i = 0; i < n; i++) {
+                usleep(1000000 / 120), ms += 8, fx += x, fy += y;
+                hv_vm_scroll_pair(14, 1, fx - 550, fx + 550, fy, ms);
+            }
+            hv_vm_scroll_pair(14, 2, fx - 550, fx + 550, fy, ms + 8);
         }
         else if (!strncmp(line, "pointer", 7)) {
             int px = -1, py = -1;

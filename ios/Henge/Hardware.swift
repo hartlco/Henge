@@ -196,6 +196,9 @@ final class HardwareMouse {
     private var twoFingerScroll = false
     private var wheel = ScrollWheel()
     private let scrollFingers = ScrollFingers()
+    /// Wheel steps: the scroll's travel since it started (GameController units), and while it goes sideways, until
+    /// when two fingers carry it.
+    private var sideways = (x: Float(0), y: Float(0), at: TimeInterval(0), until: TimeInterval(0), scrolls: 0)
     /// Click steadying. Pressing a trackpad rolls the finger a little, and iPadOS reports that as motion just
     /// before, during and after the press; a Mac's own trackpad drops it. The steps sent lately, to take back at a
     /// press, and the motion held back while a button is down, until it is clearly a drag.
@@ -286,6 +289,7 @@ final class HardwareMouse {
         resetDrag()
         wheel = ScrollWheel()
         scrollFingers.end()
+        sideways.until = 0
     }
 
     private func attach(_ mouse: GCMouse) {
@@ -397,21 +401,40 @@ final class HardwareMouse {
         if newMode != twoFingerScroll || newScale != scrollScale {
             scrollFingers.end()
             wheel = ScrollWheel()
+            sideways.until = 0
         }
         twoFingerScroll = newMode
         scrollScale = newScale
     }
 
     private func scrolled(dx: Float, dy: Float, time: TimeInterval, stopped: Bool) {
-        if !twoFingerScroll {
-            let step = wheel.move(dx: dx, dy: dy, scale: scrollScale, at: CACurrentMediaTime())
-            if step.x != 0 || step.y != 0 { henge_vm_scroll_step(step.x, step.y) }
-        } else if stopped {
-            scrollFingers.releaseSoon(at: time)
-        } else {
-            // The host reports content motion. Guest fingers move in the opposite direction.
-            scrollFingers.move(dx: dx * -40 * scrollScale, dy: dy * -40 * scrollScale, at: time)
+        let now = CACurrentMediaTime()
+        if twoFingerScroll || now < sideways.until {
+            if dx != 0 || dy != 0 { sideways.until = twoFingerScroll ? 0 : now + 0.25 }
+            if stopped {
+                scrollFingers.releaseSoon(at: time)
+            } else {
+                // The host reports content motion. Guest fingers move in the opposite direction.
+                scrollFingers.move(dx: dx * -40 * scrollScale, dy: dy * -40 * scrollScale, at: time)
+            }
+            return
         }
+        // Wheel steps can't go sideways: macOS's driver for the virtio mouse reads its vertical wheel only. A scroll
+        // that goes more sideways than up or down is carried by two fingers on the guest's trackpad instead, both
+        // ways, until it stops for a moment.
+        if now - sideways.at >= 0.1 { sideways.x = 0; sideways.y = 0 }
+        if dx != 0 || dy != 0 { sideways.at = now }
+        sideways.x += dx
+        sideways.y += dy
+        if abs(sideways.x) >= 4 && abs(sideways.x) > abs(sideways.y) {
+            sideways.scrolls += 1
+            if sideways.scrolls == 1 { HengeLog.log("input", "hardware scrolling: sideways by two fingers") }
+            sideways.until = now + 0.25
+            scrollFingers.move(dx: sideways.x * -40 * scrollScale, dy: 0, at: time)
+            return
+        }
+        let step = wheel.move(dx: 0, dy: dy, scale: scrollScale, at: now)
+        if step.y != 0 { henge_vm_scroll_step(0, step.y) }
     }
 }
 
