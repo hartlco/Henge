@@ -18,7 +18,7 @@ import UIKit
 ///   knob NAME VALUE    a translation knob (core/machine.h)
 ///   cpus N             the CPUs setting (1-6) for the next Mac started; it stays, so set it back afterwards
 ///   env NAME [VALUE]   set (or unset) an engine environment setting for the next Mac started
-///   balloon MB         ask the Mac for that much of its memory back, log what it gave (HV_BALLOON=off: no balloon)
+///   balloon MB         ask the Mac for that much of its memory back (HV_BALLOON set), log what it gave
 ///   snap [NAME]        the Mac's screen (1920x1080) into Documents/NAME.jpg (snap.jpg)
 ///   log TEXT           a marker in henge.log
 ///   stop               stop the Mac
@@ -139,9 +139,9 @@ enum Autopilot {
                 unsetenv(kv[0])
                 HengeLog.log("autopilot", "env \(kv[0]) unset")
             }
-        case "balloon": // "balloon 2048": ask the Mac to hand 2 GB of its memory back (not with HV_BALLOON=off in henge-env.txt)
+        case "balloon": // "balloon 2048": ask the Mac to hand 2 GB of its memory back (needs HV_BALLOON in henge-env.txt)
             let got = henge_vm_balloon(Int(arg) ?? -1)
-            HengeLog.log("autopilot", got < 0 ? "no balloon (HV_BALLOON=off in henge-env.txt)" : "balloon: the Mac has handed over \(got) MB")
+            HengeLog.log("autopilot", got < 0 ? "no balloon (set HV_BALLOON in henge-env.txt)" : "balloon: the Mac has handed over \(got) MB")
         case "log": // already in the log; the wall clock too, to line it up with things measured elsewhere
             HengeLog.log("autopilot", String(format: "at %.3f", Date().timeIntervalSince1970))
         case "stop":
