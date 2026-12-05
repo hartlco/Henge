@@ -11,6 +11,9 @@
 typedef struct HvHostMem {
     uint64_t faults, pageins, decompressions, swapins; /* swapins: bytes */
     uint64_t resident, compressed, footprint; /* bytes */
+    /* Bytes: memory tagged graphics in the footprint (Metal buffers and textures, IOSurfaces), and how much of it is
+       compressed; anonymous memory in all (resident, whether in the footprint or not). */
+    uint64_t graphics, graphics_compressed, internal;
 } HvHostMem;
 
 static inline void hv_host_mem(HvHostMem *o) {
@@ -23,6 +26,11 @@ static inline void hv_host_mem(HvHostMem *o) {
     n = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n) != KERN_SUCCESS) return;
     o->resident = v.resident_size, o->compressed = v.compressed, o->footprint = (uint64_t)v.phys_footprint;
+    o->internal = v.internal;
+    if (n >= TASK_VM_INFO_REV3_COUNT) {
+        o->graphics = (uint64_t)v.ledger_tag_graphics_footprint;
+        o->graphics_compressed = (uint64_t)v.ledger_tag_graphics_footprint_compressed;
+    }
     if (n >= TASK_VM_INFO_REV5_COUNT) o->decompressions = (uint32_t)v.decompressions;
     if (n >= TASK_VM_INFO_REV6_COUNT) o->swapins = (uint64_t)v.ledger_swapins;
 }

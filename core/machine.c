@@ -1,4 +1,5 @@
 #include "machine.h"
+#include "dispatch.h"
 
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -358,6 +359,8 @@ static int init_rest(HvMachine *m) {
     pthread_mutex_init(&m->tr_mu, NULL);
     pthread_mutex_init(&m->stw_mu, NULL);
     pthread_cond_init(&m->stw_cv, NULL);
+    pthread_mutex_init(&m->ahead_mu, NULL);
+    pthread_cond_init(&m->ahead_cv, NULL);
     for (int i = 0; i < HV_MAX_CPUS; i++) {
         pthread_mutex_init(&m->percpu[i].wake_mu, NULL);
         pthread_cond_init(&m->percpu[i].wake_cv, NULL);
@@ -739,6 +742,7 @@ uint64_t hv_stats_blocks(const HvMachine *m) {
 }
 
 void hv_machine_free(HvMachine *m) {
+    hv_evict_ahead_stop(m); /* it reads the tables freed below */
     hv_jit_region_close(&m->jit);
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages);
@@ -792,6 +796,8 @@ void hv_machine_free(HvMachine *m) {
         pthread_mutex_destroy(&m->tr_mu);
         pthread_mutex_destroy(&m->stw_mu);
         pthread_cond_destroy(&m->stw_cv);
+        pthread_mutex_destroy(&m->ahead_mu);
+        pthread_cond_destroy(&m->ahead_cv);
     }
     memset(m, 0, sizeof *m);
 }

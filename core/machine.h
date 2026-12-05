@@ -77,6 +77,7 @@ typedef struct HvStats {
     uint64_t evict_faults;    /* page faults in the process while evicting (the other CPUs are parked): pages that had
                                  to come back, or be mapped again, for the branches rewritten */
     uint64_t evict_phase_faults[2];  /* of evict_faults: in phase 0 (caches, blocks and hash), in phase 1 (the slots) */
+    uint64_t evict_ahead, evict_ahead_ticks, evict_ahead_faults; /* the same done ahead, on its own thread: times, ticks, faults */
     uint64_t evict_warm_ticks, evict_warm_faults; /* reading those pages back first, with the other CPUs running on
                                                      (evict_warm): host ticks, and the process's page faults meanwhile */
     uint64_t flush_smc, flush_ic, flush_full;  /* why translations were dropped */
@@ -412,6 +413,13 @@ typedef struct HvMachine {
     pthread_mutex_t stw_mu;
     pthread_cond_t stw_cv;
     int stw_active;
+    /* A thread of its own reads the next eviction's pages back while the segment before it fills (dispatch.c,
+       evict_ahead): ahead_end is the ring end it last did so for. Started the first time it is needed. */
+    pthread_mutex_t ahead_mu;
+    pthread_cond_t ahead_cv;
+    pthread_t ahead_thread;
+    int ahead_started, ahead_req, ahead_stop;
+    size_t ahead_end;
     pthread_mutex_t big_mu;
     pthread_cond_t big_cv;
     uint64_t big_next, big_serving;
