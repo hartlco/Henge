@@ -1,4 +1,5 @@
 #include "pvg.h"
+#include "pvg_lite.h"
 
 #include <sys/resource.h>
 #import <AppKit/AppKit.h>
@@ -439,6 +440,7 @@ static void iosfc_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     }
     (void)io_done;
     [iosfc mmioWriteAtOffset:off value:v];
+    hv_pvg_lite_mirror_mapper(board->pvg, off, v); /* the video device finds surfaces through pvg_lite's copy */
 }
 
 /* Where the guest's pointer is on the screen (-1 until it has one). */

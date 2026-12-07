@@ -18,6 +18,7 @@
 #include "virtio_net.h"
 #include "virtio_snd.h"
 #include "virtio_balloon.h"
+#include "virtio_vt.h"
 
 /* The virtual Mac: QEMU's vmapple memory map and interrupt numbers (hw/vmapple/vmapple.c). */
 #define VMAPPLE_FIRMWARE   0x00100000ull /* 1 MB: the boot ROM */
@@ -70,6 +71,7 @@ typedef struct HvVmapple {
     HvVirtioInput *keyboard, *mouse;
     HvXhci *usb;             /* USB controller with the keyboard macOS actually uses */
     HvVirtioUsb *vusb;       /* the USB device port an installer talks to (installer boots only) */
+    HvVirtioVt *vt;          /* hardware video decoding on the host's VideoToolbox (HV_VT=1) */
     uint8_t *cfg, *rom, *ram;
     uint64_t ram_size;
     int ram_fd;              /* the file under guest RAM, kept open for the balloon's holes, or -1 */

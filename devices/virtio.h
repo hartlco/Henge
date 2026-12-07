@@ -45,6 +45,7 @@ typedef struct HvVirtio {
     uint32_t config_len;
     void (*notify)(struct HvVirtio *v, int q);
     void (*config_write)(struct HvVirtio *v, uint32_t off, uint64_t val, unsigned size);
+    void (*on_reset)(struct HvVirtio *v); /* the driver reset the device (status 0); optional */
     void *dev;
     /* MSI-X (hv_virtio_enable_msix; 0 vectors: INTx only). Outside the range every device saves (features to
        config_len), so saved Macs without it still load; a device that offers it saves msix_n to msix_pba itself. */

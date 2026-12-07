@@ -91,8 +91,10 @@ static void common_write(HvVirtio *v, uint64_t off, uint64_t val, unsigned size)
         }
         break;
     case 0x14:
-        if ((uint8_t)val == 0) reset(v);
-        else v->status = (uint8_t)val;
+        if ((uint8_t)val == 0) {
+            reset(v);
+            if (v->on_reset) v->on_reset(v);
+        } else v->status = (uint8_t)val;
         break;
     case 0x10: if (v->msix_n) v->msix_config = (uint16_t)val < v->msix_n ? (uint16_t)val : NO_VECTOR; break;
     case 0x1a: if (v->msix_n && q) v->msix_q[v->qsel] = (uint16_t)val < v->msix_n ? (uint16_t)val : NO_VECTOR; break;

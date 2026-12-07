@@ -1,0 +1,566 @@
+#include "virtio_vt.h"
+
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOSurface/IOSurfaceRef.h>
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <stdatomic.h>
+#include <mach/mach_time.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "pcie.h"
+#include "pvg_lite.h"
+
+#define TO_HOST 0
+#define TO_GUEST 1
+
+/* VideoToolbox's host side and the CoreMedia calls it needs, looked up when the device is made: private on both
+   macOS and iPadOS (exported, in the SDKs' tbd files), so a system without them simply gets no device. */
+typedef struct OpaqueCMBlockBuffer *BlockBuffer;
+typedef OSStatus (^SendBlock)(BlockBuffer message);
+static struct {
+    OSStatus (*create)(SendBlock send, CFTypeRef *session);
+    OSStatus (*deliver)(CFTypeRef session, BlockBuffer message, void *unused, IOSurfaceRef *surfaces, uint64_t *ids, long count);
+    void (*invalidate)(CFTypeRef session);
+    void (*complete_invalidate)(CFTypeRef session);
+    OSStatus (*terminate_all)(BlockBuffer *message);
+    OSStatus (*block_create)(CFAllocatorRef, void *, size_t, CFAllocatorRef, const void *, size_t, size_t, uint32_t, BlockBuffer *);
+    size_t (*block_length)(BlockBuffer);
+    OSStatus (*block_copy)(BlockBuffer, size_t, size_t, void *);
+} vt;
+
+static int load_vt(void) {
+    static int loaded = -1;
+    if (loaded >= 0) return loaded;
+    void *h = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_LAZY);
+    void *cm = dlopen("/System/Library/Frameworks/CoreMedia.framework/CoreMedia", RTLD_LAZY);
+    if (h) {
+        vt.create = dlsym(h, "VTParavirtualizationHostSessionCreate");
+        vt.deliver = dlsym(h, "VTParavirtualizationHostSessionDeliverMessageFromGuest");
+        vt.invalidate = dlsym(h, "VTParavirtualizationHostSessionInvalidate");
+        vt.complete_invalidate = dlsym(h, "VTParavirtualizationHostSessionCompleteInvalidate");
+        vt.terminate_all = dlsym(h, "VTParavirtualizationHostSessionCreateTerminateAllSessionsMessage");
+    }
+    if (cm) {
+        vt.block_create = dlsym(cm, "CMBlockBufferCreateWithMemoryBlock");
+        vt.block_length = dlsym(cm, "CMBlockBufferGetDataLength");
+        vt.block_copy = dlsym(cm, "CMBlockBufferCopyDataBytes");
+    }
+    loaded = vt.create && vt.deliver && vt.invalidate && vt.complete_invalidate && vt.terminate_all && vt.block_create &&
+             vt.block_length && vt.block_copy;
+    if (!loaded) fprintf(stderr, "hengevm: video: this system has no VideoToolbox host side; the Mac decodes video itself\n");
+    return loaded;
+}
+
+static uint64_t now_ns(void) {
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    return mach_absolute_time() * tb.numer / tb.denom;
+}
+
+/* ---- surfaces: guest IOSurfaces as host IOSurfaces over the same pages ---- */
+
+static CFNumberRef num(int64_t v) { return CFNumberCreate(NULL, kCFNumberSInt64Type, &v); }
+
+static void put(CFMutableDictionaryRef d, CFStringRef key, int64_t v) {
+    CFNumberRef n = num(v);
+    CFDictionarySetValue(d, key, n);
+    CFRelease(n);
+}
+
+static uint32_t bytes_per_element(uint32_t fourcc, uint64_t width, uint64_t row) {
+    switch (fourcc) {
+    case 'L008': case 'L00h': return 1;
+    case 'L016': case '2C08': return 2;
+    case 'RGhA': return 8;
+    case 'RGfA': return 16;
+    default: break;
+    }
+    uint64_t b = width ? row / width : 4;
+    return b >= 4 ? 4 : b ? (uint32_t)b : 1;
+}
+
+/* The guest surface the mapper names `mapping`, as an IOSurface whose memory is the guest's own pages (no copy
+   either way): the descriptor pvg_metal.m reads ({page table, fourcc, ..., allocation +0x18, width +0x20, height
+   +0x28, row +0x30, plane count +0x3e, first byte +0x60}; planes from +0x80, 0x80 apart) and its 16 KB pages
+   (entries page << 2 | 1; a table page | 3 past 4096 pages), handed to IOSurface as address ranges, as
+   ParavirtualizedGraphics does for Apple's own hosts. */
+/* Why a surface could not be wrapped (the first few of each). */
+static IOSurfaceRef refused(uint64_t mapping, const char *why, uint64_t a, uint64_t b) {
+    static _Atomic int said;
+    if (atomic_fetch_add(&said, 1) < 20)
+        fprintf(stderr, "hengevm: video: surface %llu not wrapped: %s (%llx %llx)\n", (unsigned long long)mapping, why,
+                (unsigned long long)a, (unsigned long long)b);
+    return NULL;
+}
+
+static IOSurfaceRef wrap_surface(HvVirtioVt *d, uint64_t mapping) {
+    if (!d->pvg || mapping >> 32) return refused(mapping, "no graphics device, or not a mapping id", mapping, 0);
+    if (hv_pvg_lite_old_driver(d->pvg)) return refused(mapping, "macOS 14's graphics driver", 0, 0);
+    const uint8_t *desc = hv_pvg_lite_surface(d->pvg, (uint32_t)mapping);
+    if (!desc) return refused(mapping, "the graphics device has no such mapping", hv_pvg_lite_mapper_slot(d->pvg, (uint32_t)mapping), 0);
+    uint8_t dc[0x400];
+    memcpy(dc, desc, sizeof dc); /* the guest may change it meanwhile: one reading */
+    uint32_t list, fourcc, first;
+    uint64_t alloc, width, height, row;
+    memcpy(&list, dc, 4), memcpy(&fourcc, dc + 4, 4), memcpy(&alloc, dc + 0x18, 8), memcpy(&width, dc + 0x20, 8);
+    memcpy(&height, dc + 0x28, 8), memcpy(&row, dc + 0x30, 8), memcpy(&first, dc + 0x60, 4);
+    uint32_t planes = dc[0x3e];
+    enum { PAGE = 0x4000, PER_TABLE = PAGE / 4 };
+    if (!(list & 1) || !alloc || alloc > (1ull << 31) || first >= PAGE || planes > 4)
+        return refused(mapping, "description (list, alloc)", list, alloc);
+    uint64_t npages = (first + alloc + PAGE - 1) / PAGE;
+    if (npages > (uint64_t)PER_TABLE * PER_TABLE) return refused(mapping, "too many pages", npages, 0);
+    const uint32_t *root = hv_pvg_lite_phys(d->pvg, (uint64_t)(list >> 2) << 14, PAGE);
+    if (!root) return refused(mapping, "page list outside guest RAM", list, 0);
+    uint64_t *ranges = malloc(npages * 16);
+    if (!ranges) return NULL;
+    uint64_t bad_at = 0, bad_entry = 0;
+    size_t nr = 0;
+    const uint32_t *table = NULL;
+    uint64_t table_at = ~0ull;
+    for (uint64_t i = 0; i < npages; i++) {
+        uint32_t entry;
+        if (npages <= PER_TABLE) entry = root[i];
+        else {
+            if (i / PER_TABLE != table_at) {
+                uint32_t t = root[i / PER_TABLE];
+                table = (t & 3) == 3 ? hv_pvg_lite_phys(d->pvg, (uint64_t)(t >> 2) << 14, PAGE) : NULL;
+                table_at = i / PER_TABLE;
+            }
+            if (!table) { bad_at = i, bad_entry = root[i / PER_TABLE]; goto bad; }
+            entry = table[i % PER_TABLE];
+        }
+        if ((entry & 3) != 1) { bad_at = i, bad_entry = entry; goto bad; }
+        /* Whole pages: IOSurface takes client ranges only in whole pages (a 4K x420 frame of 24891904 bytes was
+           refused until its last range was), and the guest's pages are the surface's alone. */
+        uint64_t len = PAGE;
+        uint8_t *host = hv_pvg_lite_phys(d->pvg, (uint64_t)(entry >> 2) << 14, len);
+        if (!host) { bad_at = i, bad_entry = entry; goto bad; }
+        if (nr && ranges[2 * (nr - 1)] + ranges[2 * (nr - 1) + 1] == (uint64_t)(uintptr_t)host) ranges[2 * (nr - 1) + 1] += len;
+        else ranges[2 * nr] = (uint64_t)(uintptr_t)host, ranges[2 * nr + 1] = len, nr++;
+    }
+    CFMutableDictionaryRef props = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    put(props, kIOSurfaceWidth, (int64_t)width);
+    put(props, kIOSurfaceHeight, (int64_t)height);
+    put(props, kIOSurfacePixelFormat, fourcc);
+    put(props, kIOSurfaceAllocSize, (int64_t)(npages * PAGE)); /* from the first page's start */
+    if (planes >= 2) {
+        CFMutableArrayRef info = CFArrayCreateMutable(NULL, planes, &kCFTypeArrayCallBacks);
+        for (uint32_t i = 0; i < planes; i++) {
+            const uint8_t *pl = dc + 0x80 + i * 0x80;
+            uint64_t off, size, w, h, r;
+            uint16_t bpe;
+            memcpy(&off, pl + 8, 8), memcpy(&size, pl + 0x18, 8), memcpy(&w, pl + 0x20, 8), memcpy(&h, pl + 0x28, 8);
+            memcpy(&r, pl + 0x30, 8), memcpy(&bpe, pl + 0x38, 2);
+            CFMutableDictionaryRef p = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            put(p, kIOSurfacePlaneWidth, (int64_t)w), put(p, kIOSurfacePlaneHeight, (int64_t)h);
+            put(p, kIOSurfacePlaneBytesPerRow, (int64_t)r), put(p, kIOSurfacePlaneOffset, (int64_t)(first + off));
+            put(p, kIOSurfacePlaneSize, (int64_t)size), put(p, kIOSurfacePlaneBytesPerElement, bpe ? bpe : 1);
+            put(p, kIOSurfacePlaneElementWidth, 1), put(p, kIOSurfacePlaneElementHeight, 1);
+            CFArrayAppendValue(info, p);
+            CFRelease(p);
+        }
+        CFDictionarySetValue(props, kIOSurfacePlaneInfo, info);
+        CFRelease(info);
+    } else {
+        if (first) { /* one plane has no offset to give: none seen so far */
+            CFRelease(props), free(ranges);
+            return refused(mapping, "one plane starting inside a page (first byte)", first, 0);
+        }
+        put(props, kIOSurfaceBytesPerRow, (int64_t)row);
+        put(props, kIOSurfaceBytesPerElement, bytes_per_element(fourcc, width, row));
+    }
+    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)ranges, (CFIndex)(nr * 16));
+    CFDictionarySetValue(props, CFSTR("IOSurfaceAddressRanges"), data); /* kIOSurfaceClientAddressRanges */
+    CFRelease(data);
+    IOSurfaceRef s = IOSurfaceCreate(props);
+    if (!s && getenv("HV_VT_DUMP")) {
+        char path[1024];
+        snprintf(path, sizeof path, "%s/desc-%llu.bin", getenv("HV_VT_DUMP"), (unsigned long long)mapping);
+        FILE *f = fopen(path, "wb");
+        if (f) fwrite(dc, 1, sizeof dc, f), fclose(f);
+        snprintf(path, sizeof path, "%s/ranges-%llu.bin", getenv("HV_VT_DUMP"), (unsigned long long)mapping);
+        if ((f = fopen(path, "wb"))) fwrite(ranges, 16, nr, f), fclose(f);
+    }
+    if (d->log || !s) {
+        static int said;
+        if (said++ < 40)
+            fprintf(stderr, "hengevm: video: surface %llu %.4s %llux%llu row %llu planes %u, %llu bytes in %zu ranges: %s\n",
+                    (unsigned long long)mapping, (const char *)&fourcc, (unsigned long long)width, (unsigned long long)height,
+                    (unsigned long long)row, planes, (unsigned long long)alloc, nr, s ? "wrapped" : "IOSurface refused it");
+    }
+    CFRelease(props);
+    free(ranges);
+    return s;
+bad:
+    free(ranges);
+    return refused(mapping, "page entry (page, entry)", bad_at, bad_entry);
+}
+
+/* Queue only. A retained IOSurface for the mapping, or NULL. */
+static IOSurfaceRef surface_for(HvVirtioVt *d, uint64_t mapping) {
+    CFNumberRef key = num((int64_t)mapping);
+    IOSurfaceRef s = (IOSurfaceRef)CFDictionaryGetValue(d->surfaces, key);
+    if (s) CFRetain(s);
+    else if ((s = wrap_surface(d, mapping))) {
+        CFDictionarySetValue(d->surfaces, key, s);
+        atomic_fetch_add(&d->wraps, 1);
+    } else atomic_fetch_add(&d->wrap_fails, 1);
+    CFRelease(key);
+    return s;
+}
+
+static void unmapped(void *opaque, uint32_t mapping) {
+    HvVirtioVt *d = opaque;
+    dispatch_async((dispatch_queue_t)d->queue, ^{
+        CFNumberRef key = num(mapping);
+        CFDictionaryRemoveValue(d->surfaces, key);
+        CFRelease(key);
+    });
+}
+
+/* ---- the host session ---- */
+
+/* HV_VT_DUMP=FOLDER: every message as a file, for studying the protocol (lab only). */
+static void dump_message(const char *way, const uint8_t *b, size_t n) {
+    static const char *dir;
+    static int checked;
+    static _Atomic unsigned seq;
+    if (!checked) checked = 1, dir = getenv("HV_VT_DUMP");
+    if (!dir || n > (64u << 20)) return;
+    char type[5] = "none", path[1024];
+    size_t at = n >= 0x30 && !memcmp(b + 4, "subs", 4) ? 0x30 : 0;
+    if (n >= at + 12) memcpy(type, b + at + 8, 4);
+    for (int i = 0; i < 4; i++) if (type[i] < '+' || type[i] > 'z') type[i] = '_';
+    snprintf(path, sizeof path, "%s/%05u-%s-%s.bin", dir, atomic_fetch_add(&seq, 1), way, type);
+    FILE *f = fopen(path, "wb");
+    if (f) fwrite(b, 1, n, f), fclose(f);
+}
+
+static void log_bytes(const char *what, const uint8_t *b, size_t n) {
+    fprintf(stderr, "hengevm: video: %s %zu bytes:", what, n);
+    for (size_t i = 0; i < n && i < 64; i++) fprintf(stderr, "%s%02x", i % 4 ? "" : " ", b[i]);
+    fprintf(stderr, "%s\n", n > 64 ? " ..." : "");
+}
+
+/* From the host session, any thread: a message for the guest, delivered by CPU 0's next poll. */
+static void to_guest(HvVirtioVt *d, BlockBuffer message) {
+    if (!message) return;
+    CFRetain(message);
+    pthread_mutex_lock(&d->mu);
+    int full = d->pending_tail - d->pending_head >= HV_VVT_PENDING;
+    if (!full) d->pending[d->pending_tail++ % HV_VVT_PENDING] = message;
+    pthread_mutex_unlock(&d->mu);
+    if (full) {
+        CFRelease(message);
+        if (atomic_fetch_add(&d->dropped, 1) < 10) fprintf(stderr, "hengevm: video: the guest takes no messages; one dropped\n");
+    }
+    hv_machine_wake(d->m);
+}
+
+/* Queue only: a new session in place of the old one (made when the device is, again when the guest resets it). */
+static int new_session(HvVirtioVt *d) {
+    CFTypeRef old = d->session;
+    d->session = NULL;
+    if (old) {
+        vt.invalidate(old);
+        vt.complete_invalidate(old);
+        CFRelease(old);
+    }
+    CFDictionaryRemoveAllValues(d->surfaces);
+    CFTypeRef s = NULL;
+    OSStatus rc = vt.create(^OSStatus(BlockBuffer message) {
+        to_guest(d, message);
+        return 0;
+    }, &s);
+    if (rc || !s) {
+        fprintf(stderr, "hengevm: video: the VideoToolbox host session was refused (%d)\n", (int)rc);
+        return -1;
+    }
+    d->session = (void *)s;
+    return 0;
+}
+
+static void drop_pending(HvVirtioVt *d) {
+    pthread_mutex_lock(&d->mu);
+    while (d->pending_head != d->pending_tail) CFRelease(d->pending[d->pending_head++ % HV_VVT_PENDING]);
+    pthread_mutex_unlock(&d->mu);
+}
+
+/* Queue: one guest message to the host session. `buf` is malloc'd and goes to CoreMedia. */
+static void deliver(HvVirtioVt *d, HvVvtJob *j, uint8_t *buf, size_t len, uint32_t gen) {
+    OSStatus rc = -12903; /* kVTInvalidSessionErr */
+    if (gen == atomic_load(&d->gen) && d->session && len) {
+        if (d->log) log_bytes("to host", buf, len);
+        dump_message("host", buf, len);
+        IOSurfaceRef surfaces[5] = {0};
+        uint64_t ids[5] = {0};
+        long count = 0;
+        int missing = 0; /* a surface that could not be made: the host session must not get a NULL in its place */
+        /* A first box {u32 size, 'subs'} of 0x30 bytes: up to five surfaces, the first zero id ending them. */
+        if (len >= 8 && !memcmp(buf + 4, "subs", 4)) {
+            uint32_t size = (uint32_t)buf[0] << 24 | (uint32_t)buf[1] << 16 | (uint32_t)buf[2] << 8 | buf[3];
+            if (size == 0x30 && len >= 0x30) {
+                for (int i = 0; i < 5; i++) {
+                    uint64_t id = 0;
+                    for (int k = 0; k < 8; k++) id = id << 8 | buf[8 + 8 * i + k];
+                    if (!id) break;
+                    ids[i] = id;
+                    surfaces[i] = surface_for(d, id);
+                    count = i + 1;
+                    if (!surfaces[i]) missing = 1;
+                }
+            } else if (atomic_fetch_add(&d->errors, 1) < 10)
+                fprintf(stderr, "hengevm: video: surface box of %u bytes, not 0x30 (len %zu)\n", size, len);
+        }
+        BlockBuffer bb = NULL;
+        rc = missing ? -12902 /* kVTParameterErr */ : vt.block_create(NULL, buf, len, kCFAllocatorMalloc, NULL, 0, len, 0, &bb);
+        if (!missing) buf = NULL; /* CoreMedia's now, or freed by it */
+        if (!rc && bb) {
+            rc = vt.deliver(d->session, bb, NULL, count ? surfaces : NULL, count ? ids : NULL, count);
+            CFRelease(bb);
+        }
+        for (int i = 0; i < 5; i++)
+            if (surfaces[i]) CFRelease(surfaces[i]);
+        atomic_fetch_add(&d->to_host, 1);
+        atomic_fetch_add(&d->to_host_bytes, len);
+        if (rc && atomic_fetch_add(&d->errors, 1) < 20) fprintf(stderr, "hengevm: video: the host session answered %d\n", (int)rc);
+    }
+    free(buf);
+    j->status = rc;
+    __atomic_store_n(&j->done, 1, __ATOMIC_RELEASE);
+    hv_machine_wake(d->m);
+}
+
+/* ---- the virtio side (CPU threads, device lock held) ---- */
+
+static void take_requests(HvVirtioVt *d) {
+    HvVirtio *v = &d->vio;
+    while (d->submitted - d->published < HV_VVT_JOBS) {
+        HvVvtJob *j = &d->jobs[d->submitted % HV_VVT_JOBS];
+        int got = hv_virtq_pop(v, TO_HOST, &j->e);
+        if (got == 0) break;
+        uint32_t len = 0;
+        for (int s = 0; s < j->e.nseg; s++)
+            if (!j->e.seg[s].write) len += j->e.seg[s].len;
+        uint8_t *buf = got > 0 && len ? malloc(len) : NULL;
+        if (buf && hv_virtq_read(v, &j->e, 0, buf, len) != len) free(buf), buf = NULL;
+        j->gen = atomic_load(&d->gen);
+        j->done = j->pushed = 0;
+        d->submitted++;
+        if (!buf) {
+            j->status = -12902; /* kVTParameterErr: a chain this model cannot follow */
+            j->done = 1;
+            continue;
+        }
+        uint32_t gen = j->gen;
+        dispatch_async((dispatch_queue_t)d->queue, ^{ deliver(d, j, buf, len, gen); });
+    }
+}
+
+static int give_messages(HvVirtioVt *d) {
+    HvVirtio *v = &d->vio;
+    int any = 0;
+    for (;;) {
+        pthread_mutex_lock(&d->mu);
+        BlockBuffer m = d->pending_head != d->pending_tail ? d->pending[d->pending_head % HV_VVT_PENDING] : NULL;
+        pthread_mutex_unlock(&d->mu);
+        if (!m || hv_virtq_pop(v, TO_GUEST, &d->rx) <= 0) break;
+        pthread_mutex_lock(&d->mu);
+        d->pending_head++;
+        pthread_mutex_unlock(&d->mu);
+        size_t n = vt.block_length(m);
+        uint32_t room = hv_virtq_writable(&d->rx), written = 0;
+        uint8_t *tmp = n ? malloc(n) : NULL;
+        if (tmp && !vt.block_copy(m, 0, n, tmp)) {
+            if (d->log) log_bytes("to guest", tmp, n);
+            dump_message("guest", tmp, n);
+            if (n > room && atomic_fetch_add(&d->errors, 1) < 10)
+                fprintf(stderr, "hengevm: video: a %zu-byte message for a %u-byte guest buffer: cut\n", n, room);
+            written = hv_virtq_write(v, &d->rx, 0, tmp, n > room ? room : (uint32_t)n);
+        }
+        free(tmp);
+        CFRelease(m);
+        hv_virtq_push(v, TO_GUEST, &d->rx, written);
+        atomic_fetch_add(&d->to_guest, 1);
+        atomic_fetch_add(&d->to_guest_bytes, n);
+        any = 1;
+    }
+    return any;
+}
+
+static void stats_line(HvVirtioVt *d) {
+    uint64_t t = now_ns();
+    if (t - d->last_line_ns < 30000000000ull) return;
+    uint64_t in = atomic_load(&d->to_host), out = atomic_load(&d->to_guest);
+    if (d->last_line_ns && (in != d->last_to_host || out != d->last_to_guest))
+        fprintf(stderr, "hengevm: video: %llu messages to the host (%.1f/s, %llu KB in all), %llu to the Mac; %llu surfaces wrapped, "
+                        "%llu not; %llu errors\n",
+                (unsigned long long)in, (double)(in - d->last_to_host) * 1e9 / (double)(t - d->last_line_ns),
+                (unsigned long long)(atomic_load(&d->to_host_bytes) >> 10), (unsigned long long)out,
+                (unsigned long long)atomic_load(&d->wraps), (unsigned long long)atomic_load(&d->wrap_fails),
+                (unsigned long long)atomic_load(&d->errors));
+    d->last_line_ns = t, d->last_to_host = in, d->last_to_guest = out;
+}
+
+void hv_virtio_vt_poll(HvVirtioVt *d) {
+    if (!d) return;
+    HvVirtio *v = &d->vio;
+    int any = 0;
+    uint32_t gen = atomic_load(&d->gen);
+    for (uint32_t i = d->published; i != d->submitted; i++) {
+        HvVvtJob *j = &d->jobs[i % HV_VVT_JOBS];
+        if (j->pushed || !__atomic_load_n(&j->done, __ATOMIC_ACQUIRE)) continue;
+        j->pushed = 1;
+        if (j->gen != gen) continue; /* for a ring the guest has set up again since */
+        uint32_t written = 0;
+        if (hv_virtq_writable(&j->e) >= 4) written = hv_virtq_write(v, &j->e, 0, &j->status, 4);
+        hv_virtq_push(v, TO_HOST, &j->e, written);
+        any = 1;
+    }
+    while (d->published != d->submitted && d->jobs[d->published % HV_VVT_JOBS].pushed) d->published++;
+    if (v->status & 4) any |= give_messages(d);
+    if (any) hv_virtio_interrupt(v);
+    if (v->status & 4) take_requests(d); /* ones that waited for room */
+    stats_line(d);
+}
+
+static void notify(HvVirtio *v, int q) {
+    HvVirtioVt *d = v->dev;
+    if (q == TO_HOST) take_requests(d);
+    else if (give_messages(d)) hv_virtio_interrupt(v);
+}
+
+/* The guest reset the device (a restart, or its driver starting): its sessions are gone, and so is ours. */
+static void on_reset(HvVirtio *v) {
+    HvVirtioVt *d = v->dev;
+    /* Answers still on their way belong to the old rings: dropped by gen when they come (their slots are reused
+       only after that). */
+    atomic_fetch_add(&d->gen, 1);
+    drop_pending(d);
+    dispatch_async((dispatch_queue_t)d->queue, ^{
+        drop_pending(d);
+        new_session(d);
+    });
+}
+
+void hv_virtio_vt_quiesce(HvVirtioVt *d) {
+    if (!d) return;
+    dispatch_sync((dispatch_queue_t)d->queue, ^{});
+    hv_dev_lock(d->m);
+    hv_virtio_vt_poll(d);
+    hv_dev_unlock(d->m);
+}
+
+void hv_virtio_vt_restored(HvVirtioVt *d) {
+    if (!d) return;
+    dispatch_sync((dispatch_queue_t)d->queue, ^{
+        drop_pending(d);
+        if (new_session(d)) return;
+        BlockBuffer bye = NULL;
+        if (!vt.terminate_all(&bye) && bye) {
+            to_guest(d, bye);
+            CFRelease(bye);
+        }
+    });
+}
+
+/* Whether this host makes an IOSurface over the guest's own RAM, as a decoded frame needs: a small two-plane one on
+   guest RAM's last page, made and dropped (nothing is written). Without it the guest would choose hardware decoding
+   and then wait for frames forever, so the device is left out and the Mac decodes in software as before. */
+static int surfaces_over_guest_ram(HvMachine *m) {
+    HvRam *ram = m->main_ram;
+    if (!ram || ram->size < 0x8000) return 0;
+    uint64_t r[2] = {(uint64_t)(uintptr_t)(ram->host + ram->size - 0x4000), 0x4000};
+    CFMutableDictionaryRef props = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    put(props, kIOSurfaceWidth, 64), put(props, kIOSurfaceHeight, 32), put(props, kIOSurfacePixelFormat, '420v');
+    put(props, kIOSurfaceAllocSize, 0x4000);
+    CFMutableArrayRef info = CFArrayCreateMutable(NULL, 2, &kCFTypeArrayCallBacks);
+    for (int i = 0; i < 2; i++) {
+        CFMutableDictionaryRef p = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        put(p, kIOSurfacePlaneWidth, i ? 32 : 64), put(p, kIOSurfacePlaneHeight, i ? 16 : 32);
+        put(p, kIOSurfacePlaneBytesPerRow, 64), put(p, kIOSurfacePlaneOffset, i ? 0x1000 : 0x200);
+        put(p, kIOSurfacePlaneSize, i ? 64 * 16 : 64 * 32), put(p, kIOSurfacePlaneBytesPerElement, i ? 2 : 1);
+        put(p, kIOSurfacePlaneElementWidth, 1), put(p, kIOSurfacePlaneElementHeight, 1);
+        CFArrayAppendValue(info, p);
+        CFRelease(p);
+    }
+    CFDictionarySetValue(props, kIOSurfacePlaneInfo, info);
+    CFRelease(info);
+    CFDataRef data = CFDataCreate(NULL, (const UInt8 *)r, sizeof r);
+    CFDictionarySetValue(props, CFSTR("IOSurfaceAddressRanges"), data);
+    CFRelease(data);
+    IOSurfaceRef s = IOSurfaceCreate(props);
+    CFRelease(props);
+    if (!s) return 0;
+    CFRelease(s);
+    return 1;
+}
+
+HvVirtioVt *hv_virtio_vt_create(HvMachine *m, HvPcie *bus, HvPvgLite *pvg) {
+    if (!load_vt()) return NULL;
+    if (!pvg || !surfaces_over_guest_ram(m)) {
+        fprintf(stderr, "hengevm: video: no IOSurface over guest RAM on this host; the Mac decodes video in software\n");
+        return NULL;
+    }
+    HvVirtioVt *d = calloc(1, sizeof *d);
+    if (!d) return NULL;
+    d->jobs = calloc(HV_VVT_JOBS, sizeof *d->jobs);
+    if (!d->jobs) return free(d), NULL;
+    d->m = m;
+    d->pvg = pvg;
+    d->log = getenv("HV_VT_LOG") != NULL;
+    pthread_mutex_init(&d->mu, NULL);
+    d->surfaces = (void *)CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+    d->queue = (void *)dispatch_queue_create("henge.video", attr);
+    __block int ok = 0;
+    dispatch_sync((dispatch_queue_t)d->queue, ^{ ok = new_session(d) == 0; });
+    if (!ok) {
+        hv_virtio_vt_destroy(d);
+        return NULL;
+    }
+    HvVirtio *v = &d->vio;
+    /* Apple's IDs, as Virtualization.framework gives them (vendor, device and subsystem 0x106b:0x1a03, class 0x12:
+       a processing accelerator); the guest's AppleVirtIOPCITransport matches on them. */
+    hv_virtio_init(v, m, 0, 0x120000, 2, 0);
+    v->pci.config[0] = 0x6b, v->pci.config[1] = 0x10;
+    v->pci.config[2] = 0x03, v->pci.config[3] = 0x1a;
+    v->pci.config[0x2c] = 0x6b, v->pci.config[0x2d] = 0x10;
+    v->pci.config[0x2e] = 0x03, v->pci.config[0x2f] = 0x1a;
+    v->dev = d;
+    v->notify = notify;
+    v->on_reset = on_reset;
+    if (hv_pcie_attach(bus, &v->pci) < 0) {
+        hv_virtio_vt_destroy(d);
+        return NULL;
+    }
+    hv_pvg_lite_on_unmap(pvg, unmapped, d);
+    fprintf(stderr, "hengevm: video: the Mac decodes video on this host's VideoToolbox (paravirtual device 106b:1a03)\n");
+    return d;
+}
+
+void hv_virtio_vt_destroy(HvVirtioVt *d) {
+    if (!d) return;
+    hv_pvg_lite_on_unmap(d->pvg, NULL, NULL);
+    if (d->queue) {
+        dispatch_sync((dispatch_queue_t)d->queue, ^{
+            if (d->session) {
+                vt.invalidate(d->session);
+                vt.complete_invalidate(d->session);
+                CFRelease(d->session);
+                d->session = NULL;
+            }
+            CFDictionaryRemoveAllValues(d->surfaces);
+        });
+        dispatch_release((dispatch_queue_t)d->queue);
+    }
+    drop_pending(d);
+    if (d->surfaces) CFRelease(d->surfaces);
+    pthread_mutex_destroy(&d->mu);
+    free(d->jobs);
+    free(d);
+}

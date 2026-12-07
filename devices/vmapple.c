@@ -234,6 +234,7 @@ static uint64_t tick_locked(HvMachine *m, HvCpu *cpu) {
     hv_virtio_snd_poll(b->snd);
     hv_virtio_usb_poll(b->vusb);
     hv_virtio_balloon_poll(b->balloon);
+    hv_virtio_vt_poll(b->vt);
     hv_bdif_poll(b->bdif);
     return deadline; /* every GIC state change already updated the CPU's lines */
 }
@@ -332,6 +333,9 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
         b->balloon = hv_virtio_balloon_create(m, b->pcie, b->ram, VMAPPLE_MEM, ram_size, b->ram_fd);
         hv_virtio_balloon_set_target(b->balloon, (uint64_t)atoll(getenv("HV_BALLOON")) << 20);
     }
+    /* Hardware video decoding on the host's VideoToolbox, as Apple's virtual Macs have it (no device if the host has
+       no such session or cannot put an IOSurface over guest RAM). HV_VT=0 leaves it out. */
+    if (!getenv("HV_VT") || atoi(getenv("HV_VT"))) b->vt = hv_virtio_vt_create(m, b->pcie, b->pvg);
     /* Installer boots (the ROM goes to DFU) get the USB device port, as VZ gives it. */
     if (cfg->run_installer1 || cfg->run_installer2) {
         b->vusb = hv_virtio_usb_create(m, b->pcie);
@@ -370,6 +374,7 @@ void hv_vmapple_destroy(HvVmapple *b) {
     /* Device workers and GPU completions can still touch RAM and the GIC. */
     hv_virtio_blk_destroy(b->root_blk);
     hv_virtio_blk_destroy(b->aux_blk);
+    hv_virtio_vt_destroy(b->vt);
     hv_pvg_lite_destroy(b->pvg);
     if (b->vusb) {
         hv_vusb_set_online(b->vusb, 0);
