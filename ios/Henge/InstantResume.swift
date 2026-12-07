@@ -68,6 +68,19 @@ enum InstantResume {
         }
     }
 
+    /// The Mac worked on in the background (BackgroundWork) and is done, or iPadOS ends that: stop it where it is while
+    /// the GPU is still lent, whether or not Instant Resume is on, so no GPU work of the Mac's meets a refusal. `done`
+    /// runs on the main thread once it is paused (or could not be).
+    static func pauseForBackground(done: @escaping () -> Void) {
+        queue.async {
+            if henge_vm_state() == 1 {
+                var buffer = [CChar](repeating: 0, count: 256)
+                if henge_vm_pause(&buffer, buffer.count) != 0 { HengeLog.log("resume", "not paused: \(String(cString: buffer))") }
+            }
+            DispatchQueue.main.async(execute: done)
+        }
+    }
+
     /// Henge is in the background: write the paused Mac out, in case iOS closes Henge. It stays paused.
     static func suspend(_ mac: VirtualMac, ramMB: UInt64, cpus: Int, sound: Bool) {
         guard enabled, henge_vm_state() == 1 || henge_vm_state() == 4 else { return }

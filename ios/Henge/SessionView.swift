@@ -216,6 +216,7 @@ struct SessionView: View {
         .onChange(of: scenePhase) { phase in
             guard phase != .active else {
                 display.refresh()
+                BackgroundWork.shared.cameBack() /* it worked on in the background: it runs on here */
                 if !pauseWanted && !pausing { InstantResume.cameBack(mac) } /* Pause Mac: it is saved and closed instead */
                 /* iPadOS asks again for the lock only when told to: back from the background, the Mac's pointer followed
                    the iPad's for the rest of a session (25 minutes on 2026-11-29). Ask now and once the window has
@@ -231,8 +232,17 @@ struct SessionView: View {
             HardwareKeys.releaseAll()
             HardwareMouse.shared.releaseButtons()
             VolumeClicks.shared.releaseButtons()
-            if phase == .inactive && !pausing { InstantResume.pause() }
-            if phase == .background && bootRAM > 0 && !pausing { InstantResume.suspend(mac, ramMB: bootRAM, cpus: bootCPUs, sound: bootSound) }
+            if phase == .inactive && !pausing {
+                /* A busy Mac (an export) works on in the background, and is paused and saved once done; else as before. */
+                let (mac, ram, cpus, sound) = (mac, bootRAM, bootCPUs, bootSound)
+                let working = ram > 0 && BackgroundWork.shared.begin(macName: mac.name) {
+                    InstantResume.suspend(mac, ramMB: ram, cpus: cpus, sound: sound)
+                }
+                if !working { InstantResume.pause() }
+            }
+            if phase == .background && bootRAM > 0 && !pausing && !BackgroundWork.shared.active {
+                InstantResume.suspend(mac, ramMB: bootRAM, cpus: bootCPUs, sound: bootSound)
+            }
         }
         .onChange(of: showDetails) { showing in
             if showing { HardwareKeys.releaseAll(); StickyKeys.shared.releaseAll() }
@@ -242,11 +252,13 @@ struct SessionView: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
+            BackgroundWork.shared.startSampling()
             HardwareMouse.shared.start()
             VolumeClicks.shared.start()
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+            BackgroundWork.shared.stopSampling()
             QuickActions.clear()
             zoomFollowing?.cancel()
             StickyKeys.shared.releaseAll()

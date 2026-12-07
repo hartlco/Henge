@@ -8,6 +8,7 @@
 #include <TargetConditionals.h>
 #include <stdio.h>
 #include <pthread.h>
+#include <mach/mach_time.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -405,6 +406,15 @@ void henge_vm_efficiency(uint64_t *slow_ms, uint64_t *input_ms, uint64_t *load_m
     *pointer_ms = q->ticks[3] / 24000;
     *switches = q->switches;
     pthread_rwlock_unlock(&api_lock);
+}
+uint64_t henge_vm_idle_ns(void) {
+    if (!lock_running()) return 0;
+    HvStats total;
+    hv_stats_total(hv_vm_machine(), &total);
+    pthread_rwlock_unlock(&api_lock);
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    return total.wfi_ticks * tb.numer / tb.denom;
 }
 int henge_vm_cpus_on(void) {
     if (!lock_running()) return 0;

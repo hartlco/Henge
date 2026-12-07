@@ -17,5 +17,9 @@
 	<!-- Guest RAM plus the JIT region's two mappings sit past the default address-space cap. -->
 	<key>com.apple.developer.kernel.extended-virtual-addressing</key>
 	<true/>
+	<!-- The Mac keeps working while Henge is in the background (BackgroundWork.swift): iPadOS lends the GPU to a
+	     continued-processing task only with this (M3 and later iPads). -->
+	<key>com.apple.developer.background-tasks.continued-processing.gpu</key>
+	<true/>
 </dict>
 </plist>
