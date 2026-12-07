@@ -2,6 +2,7 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOSurface/IOSurfaceRef.h>
+#include <TargetConditionals.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
@@ -287,16 +288,20 @@ static int describe(CFPropertyListRef pl, char *to, size_t room) {
         CFDictionaryContainsKey(CFArrayGetValueAtIndex(pl, 0), CFSTR("CMClassImplementationID"))) {
         for (CFIndex i = 0; i < CFArrayGetCount(pl) && tn < sizeof t - 80; i++) {
             CFDictionaryRef e = CFArrayGetValueAtIndex(pl, i);
-            CFArrayRef codecs = CFGetTypeID(e) == CFDictionaryGetTypeID() ? CFDictionaryGetValue(e, CFSTR("VTCodecType")) : NULL;
+            CFTypeRef codecs = CFGetTypeID(e) == CFDictionaryGetTypeID() ? CFDictionaryGetValue(e, CFSTR("VTCodecType")) : NULL;
             CFStringRef impl = CFGetTypeID(e) == CFDictionaryGetTypeID() ? CFDictionaryGetValue(e, CFSTR("CMClassImplementationID")) : NULL;
             char c[64] = "", m[96] = "";
-            if (codecs && CFGetTypeID(codecs) == CFArrayGetTypeID())
-                for (CFIndex k = 0; k < CFArrayGetCount(codecs) && k < 8; k++) {
-                    CFStringRef cs = CFArrayGetValueAtIndex(codecs, k);
-                    char one[8] = "";
-                    if (CFGetTypeID(cs) == CFStringGetTypeID()) CFStringGetCString(cs, one, sizeof one, kCFStringEncodingUTF8);
-                    strlcat(c, k ? "," : "", sizeof c), strlcat(c, one, sizeof c);
-                }
+            /* A codec type is a string ("hvc1") or a number (its four characters), alone or in an array. */
+            CFIndex count = codecs && CFGetTypeID(codecs) == CFArrayGetTypeID() ? CFArrayGetCount(codecs) : codecs ? 1 : 0;
+            for (CFIndex k = 0; k < count && k < 8; k++) {
+                CFTypeRef one = CFGetTypeID(codecs) == CFArrayGetTypeID() ? CFArrayGetValueAtIndex(codecs, k) : codecs;
+                char f[12] = "?";
+                int32_t x;
+                if (CFGetTypeID(one) == CFStringGetTypeID()) CFStringGetCString(one, f, sizeof f, kCFStringEncodingUTF8);
+                else if (CFGetTypeID(one) == CFNumberGetTypeID() && CFNumberGetValue(one, kCFNumberSInt32Type, &x))
+                    snprintf(f, sizeof f, "%c%c%c%c#", (char)(x >> 24), (char)(x >> 16), (char)(x >> 8), (char)x);
+                strlcat(c, k ? "," : "", sizeof c), strlcat(c, f, sizeof c);
+            }
             if (impl && CFGetTypeID(impl) == CFStringGetTypeID()) CFStringGetCString(impl, m, sizeof m, kCFStringEncodingUTF8);
             const char *last = strrchr(m, '.') ? strrchr(m, '.') + 1 : m;
             tn += (size_t)snprintf(t + tn, sizeof t - tn, "%s%s:%s", i ? " " : "", c, last);
@@ -359,6 +364,51 @@ static void trace_message(const char *way, const uint8_t *b, size_t n) {
     }
     if (len >= (int)sizeof line) len = (int)sizeof line - 1;
     fprintf(stderr, "%.*s\n", len, line);
+}
+
+/* The host's decoder list (the 'dec' value of its 'decs' answer) decides which codecs the guest decodes here, and an
+   iPad's differs from a Mac's, so the first one goes to the log whole, as base64 of its binary property list.
+   HV_VT_DECS=FILE (lab only) gives the guest that file's list instead, to replay another host's. Returns a new
+   message to send in place of b (malloc'd), or NULL to send b. */
+static uint8_t *decoder_list(const uint8_t *b, size_t n, size_t *out_n) {
+    size_t at = n >= 0x30 && !memcmp(b + 4, "subs", 4) ? 0x30 : 0;
+    if (n < at + 0x30 || memcmp(b + at + 8, "decs", 4)) return NULL;
+    size_t p = at + 0x30, size = 0;
+    for (; p + 16 <= n; p += size) {
+        size = (size_t)b[p] << 24 | (size_t)b[p + 1] << 16 | (size_t)b[p + 2] << 8 | b[p + 3];
+        if (size < 16 || size > n - p) return NULL;
+        if (!memcmp(b + p + 4, "para,dec=pls", 12)) break;
+    }
+    if (p + 16 > n) return NULL;
+    static _Atomic int logged;
+    if (!atomic_exchange(&logged, 1)) {
+        static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        const uint8_t *v = b + p + 16;
+        size_t vn = size - 16, w = 0;
+        char *t = malloc(vn / 3 * 4 + 8);
+        for (size_t i = 0; t && i < vn; i += 3) {
+            uint32_t x = (uint32_t)v[i] << 16 | (i + 1 < vn ? (uint32_t)v[i + 1] << 8 : 0) | (i + 2 < vn ? v[i + 2] : 0);
+            t[w++] = digits[x >> 18 & 63], t[w++] = digits[x >> 12 & 63];
+            t[w++] = i + 1 < vn ? digits[x >> 6 & 63] : '=', t[w++] = i + 2 < vn ? digits[x & 63] : '=';
+        }
+        if (t) t[w] = 0, fprintf(stderr, "hengevm: video: the host's decoder list (%zu bytes, base64): %s\n", vn, t);
+        free(t);
+    }
+    const char *path = getenv("HV_VT_DECS");
+    FILE *f = path ? fopen(path, "rb") : NULL;
+    if (!f) return NULL;
+    uint8_t list[65536];
+    size_t ln = fread(list, 1, sizeof list, f);
+    fclose(f);
+    uint8_t *m = malloc(n - size + 16 + ln);
+    if (!m || !ln) return free(m), NULL;
+    size_t e = 16 + ln;
+    memcpy(m, b, p);
+    m[p] = (uint8_t)(e >> 24), m[p + 1] = (uint8_t)(e >> 16), m[p + 2] = (uint8_t)(e >> 8), m[p + 3] = (uint8_t)e;
+    memcpy(m + p + 4, "para,dec=pls", 12), memcpy(m + p + 16, list, ln);
+    memcpy(m + p + e, b + p + size, n - p - size);
+    *out_n = n - size + e;
+    return m;
 }
 
 /* HV_VT_DUMP=FOLDER: every message as a file, for studying the protocol (lab only). */
@@ -515,6 +565,9 @@ static int give_messages(HvVirtioVt *d) {
         uint32_t room = hv_virtq_writable(&d->rx), written = 0;
         uint8_t *tmp = n ? malloc(n) : NULL;
         if (tmp && !vt.block_copy(m, 0, n, tmp)) {
+            size_t rn = 0;
+            uint8_t *replaced = decoder_list(tmp, n, &rn);
+            if (replaced) free(tmp), tmp = replaced, n = rn;
             if (d->log) log_bytes("to guest", tmp, n);
             dump_message("guest", tmp, n);
             note_decoder(tmp, n, 1);
@@ -641,12 +694,68 @@ static int surfaces_over_guest_ram(HvMachine *m) {
     return 1;
 }
 
+/* The host's decoder list, asked once at start the way the guest asks ('decs', version 4) on a session of its own,
+   so the log has it (decoder_list) whether or not the device is made. */
+static void probe_decoders(void) {
+    static const uint8_t ask[68] = {
+        0x00, 0x00, 0x00, 0x30, 'v', 't', 'p', 'v', 'd', 'e', 'c', 's', 0x00, 0x00, 0x00, 0x01,
+        0x4d, 0x71, 0xcd, 0x32, 0xf4, 0xf1, 0x4d, 0xbf, 0xb4, 0x6a, 0x42, 0xae, 0xda, 0x8b, 0xe0, 0x04,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x14, 'p', 'a', 'r', 'a', ',', 'v', 'e', 'r', '=', 'u', '3', '2', 0x00, 0x00, 0x00, 0x04};
+    dispatch_semaphore_t got = dispatch_semaphore_create(0);
+    __block BlockBuffer answer = NULL;
+    __block _Atomic int taken = 0;
+    CFTypeRef s = NULL;
+    OSStatus rc = vt.create(^OSStatus(BlockBuffer message) {
+        if (!atomic_exchange(&taken, 1)) {
+            answer = (BlockBuffer)CFRetain(message);
+            dispatch_semaphore_signal(got);
+        }
+        return 0;
+    }, &s);
+    if (!rc && s) {
+        uint8_t *buf = malloc(sizeof ask);
+        BlockBuffer bb = NULL;
+        if (buf) memcpy(buf, ask, sizeof ask);
+        if (buf && !vt.block_create(NULL, buf, sizeof ask, kCFAllocatorMalloc, NULL, 0, sizeof ask, 0, &bb) && bb) {
+            rc = vt.deliver(s, bb, NULL, NULL, NULL, 0);
+            CFRelease(bb);
+        }
+        if (dispatch_semaphore_wait(got, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)))
+            fprintf(stderr, "hengevm: video: the host didn't list its decoders (%d)\n", (int)rc);
+        vt.invalidate(s);
+        vt.complete_invalidate(s);
+        CFRelease(s);
+    }
+    if (answer) {
+        size_t n = vt.block_length(answer), rn = 0;
+        uint8_t *b = n ? malloc(n) : NULL;
+        if (b && !vt.block_copy(answer, 0, n, b)) {
+            free(decoder_list(b, n, &rn));
+            trace_message("from the host at start", b, n);
+        }
+        free(b);
+        CFRelease(answer);
+    }
+    dispatch_release(got);
+}
+
 HvVirtioVt *hv_virtio_vt_create(HvMachine *m, HvPcie *bus, HvPvgLite *pvg) {
     if (!load_vt()) return NULL;
     if (!pvg || !surfaces_over_guest_ram(m)) {
         fprintf(stderr, "hengevm: video: no IOSurface over guest RAM on this host; the Mac decodes video in software\n");
         return NULL;
     }
+    probe_decoders();
+#if TARGET_OS_IPHONE
+    /* An iPad's VideoToolbox lists its decoders differently from a Mac's (build 186's log: anonymous names, ProRes
+       one entry per codec), and the guest's Safari and QuickTime never asked it for a decoder: their video stopped
+       and a guest process crashed. Left out on iPadOS until the guest gets a list it can use; HV_VT=1 to try it. */
+    if (!getenv("HV_VT") || !atoi(getenv("HV_VT"))) {
+        fprintf(stderr, "hengevm: video: left out on iPadOS for now (its decoder list breaks video in the Mac); the Mac decodes video in software\n");
+        return NULL;
+    }
+#endif
     HvVirtioVt *d = calloc(1, sizeof *d);
     if (!d) return NULL;
     d->jobs = calloc(HV_VVT_JOBS, sizeof *d->jobs);
