@@ -50,6 +50,11 @@ static int load_vt(void) {
     }
     loaded = vt.create && vt.deliver && vt.invalidate && vt.complete_invalidate && vt.terminate_all && vt.block_create &&
              vt.block_length && vt.block_copy;
+    /* VP9 is a supplemental decoder: VideoToolbox lists it to the guest either way, but may make one only for a
+       process that asked (macOS 11, iPadOS 26.2). A Mac host makes the guest's VP9 decoders unasked; asking costs
+       nothing and covers a host that doesn't, as YouTube in the guest's Safari picks VP9 when it is in hardware. */
+    void (*supplemental)(uint32_t codec) = h ? dlsym(h, "VTRegisterSupplementalVideoDecoderIfAvailable") : NULL;
+    if (loaded && supplemental) supplemental('vp09');
     if (!loaded) fprintf(stderr, "hengevm: video: this system has no VideoToolbox host side; the Mac decodes video itself\n");
     return loaded;
 }
@@ -224,6 +229,138 @@ static void unmapped(void *opaque, uint32_t mapping) {
 
 /* ---- the host session ---- */
 
+/* A message's 'para' value for a three-letter key (4 bytes, as sent), or 0 if it has none. Entries follow the 0x30-byte
+   'vtpv' header (after a 'subs' box, if any): {u32 big-endian size, "para,KEY=TYP", value}. */
+static int para_value(const uint8_t *b, size_t n, const char *key, uint8_t value[4]) {
+    size_t at = n >= 0x30 && !memcmp(b + 4, "subs", 4) ? 0x30 : 0;
+    if (n < at + 0x30 || memcmp(b + at + 4, "vtpv", 4)) return 0;
+    for (size_t p = at + 0x30; p + 0x14 <= n;) {
+        uint32_t size = (uint32_t)b[p] << 24 | (uint32_t)b[p + 1] << 16 | (uint32_t)b[p + 2] << 8 | b[p + 3];
+        if (size < 8 || size > n - p) break;
+        if (size >= 0x14 && !memcmp(b + p + 4, "para,", 5) && !memcmp(b + p + 9, key, 3) && b[p + 12] == '=') {
+            memcpy(value, b + p + 16, 4);
+            return 1;
+        }
+        p += size;
+    }
+    return 0;
+}
+
+/* Decoders the guest asks for ('+dec': its codec) and the host's answers (an error in the reply): each refusal is
+   logged with the codec, as nothing else would show why a video never starts. Queue and CPU threads: a small table
+   under its own lock, by the session's UUID. */
+static struct { uint8_t uuid[16]; char codec[5]; } asked[16];
+static unsigned asked_next;
+static pthread_mutex_t asked_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void note_decoder(const uint8_t *b, size_t n, int to_guest) {
+    size_t at = n >= 0x30 && !memcmp(b + 4, "subs", 4) ? 0x30 : 0;
+    if (n < at + 0x30 || memcmp(b + at + 8, "+dec", 4)) return;
+    const uint8_t *uuid = b + at + 0x10;
+    uint8_t v[4];
+    pthread_mutex_lock(&asked_mu);
+    if (!to_guest) {
+        if (para_value(b, n, "cod", v)) {
+            memcpy(asked[asked_next % 16].uuid, uuid, 16);
+            memcpy(asked[asked_next % 16].codec, v, 4), asked[asked_next % 16].codec[4] = 0;
+            asked_next++;
+        }
+    } else if (para_value(b, n, "err", v)) {
+        int32_t err = (int32_t)((uint32_t)v[0] << 24 | (uint32_t)v[1] << 16 | (uint32_t)v[2] << 8 | v[3]);
+        const char *codec = "?";
+        for (int i = 0; i < 16; i++)
+            if (!memcmp(asked[i].uuid, uuid, 16)) codec = asked[i].codec;
+        static int said;
+        if (err && said++ < 20) fprintf(stderr, "hengevm: video: the host refused a '%s' decoder (%d)\n", codec, (int)err);
+    }
+    pthread_mutex_unlock(&asked_mu);
+}
+
+/* A property list as short text: strings as they are, the host's decoder list as "codecs:implementation", anything
+   else as CoreFoundation describes it with its runs of spaces squeezed, cut to fit. Returns the characters added. */
+static int describe(CFPropertyListRef pl, char *to, size_t room) {
+    if (!pl || room < 2) return 0;
+    char t[1024] = "";
+    size_t tn = 0;
+    if (CFGetTypeID(pl) == CFArrayGetTypeID() && CFArrayGetCount(pl) &&
+        CFGetTypeID(CFArrayGetValueAtIndex(pl, 0)) == CFDictionaryGetTypeID() &&
+        CFDictionaryContainsKey(CFArrayGetValueAtIndex(pl, 0), CFSTR("CMClassImplementationID"))) {
+        for (CFIndex i = 0; i < CFArrayGetCount(pl) && tn < sizeof t - 80; i++) {
+            CFDictionaryRef e = CFArrayGetValueAtIndex(pl, i);
+            CFArrayRef codecs = CFGetTypeID(e) == CFDictionaryGetTypeID() ? CFDictionaryGetValue(e, CFSTR("VTCodecType")) : NULL;
+            CFStringRef impl = CFGetTypeID(e) == CFDictionaryGetTypeID() ? CFDictionaryGetValue(e, CFSTR("CMClassImplementationID")) : NULL;
+            char c[64] = "", m[96] = "";
+            if (codecs && CFGetTypeID(codecs) == CFArrayGetTypeID())
+                for (CFIndex k = 0; k < CFArrayGetCount(codecs) && k < 8; k++) {
+                    CFStringRef cs = CFArrayGetValueAtIndex(codecs, k);
+                    char one[8] = "";
+                    if (CFGetTypeID(cs) == CFStringGetTypeID()) CFStringGetCString(cs, one, sizeof one, kCFStringEncodingUTF8);
+                    strlcat(c, k ? "," : "", sizeof c), strlcat(c, one, sizeof c);
+                }
+            if (impl && CFGetTypeID(impl) == CFStringGetTypeID()) CFStringGetCString(impl, m, sizeof m, kCFStringEncodingUTF8);
+            const char *last = strrchr(m, '.') ? strrchr(m, '.') + 1 : m;
+            tn += (size_t)snprintf(t + tn, sizeof t - tn, "%s%s:%s", i ? " " : "", c, last);
+        }
+    } else {
+        CFStringRef text = CFGetTypeID(pl) == CFStringGetTypeID() ? CFRetain(pl) : CFCopyDescription(pl);
+        if (text) {
+            CFIndex got = 0, chars = CFStringGetLength(text);
+            CFStringGetBytes(text, CFRangeMake(0, chars < 1000 ? chars : 1000), kCFStringEncodingUTF8, '?', false,
+                             (UInt8 *)t, sizeof t - 1, &got);
+            t[got] = 0, tn = (size_t)got;
+            CFRelease(text);
+            size_t w = 0;
+            for (size_t r = 0; r < tn; r++) {
+                char ch = t[r] == '\n' || t[r] == '\t' ? ' ' : t[r];
+                if (ch == ' ' && w && t[w - 1] == ' ') continue;
+                t[w++] = ch;
+            }
+            t[w] = 0;
+        }
+    }
+    int n = snprintf(to, room, "%s", t);
+    return n < (int)room ? n : (int)room - 1;
+}
+
+/* The first messages each way, readably, in the log: type, size and each 'para' value (numbers, codecs, property
+   lists as text), cut to a log line, except frame data. What the host answers differs between hosts (an iPad's
+   decoders are not a Mac's), and the guest's side shows nothing when it fails. HV_VT_TRACE=N for more or fewer. */
+static void trace_message(const char *way, const uint8_t *b, size_t n) {
+    static _Atomic int seen;
+    static int limit = -1;
+    if (limit < 0) limit = getenv("HV_VT_TRACE") ? atoi(getenv("HV_VT_TRACE")) : 120;
+    if (atomic_fetch_add(&seen, 1) >= limit) return;
+    size_t at = n >= 0x30 && !memcmp(b + 4, "subs", 4) ? 0x30 : 0;
+    if (n < at + 0x30) return;
+    char line[1024];
+    int len = snprintf(line, sizeof line, "hengevm: video: %s %.4s %zu bytes%s:", way, (const char *)b + at + 8, n, at ? " (surfaces)" : "");
+    for (size_t p = at + 0x30; p + 13 <= n && len < (int)sizeof line - 40;) {
+        uint32_t size = (uint32_t)b[p] << 24 | (uint32_t)b[p + 1] << 16 | (uint32_t)b[p + 2] << 8 | b[p + 3];
+        if (size < 13 || size > n - p || memcmp(b + p + 4, "para,", 5)) break;
+        const uint8_t *v = b + p + 16;
+        size_t vn = size - 16;
+        char key[4] = {0}, typ[4] = {0};
+        memcpy(key, b + p + 9, 3), memcpy(typ, b + p + 13, 3);
+        len += snprintf(line + len, sizeof line - len, " %s=", key);
+        if ((!strcmp(typ, "s32") || !strcmp(typ, "u32")) && vn == 4) {
+            if (!strcmp(key, "cod")) len += snprintf(line + len, sizeof line - len, "'%.4s'", (const char *)v);
+            else {
+                uint32_t x = (uint32_t)v[0] << 24 | (uint32_t)v[1] << 16 | (uint32_t)v[2] << 8 | v[3];
+                len += snprintf(line + len, sizeof line - len, "%d", !strcmp(typ, "s32") ? (int)(int32_t)x : (int)x);
+            }
+        } else if (!strcmp(typ, "pls") && vn) {
+            CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, v, (CFIndex)vn, kCFAllocatorNull);
+            CFPropertyListRef pl = data ? CFPropertyListCreateWithData(NULL, data, 0, NULL, NULL) : NULL;
+            len += describe(pl, line + len, sizeof line - len);
+            if (pl) CFRelease(pl);
+            if (data) CFRelease(data);
+        } else len += snprintf(line + len, sizeof line - len, "<%s %zu>", typ, vn);
+        p += size;
+    }
+    if (len >= (int)sizeof line) len = (int)sizeof line - 1;
+    fprintf(stderr, "%.*s\n", len, line);
+}
+
 /* HV_VT_DUMP=FOLDER: every message as a file, for studying the protocol (lab only). */
 static void dump_message(const char *way, const uint8_t *b, size_t n) {
     static const char *dir;
@@ -296,6 +433,8 @@ static void deliver(HvVirtioVt *d, HvVvtJob *j, uint8_t *buf, size_t len, uint32
     if (gen == atomic_load(&d->gen) && d->session && len) {
         if (d->log) log_bytes("to host", buf, len);
         dump_message("host", buf, len);
+        note_decoder(buf, len, 0);
+        if (!d->log) trace_message("to host", buf, len);
         IOSurfaceRef surfaces[5] = {0};
         uint64_t ids[5] = {0};
         long count = 0;
@@ -378,6 +517,8 @@ static int give_messages(HvVirtioVt *d) {
         if (tmp && !vt.block_copy(m, 0, n, tmp)) {
             if (d->log) log_bytes("to guest", tmp, n);
             dump_message("guest", tmp, n);
+            note_decoder(tmp, n, 1);
+            if (!d->log) trace_message("to the Mac", tmp, n);
             if (n > room && atomic_fetch_add(&d->errors, 1) < 10)
                 fprintf(stderr, "hengevm: video: a %zu-byte message for a %u-byte guest buffer: cut\n", n, room);
             written = hv_virtq_write(v, &d->rx, 0, tmp, n > room ? room : (uint32_t)n);
