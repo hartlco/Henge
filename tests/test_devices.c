@@ -413,6 +413,164 @@ static void test_sound_wakes(void) {
     m.stats_interval = interval;
 }
 
+/* virtio-fs: FUSE requests on the request queue, as Apple's driver sends them, against a folder in the work dir. */
+static uint64_t fs_bar, fs_ring, fs_unique;
+static uint16_t fs_used;
+
+/* One request: header and arguments in one readable buffer, the reply in one writable one. The reply's error. */
+static int32_t fs_call(uint32_t op, uint64_t node, const void *arg, uint32_t arglen, void *out, uint32_t cap, uint32_t *got) {
+    uint64_t req = fs_ring + 0x8000, rep = fs_ring + 0x20000;
+    uint32_t in[10] = {40 + arglen, op};
+    uint64_t unique = ++fs_unique;
+    memcpy(in + 2, &unique, 8);
+    memcpy(in + 4, &node, 8);
+    memcpy(ram(req), in, 40);
+    memcpy(ram(req + 40), arg, arglen);
+    memset(ram(rep), 0xee, 16);
+    put_desc(fs_ring, 0, req, 40 + arglen, 1, 1);
+    put_desc(fs_ring, 1, rep, 16 + cap, 2, 0);
+    offer(fs_ring, 0);
+    wr16(fs_bar + 0x3004, 1); /* the request queue */
+    fs_used++;
+    for (int i = 0; i < 2000 && used_idx(fs_ring) != fs_used; i++) {
+        hv_virtio_fs_poll(board.fs);
+        usleep(1000);
+    }
+    if (used_idx(fs_ring) != fs_used) return 1000; /* no answer */
+    uint32_t len;
+    int32_t err;
+    uint64_t u;
+    memcpy(&len, ram(rep), 4), memcpy(&err, ram(rep + 4), 4), memcpy(&u, ram(rep + 8), 8);
+    if (u != unique || len < 16) return 1001;
+    if (out) memcpy(out, ram(rep + 16), len - 16 < cap ? len - 16 : cap);
+    if (got) *got = len - 16;
+    return err;
+}
+
+static uint64_t fs_lookup(uint64_t parent, const char *name, int32_t *err, uint32_t *mode) {
+    uint8_t e[128] = {0};
+    *err = fs_call(1, parent, name, (uint32_t)strlen(name) + 1, e, sizeof e, NULL);
+    uint64_t id;
+    memcpy(&id, e, 8);
+    if (mode) memcpy(mode, e + 40 + 60, 4); /* entry_out: 40 bytes, then fuse_attr with mode at 60 */
+    return *err ? 0 : id;
+}
+
+static uint64_t fs_open(uint64_t node, uint32_t flags, int32_t *err) {
+    uint32_t in[2] = {flags, 0};
+    uint8_t o[16] = {0};
+    *err = fs_call(14, node, in, 8, o, 16, NULL);
+    uint64_t fh;
+    memcpy(&fh, o, 8);
+    return fh;
+}
+
+static void test_virtio_fs(const char *dir) {
+    HvVirtioFs *f = board.fs;
+    check("virtio-fs present with a shared folder", f != NULL, 1);
+    if (!f) return;
+    int slot = (int)find_slot(0x1af4, 0x105a, 0);
+    check("virtio-fs enumerated (type 26)", slot == (int)f->vio.pci.slot, 1);
+    fs_bar = VMAPPLE_PCIE_MMIO + 0x600000;
+    fs_ring = setup_virtio(slot, fs_bar, VMAPPLE_MEM + 0x3000000) + 0x4000; /* queue 1 */
+    char tag[37] = {0};
+    for (int i = 0; i < 36; i++) tag[i] = (char)rd8(fs_bar + 0x2000 + i);
+    check("tag in the device config", strcmp(tag, HV_VFS_TAG), 0);
+    check("one request queue", rd32(fs_bar + 0x2000 + 36), 1);
+
+    uint32_t init[16] = {7, 36, 16384, 0x60000000};
+    uint32_t io[16] = {0}, n = 0;
+    check("INIT", (uint32_t)fs_call(26, 0, init, sizeof init, io, sizeof io, &n), 0);
+    check("INIT reply size", n, 64);
+    check("INIT version", io[0] << 8 | io[1], 7u << 8 | 36);
+    check("INIT max_write", io[5], 1u << 20);
+
+    int32_t err;
+    uint32_t mode = 0;
+    uint64_t hello = fs_lookup(1, "hello.txt", &err, &mode);
+    check("LOOKUP a file", err == 0 && hello > 1, 1);
+    check("LOOKUP mode", mode & S_IFMT, S_IFREG);
+    uint64_t fh = fs_open(hello, 0, &err);
+    check("OPEN", err == 0 && fh, 1);
+    uint64_t rd[5] = {fh, 0, 4096};
+    char text[64] = {0};
+    check("READ", (uint32_t)fs_call(15, hello, rd, 40, text, sizeof text, &n), 0);
+    check("READ data", n == 10 && !memcmp(text, "hello, mac", 10), 1);
+    uint64_t rel[3] = {fh};
+    check("RELEASE", (uint32_t)fs_call(18, hello, rel, 24, NULL, 0, NULL), 0);
+    check("READ after RELEASE refused", (uint32_t)fs_call(15, hello, rd, 40, text, sizeof text, NULL), (uint32_t)-9);
+
+    /* Nothing leads out of the folder: names are single components, ".." stops at the top, links aren't followed. */
+    uint64_t up = fs_lookup(1, "..", &err, NULL);
+    check("'..' of the folder is the folder", err == 0 && up == 1, 1);
+    fs_lookup(1, "../hello.txt", &err, NULL);
+    check("a path as a name refused", (uint32_t)err, (uint32_t)-22);
+    uint64_t out = fs_lookup(1, "out", &err, &mode);
+    check("a link looked up as a link", err == 0 && (mode & S_IFMT) == S_IFLNK, 1);
+    fs_lookup(out, "hosts", &err, NULL);
+    check("not through a link to a folder", err < 0, 1);
+    fs_open(out, 0, &err);
+    check("a link not opened", err < 0, 1);
+    uint64_t sub = fs_lookup(1, "sub", &err, NULL);
+    uint8_t ln[8 + 16];
+    memcpy(ln, &out, 8);
+    memcpy(ln + 8, "lnk", 4);
+    fs_call(13, sub, ln, 12, NULL, 0, NULL); /* a hard link to the link: whatever it does, it stays a link */
+    struct stat st;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/sub/lnk", dir);
+    check("a hard link of a link is a link", lstat(path, &st) != 0 || S_ISLNK(st.st_mode), 1);
+
+    /* CREATE, WRITE, then RENAME into the subfolder. */
+    uint8_t cr[16 + 16] = {0};
+    uint32_t cflags = 01 | 0100, cmode = 0644;
+    memcpy(cr, &cflags, 4), memcpy(cr + 4, &cmode, 4);
+    memcpy(cr + 16, "new.txt", 8);
+    uint8_t co[144] = {0};
+    check("CREATE", (uint32_t)fs_call(35, 1, cr, 24, co, sizeof co, &n), 0);
+    check("CREATE reply size", n, 144);
+    uint64_t nid, nfh;
+    memcpy(&nid, co, 8), memcpy(&nfh, co + 128, 8);
+    uint8_t wr[40 + 3] = {0};
+    memcpy(wr, &nfh, 8);
+    uint32_t wsize = 3;
+    memcpy(wr + 16, &wsize, 4);
+    memcpy(wr + 40, "abc", 3);
+    uint32_t wo[2] = {0};
+    check("WRITE", (uint32_t)fs_call(16, nid, wr, sizeof wr, wo, 8, NULL), 0);
+    check("WRITE size", wo[0], 3);
+    rel[0] = nfh;
+    fs_call(18, nid, rel, 24, NULL, 0, NULL);
+    uint8_t rn[8 + 8 + 10] = {0};
+    memcpy(rn, &sub, 8);
+    memcpy(rn + 8, "new.txt", 8);
+    memcpy(rn + 16, "moved.txt", 10);
+    check("RENAME", (uint32_t)fs_call(12, 1, rn, sizeof rn, NULL, 0, NULL), 0);
+    snprintf(path, sizeof path, "%s/sub/moved.txt", dir);
+    char back[8] = {0};
+    int fd = open(path, O_RDONLY);
+    check("the write reached the folder", fd >= 0 && read(fd, back, sizeof back) == 3 && !memcmp(back, "abc", 3), 1);
+    if (fd >= 0) close(fd);
+
+    uint8_t sf[80] = {0};
+    check("STATFS", (uint32_t)fs_call(17, 1, NULL, 0, sf, sizeof sf, NULL), 0);
+    uint32_t bsize;
+    memcpy(&bsize, sf + 40, 4);
+    check("STATFS I/O size", bsize, 1u << 20);
+
+    /* Saved and put back: the nodes the guest holds stay valid. */
+    size_t len = hv_virtio_fs_state(f, NULL, 0);
+    uint8_t *saved = malloc(len);
+    check("state saved", hv_virtio_fs_state(f, saved, len), len);
+    check("state put back", (uint32_t)hv_virtio_fs_set_state(f, saved, len), 0);
+    free(saved);
+    fh = fs_open(hello, 0, &err);
+    check("a node from before still opens", err == 0 && fh, 1);
+    rd[0] = fh;
+    memset(text, 0, sizeof text);
+    check("and reads", (uint32_t)fs_call(15, hello, rd, 40, text, sizeof text, &n) == 0 && n == 10, 1);
+}
+
 static void test_virtio_blk(HvDisk *aux) {
     int slot = (int)find_slot(0x106b, 0x1a00, 0);
     check("Apple virtio-blk (aux) enumerated", slot != (int)~0u, 1);
@@ -1273,6 +1431,19 @@ int main(void) {
     setenv("HV_RAM_FILE", ram_path, 1);
     setenv("HV_RAM_NO_LEDGER", "1", 1);
     setenv("HV_RAM_NO_PREFAULT", "1", 1);
+    /* A shared folder: a file, a subfolder and a link that points out of it. */
+    char share[1024], path[1100];
+    snprintf(share, sizeof share, "%s/hv-test-share-XXXXXX", work_dir());
+    if (!mkdtemp(share)) return 1;
+    snprintf(path, sizeof path, "%s/hello.txt", share);
+    int hf = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (hf < 0 || write(hf, "hello, mac", 10) != 10) return 1;
+    close(hf);
+    snprintf(path, sizeof path, "%s/sub", share);
+    mkdir(path, 0755);
+    snprintf(path, sizeof path, "%s/out", share);
+    symlink("/etc", path);
+    hv_virtio_fs_set_folder(share);
     static const uint8_t mac[6] = {2, 0, 0, 0x12, 0x34, 0x56};
     if (hv_vmapple_create(&board, &m, &cpu, RAM_SIZE, &root, &aux, &cfg, mac) != 0) return 1;
     hv_vmapple_reset_cpu(&board);
@@ -1283,6 +1454,7 @@ int main(void) {
     test_simple_devices();
     test_bdif(&root, &aux);
     test_virtio_blk(&aux);
+    test_virtio_fs(share);
     test_virtio_net();
     test_mouse_report();
     test_virtio_balloon();
@@ -1313,6 +1485,14 @@ int main(void) {
     hv_disk_close(&aux);
     unlink(root_path);
     unlink(aux_path);
+    const char *made[] = {"sub/moved.txt", "sub/lnk", "out", "hello.txt", NULL};
+    for (int i = 0; made[i]; i++) {
+        snprintf(path, sizeof path, "%s/%s", share, made[i]);
+        unlink(path);
+    }
+    snprintf(path, sizeof path, "%s/sub", share);
+    rmdir(path);
+    rmdir(share);
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

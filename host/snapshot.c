@@ -106,7 +106,7 @@ static uint64_t fingerprint(void) {
     MIX(sizeof(HvCpu)), MIX(sizeof(CpuState)), MIX(sizeof(HvGic)), MIX(sizeof(HvGicCpu)), MIX(offsetof(HvGic, ctlr));
     MIX(sizeof(HvXhci)), MIX(offsetof(HvXhci, usbcmd)), MIX(offsetof(HvXhci, mu)), MIX(offsetof(HvXhci, reports));
     MIX(sizeof(HvVirtio)), MIX(sizeof(HvVirtq)), MIX(sizeof(HvVirtioSnd)), MIX(sizeof(HvVirtioInput));
-    MIX(sizeof(HvVirtioBalloon)), MIX(sizeof(HvVirtioVt)), MIX(sizeof(HvPciDev)), MIX(sizeof(HvPcie)), MIX(sizeof(HvAes)), MIX(sizeof(HvBdif));
+    MIX(sizeof(HvVirtioBalloon)), MIX(sizeof(HvVirtioVt)), MIX(sizeof(HvVirtioFs)), MIX(sizeof(HvPciDev)), MIX(sizeof(HvPcie)), MIX(sizeof(HvAes)), MIX(sizeof(HvBdif));
     MIX(sizeof(HvPl011)), MIX(sizeof(HvPl031)), MIX(sizeof(HvPl061)), MIX(sizeof(HvVmapple));
     MIX(hv_pvg_lite_state(NULL, NULL, 0)), MIX(CHUNK_PAGES), MIX(PAGE);
 #undef MIX
@@ -524,6 +524,7 @@ static int load_virtio(R *r, uint32_t tag, HvVirtio *v) {
 #define VBAL TAG('V', 'B', 'A', 'L')
 #define VINP TAG('V', 'I', 'N', 'P')
 #define VVTB TAG('V', 'V', 'T', 'B')
+#define VVFS TAG('V', 'V', 'F', 'S')
 #define XHCI TAG('X', 'H', 'C', 'I')
 
 static void save_devices(W *w, HvVmapple *b) {
@@ -557,6 +558,18 @@ static void save_devices(W *w, HvVmapple *b) {
     uint8_t vt = b->vt != NULL;
     w_section(w, VVTB, &vt, 1);
     if (b->vt) save_virtio(w, VVTB, &b->vt->vio);
+    /* The shared folder's file system: whether there is one, its rings, and the files the guest holds (nodes and open
+       handles; the files are opened again by name). */
+    uint8_t fs = b->fs != NULL;
+    w_section(w, VVFS, &fs, 1);
+    if (b->fs) {
+        save_virtio(w, VVFS, &b->fs->vio);
+        size_t fn = hv_virtio_fs_state(b->fs, NULL, 0);
+        uint8_t *fb = malloc(fn ? fn : 1);
+        if (fb) hv_virtio_fs_state(b->fs, fb, fn);
+        w_section(w, VVFS, fb, fb ? fn : 0);
+        free(fb);
+    }
     if (b->balloon) {
         save_virtio(w, VBAL, &b->balloon->vio);
         w_section(w, VBAL, RANGE(b->balloon, target, told_pattern));
@@ -622,6 +635,18 @@ static int load_devices(R *r, HvVmapple *b, void **display, uint64_t *display_le
     if (r_section(r, VVTB, &vt, 1)) return -1;
     if (vt != (b->vt != NULL)) return r->err = EINVAL, -1;
     if (b->vt && load_virtio(r, VVTB, &b->vt->vio)) return -1;
+    uint8_t fs = 0;
+    if (r_section(r, VVFS, &fs, 1)) return -1;
+    if (fs != (b->fs != NULL)) return r->err = EINVAL, -1;
+    if (b->fs) {
+        void *fb = NULL;
+        uint64_t fn;
+        if (load_virtio(r, VVFS, &b->fs->vio) || r_section_any(r, VVFS, &fb, &fn, 256u << 20)) return free(fb), -1;
+        /* Not fatal: the guest then finds the files it held gone, as if they were deleted on the device. */
+        if (hv_virtio_fs_set_state(b->fs, fb, (size_t)fn))
+            fprintf(stderr, "hengevm: restore: the shared folder's open files could not be put back\n");
+        free(fb);
+    }
     if (b->balloon && (load_virtio(r, VBAL, &b->balloon->vio) || R_RANGE(r, VBAL, b->balloon, target, told_pattern) ||
                        R_RANGE(r, VBAL, &b->balloon->vio, msix_n, msix_pba))) return -1;
     HvVirtioInput *in[2] = {b->keyboard, b->mouse};

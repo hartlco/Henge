@@ -511,13 +511,14 @@ int hv_vm_finish_pause(void) {
     paused_wall_ns = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
     hv_virtio_blk_stop(board.root_blk);
     hv_virtio_blk_stop(board.aux_blk);
+    hv_virtio_fs_stop(board.fs);
     if (sound_on) hv_audio_detach(); /* the host's player stops; the stream's state stays in the device */
     hv_pvg_lite_quiesce(board.pvg);
     hv_virtio_vt_quiesce(board.vt);
     hv_dev_lock(&m);
-    int idle = hv_virtio_blk_idle(board.root_blk) && hv_virtio_blk_idle(board.aux_blk);
+    int idle = hv_virtio_blk_idle(board.root_blk) && hv_virtio_blk_idle(board.aux_blk) && hv_virtio_fs_idle(board.fs);
     hv_dev_unlock(&m);
-    if (!idle) fprintf(stderr, "hengevm: pause: disk requests still in flight; it cannot be saved like this\n");
+    if (!idle) fprintf(stderr, "hengevm: pause: disk or shared folder requests still in flight; it cannot be saved like this\n");
     pause_clean = idle;
     hv_vm_flush_disks();
     set_pause_state(2);
@@ -588,6 +589,7 @@ int hv_vm_continue(void) {
     }
     hv_virtio_blk_start(board.root_blk);
     hv_virtio_blk_start(board.aux_blk);
+    hv_virtio_fs_start(board.fs);
     if (sound_on) {
         hv_audio_attach(board.snd);
         hv_virtio_snd_resume(board.snd);
@@ -618,6 +620,7 @@ static void *cpu0_thread(void *unused) {
     /* A DMA worker can still be writing after the guest CPUs have exited. */
     hv_virtio_blk_stop(board.root_blk);
     hv_virtio_blk_stop(board.aux_blk);
+    hv_virtio_fs_stop(board.fs);
     hv_audio_detach();
     hv_vm_flush_disks();
     if (exit_cb) exit_cb(r);

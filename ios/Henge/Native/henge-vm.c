@@ -435,6 +435,7 @@ int henge_vm_guest_el0(void) {
 
 void henge_vm_share(const char *folder, const char *socket_path, const char *agent, const char *audio_tool) {
     if (hv_share_start(folder, socket_path, agent, audio_tool) == 0) hv_net_set_share_socket(socket_path);
+    hv_virtio_fs_set_folder(folder); /* the Mac also gets the folder as a disk of its own (devices/virtio_fs.c) */
 }
 void henge_vm_share_helper(const char *path, const char *version) { hv_share_set_helper(path, version); }
 void henge_share_set_clipboard(const char *text) { hv_share_set_clipboard(text); }

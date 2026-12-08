@@ -1202,6 +1202,7 @@ int main(int argc, char **argv) {
         char sock[256];
         snprintf(sock, sizeof sock, "%s.sock", share_folder);
         if (hv_share_start(share_folder, sock, getenv("HV_AGENT"), getenv("HV_AUDIO_TOOL")) == 0) hv_net_set_share_socket(sock);
+        hv_virtio_fs_set_folder(share_folder); /* the Mac also gets the folder as a disk of its own (devices/virtio_fs.c) */
         /* HV_HELPER=build/henge-helper.tar.gz (its version from the .version file beside it): Henge Helper to install. */
         if (getenv("HV_HELPER")) {
             char vpath[PATH_MAX], version[64] = "";

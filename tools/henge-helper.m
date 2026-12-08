@@ -6,6 +6,7 @@
 #import <AppKit/AppKit.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -459,16 +460,46 @@ static NSMenuItem *info(NSString *title) {
 
 // ---- the shared folder, at ~/Henge ----
 
+// Henge offers the folder two ways. The fast one is a disk of its own that macOS mounts by itself (virtio-fs, from
+// Henge build 192); then ~/Henge is a link to it. Without it (older Henge builds) the network share (WebDAV) is mounted
+// at ~/Henge, as before.
+static NSString *const FastFolder = @"/Volumes/My Shared Files";
+
 - (NSString *)mountPoint { return [NSHomeDirectory() stringByAppendingPathComponent:@"Henge"]; }
 
+- (BOOL)fastFolder {
+    struct statfs s;
+    return statfs(FastFolder.fileSystemRepresentation, &s) == 0 && !strcmp(s.f_fstypename, "AppleVirtIOFS") &&
+           !strcmp(s.f_mntonname, FastFolder.fileSystemRepresentation);
+}
+
+// ~/Henge is a link to the fast folder.
+- (BOOL)linked {
+    return [[NSFileManager.defaultManager destinationOfSymbolicLinkAtPath:self.mountPoint error:NULL] isEqual:FastFolder];
+}
+
+// The network share is mounted at ~/Henge (a folder on a disk of its own; a link doesn't count).
 - (BOOL)mounted {
     struct stat folder, parent;
-    if (stat(self.mountPoint.fileSystemRepresentation, &folder) != 0 || stat(NSHomeDirectory().fileSystemRepresentation, &parent) != 0) return NO;
+    if (lstat(self.mountPoint.fileSystemRepresentation, &folder) != 0 || !S_ISDIR(folder.st_mode) ||
+        stat(NSHomeDirectory().fileSystemRepresentation, &parent) != 0)
+        return NO;
     return folder.st_dev != parent.st_dev;
 }
 
 // mount_webdav needs an empty folder it owns, and fails harmlessly if the share is mounted already.
 - (void)keepMounted {
+    const char *path = self.mountPoint.fileSystemRepresentation;
+    if (self.fastFolder) {
+        if (self.linked) return;
+        if (self.mounted && unmount(path, 0) != 0) return; /* a file on the network share still open: next time */
+        /* The empty folder the network share was mounted on (or nothing) makes way for the link. A folder with files
+           in it stays as it is; Open Shared Folder opens the fast folder itself then. */
+        rmdir(path);
+        symlink(FastFolder.fileSystemRepresentation, path);
+        return;
+    }
+    if (self.linked) unlink(path); /* the fast folder went away (an older Henge): back to the network share */
     [NSFileManager.defaultManager createDirectoryAtPath:self.mountPoint withIntermediateDirectories:YES attributes:nil error:NULL];
     if (self.mounted) return;
     NSTask *task = [NSTask new];
@@ -482,8 +513,9 @@ static NSMenuItem *info(NSString *title) {
 - (void)openFolder:(id)sender {
     (void)sender;
     [self keepMounted];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:self.mountPoint isDirectory:YES]];
+    BOOL fast = self.fastFolder;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, fast ? 0 : NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:fast ? FastFolder : self.mountPoint isDirectory:YES]];
     });
 }
 
