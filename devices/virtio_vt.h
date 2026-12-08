@@ -38,6 +38,7 @@ typedef struct HvVirtioVt {
     struct HvPvgLite *pvg;
     void *queue;            /* dispatch_queue_t: the host session's calls, one at a time, in order */
     void *session;          /* VTParavirtualizationHostSessionRef */
+    void *own;              /* VtHost: Henge answers the Mac itself (devices/vt_host.c), in place of `session` */
     void *surfaces;         /* CFMutableDictionaryRef: mapping id -> IOSurface over guest pages (queue only) */
     HvVvtJob *jobs;
     uint32_t submitted, published;

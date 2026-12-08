@@ -14,6 +14,7 @@
 #include "pcie.h"
 #include "pvg_lite.h"
 #include "vt_bench.h"
+#include "vt_host.h"
 
 #define TO_HOST 0
 #define TO_GUEST 1
@@ -285,6 +286,8 @@ static struct { uint8_t uuid[16]; char codec[5]; } asked[16];
 static unsigned asked_next;
 static pthread_mutex_t asked_mu = PTHREAD_MUTEX_INITIALIZER;
 
+static int answering_itself; /* Henge's own host answers: HV_VT_FAIL fakes only Apple's host's refusals */
+
 static void note_decoder(uint8_t *b, size_t n, int to_guest) {
     size_t at = n >= 0x30 && !memcmp(b + 4, "subs", 4) ? 0x30 : 0;
     if (n < at + 0x30) return;
@@ -309,7 +312,7 @@ static void note_decoder(uint8_t *b, size_t n, int to_guest) {
     size_t p = para_at(b, n, "err");
     if (!p) return;
     const char *fail = getenv("HV_VT_FAIL");
-    if (start && fail && codec[0] != '?' && strstr(fail, codec)) {
+    if (start && fail && !answering_itself && codec[0] != '?' && strstr(fail, codec)) {
         static const uint8_t not_now[4] = {0xff, 0xff, 0xcd, 0x8f}; /* -12913 */
         memcpy(b + p, not_now, 4);
     }
@@ -388,7 +391,9 @@ static struct {
 static uint64_t count_type(int way, const uint8_t *b, size_t n) {
     size_t at = n >= 0x30 && !memcmp(b + 4, "subs", 4) ? 0x30 : 0;
     if (n < at + 12) return 0;
-    uint32_t t = (uint32_t)b[at + 8] << 24 | (uint32_t)b[at + 9] << 16 | (uint32_t)b[at + 10] << 8 | b[at + 11];
+    /* A surface given back is a bare {u32 16, 'rels', u64 id}. */
+    const uint8_t *k = n == 16 && !memcmp(b + 4, "rels", 4) ? b + 4 : b + at + 8;
+    uint32_t t = (uint32_t)k[0] << 24 | (uint32_t)k[1] << 16 | (uint32_t)k[2] << 8 | k[3];
     if (!t) t = 1;
     for (int i = 0; i < HV_VVT_TYPES; i++) {
         uint32_t cur = 0;
@@ -717,8 +722,26 @@ static void to_guest(HvVirtioVt *d, BlockBuffer message) {
     hv_machine_wake(d->m);
 }
 
+/* Henge's own host's message for the guest (queue). */
+static void own_send(void *ctx, uint8_t *msg, size_t n) {
+    HvVirtioVt *d = ctx;
+    BlockBuffer bb = NULL;
+    if (vt.block_create(NULL, msg, n, kCFAllocatorMalloc, NULL, 0, n, 0, &bb) || !bb) {
+        free(msg);
+        return;
+    }
+    to_guest(d, bb);
+    CFRelease(bb);
+}
+
 /* Queue only: a new session in place of the old one (made when the device is, again when the guest resets it). */
 static int new_session(HvVirtioVt *d) {
+    if (d->own) {
+        vt_host_reset(d->own);
+        CFDictionaryRemoveAllValues(d->surfaces);
+        atomic_store(&traced, 0);
+        return 0;
+    }
     CFTypeRef old = d->session;
     d->session = NULL;
     if (old) {
@@ -750,7 +773,7 @@ static void drop_pending(HvVirtioVt *d) {
 /* Queue: one guest message to the host session. `buf` is malloc'd and goes to CoreMedia. */
 static void deliver(HvVirtioVt *d, HvVvtJob *j, uint8_t *buf, size_t len, uint32_t gen) {
     OSStatus rc = -12903; /* kVTInvalidSessionErr */
-    if (gen == atomic_load(&d->gen) && d->session && len) {
+    if (gen == atomic_load(&d->gen) && (d->session || d->own) && len) {
         size_t rn = 0;
         uint8_t *replaced = host_names(buf, len, &rn);
         if (replaced) free(buf), buf = replaced, len = rn;
@@ -784,8 +807,9 @@ static void deliver(HvVirtioVt *d, HvVvtJob *j, uint8_t *buf, size_t len, uint32
                 fprintf(stderr, "hengevm: video: surface box of %u bytes, not 0x30 (len %zu)\n", size, len);
         }
         BlockBuffer bb = NULL;
-        rc = missing ? -12902 /* kVTParameterErr */ : vt.block_create(NULL, buf, len, kCFAllocatorMalloc, NULL, 0, len, 0, &bb);
-        if (!missing) buf = NULL; /* CoreMedia's now, or freed by it */
+        if (d->own) rc = missing ? -12902 : vt_host_deliver(d->own, buf, len, surfaces, ids, (int)count);
+        else rc = missing ? -12902 /* kVTParameterErr */ : vt.block_create(NULL, buf, len, kCFAllocatorMalloc, NULL, 0, len, 0, &bb);
+        if (!missing && !d->own) buf = NULL; /* CoreMedia's now, or freed by it */
         if (!rc && bb) {
             rc = vt.deliver(d->session, bb, NULL, count ? surfaces : NULL, count ? ids : NULL, count);
             CFRelease(bb);
@@ -1200,7 +1224,15 @@ HvVirtioVt *hv_virtio_vt_create(HvMachine *m, HvPcie *bus, HvPvgLite *pvg) {
         fprintf(stderr, "hengevm: video: no IOSurface over guest RAM on this host; the Mac decodes video in software\n");
         return NULL;
     }
-    OSStatus started = probe_decoders();
+    /* Where the host won't start its decoders for the Mac (iPadOS), Henge answers the Mac's VideoToolbox itself, with
+       the decoders it gets for its own use (devices/vt_host.c). HV_VT_OWN=1 always (lab), 0 never. */
+    const char *own_env = getenv("HV_VT_OWN");
+    int own = own_env && atoi(own_env);
+    OSStatus started = own ? 0 : probe_decoders();
+    if (started && started != 1 && !own_env) {
+        fprintf(stderr, "hengevm: video: the host won't start its decoders for the Mac (%d); Henge decodes for it itself\n", (int)started);
+        own = 1, started = 0;
+    }
     if (started && started != 1 && !(getenv("HV_VT") && atoi(getenv("HV_VT")))) {
         fprintf(stderr, "hengevm: video: the host won't start its decoders for the Mac; the Mac decodes video itself (HV_VT=1 keeps the device)\n");
         return NULL;
@@ -1227,6 +1259,11 @@ HvVirtioVt *hv_virtio_vt_create(HvMachine *m, HvPcie *bus, HvPvgLite *pvg) {
     d->surfaces = (void *)CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
     d->queue = (void *)dispatch_queue_create("henge.video", attr);
+    if (own && !(d->own = vt_host_create(own_send, d, (dispatch_queue_t)d->queue, d->log))) {
+        hv_virtio_vt_destroy(d);
+        return NULL;
+    }
+    answering_itself = own;
     __block int ok = 0;
     dispatch_sync((dispatch_queue_t)d->queue, ^{ ok = new_session(d) == 0; });
     if (!ok) {
@@ -1264,6 +1301,8 @@ void hv_virtio_vt_destroy(HvVirtioVt *d) {
                 CFRelease(d->session);
                 d->session = NULL;
             }
+            vt_host_destroy(d->own);
+            d->own = NULL;
             CFDictionaryRemoveAllValues(d->surfaces);
         });
         dispatch_release((dispatch_queue_t)d->queue);
