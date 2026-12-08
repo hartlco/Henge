@@ -981,48 +981,214 @@ static int surfaces_over_guest_ram(HvMachine *m) {
 
 /* The host's decoder list, asked once at start the way the guest asks ('decs', version 4) on a session of its own,
    so the log has it (decoder_list) whether or not the device is made. */
-static void probe_decoders(void) {
+/* A Mac guest's Safari asking for an H.264 decoder ('+dec', its 'cid' replaced by this host's ID) and starting it
+   ('dsta', a 1080p High profile stream's sample description), as captured in the lab from macOS 15 (24G90). */
+static const uint8_t h264_request[281] = {
+    0x00, 0x00, 0x00, 0x30, 0x76, 0x74, 0x70, 0x76, 0x2b, 0x64, 0x65, 0x63, 0x00, 0x00, 0x00, 0x01,
+    0xfb, 0x0d, 0x88, 0xd1, 0x91, 0xc4, 0x45, 0x1b, 0x9d, 0xa5, 0xda, 0x19, 0xf5, 0xef, 0x44, 0x8b,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x14, 0x70, 0x61, 0x72, 0x61, 0x2c, 0x63, 0x6f, 0x64, 0x3d, 0x73, 0x33, 0x32,
+    0x61, 0x76, 0x63, 0x31, 0x00, 0x00, 0x00, 0x14, 0x70, 0x61, 0x72, 0x61, 0x2c, 0x76, 0x65, 0x72,
+    0x3d, 0x75, 0x33, 0x32, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x67, 0x70, 0x61, 0x72, 0x61,
+    0x2c, 0x63, 0x69, 0x64, 0x3d, 0x70, 0x6c, 0x73, 0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30,
+    0x5f, 0x10, 0x2b, 0x63, 0x6f, 0x6d, 0x2e, 0x61, 0x70, 0x70, 0x6c, 0x65, 0x2e, 0x76, 0x69, 0x64,
+    0x65, 0x6f, 0x74, 0x6f, 0x6f, 0x6c, 0x62, 0x6f, 0x78, 0x2e, 0x76, 0x69, 0x64, 0x65, 0x6f, 0x64,
+    0x65, 0x63, 0x6f, 0x64, 0x65, 0x72, 0x2e, 0x61, 0x76, 0x64, 0x2e, 0x61, 0x76, 0x63, 0x08, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00,
+    0x00, 0x00, 0x5a, 0x70, 0x61, 0x72, 0x61, 0x2c, 0x67, 0x69, 0x6e, 0x3d, 0x70, 0x6c, 0x73, 0x62,
+    0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30, 0xd1, 0x01, 0x02, 0x5f, 0x10, 0x13, 0x56, 0x54, 0x47,
+    0x75, 0x65, 0x73, 0x74, 0x42, 0x75, 0x69, 0x6c, 0x64, 0x56, 0x65, 0x72, 0x73, 0x69, 0x6f, 0x6e,
+    0x55, 0x32, 0x34, 0x47, 0x39, 0x30, 0x08, 0x0b, 0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x27,
+};
+
+static const uint8_t h264_start[265] = {
+    0x00, 0x00, 0x00, 0x30, 0x76, 0x74, 0x70, 0x76, 0x64, 0x73, 0x74, 0x61, 0x00, 0x00, 0x00, 0x01,
+    0xfb, 0x0d, 0x88, 0xd1, 0x91, 0xc4, 0x45, 0x1b, 0x9d, 0xa5, 0xda, 0x19, 0xf5, 0xef, 0x44, 0x8b,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0xd9, 0x70, 0x61, 0x72, 0x61, 0x2c, 0x66, 0x64, 0x73, 0x3d, 0x66, 0x64, 0x73,
+    0x00, 0x00, 0x00, 0xc9, 0x61, 0x76, 0x63, 0x31, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x07, 0x80, 0x04, 0x38, 0x00, 0x48, 0x00, 0x00, 0x00, 0x48, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x15, 0x4c, 0x61, 0x76, 0x63, 0x36, 0x32, 0x2e, 0x32, 0x38, 0x2e, 0x31, 0x30, 0x30,
+    0x20, 0x6c, 0x69, 0x62, 0x78, 0x32, 0x36, 0x34, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x18, 0xff, 0xff, 0x00, 0x00, 0x00, 0x14, 0x62, 0x74, 0x72, 0x74, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0xb6, 0x22, 0xeb, 0x00, 0xb6, 0x22, 0xeb, 0x00, 0x00, 0x00, 0x37, 0x61, 0x76,
+    0x63, 0x43, 0x01, 0x64, 0x00, 0x28, 0xff, 0xe1, 0x00, 0x1b, 0x67, 0x64, 0x00, 0x28, 0xac, 0xd9,
+    0x40, 0x78, 0x02, 0x27, 0xe5, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00,
+    0xf0, 0x3c, 0x60, 0xc6, 0x58, 0x01, 0x00, 0x05, 0x68, 0xeb, 0xec, 0xb2, 0x2c, 0xfd, 0xf8, 0xf8,
+    0x00, 0x00, 0x00, 0x00, 0x0a, 0x66, 0x69, 0x65, 0x6c, 0x01, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x63,
+    0x68, 0x72, 0x6d, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x70, 0x61, 0x73, 0x70, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+};
+
+/* The probe's host session: its answers, kept until taken. Any thread. */
+typedef struct {
+    pthread_mutex_t mu;
+    dispatch_semaphore_t got;
+    BlockBuffer m[16];
+    int n;
+} Probe;
+
+/* The next answer of a type (malloc'd), or NULL after `ns` without one. */
+static uint8_t *probe_take(Probe *p, const char *type, size_t *out_n, uint64_t ns) {
+    uint64_t end = now_ns() + ns;
+    for (;;) {
+        pthread_mutex_lock(&p->mu);
+        for (int i = 0; i < p->n; i++) {
+            size_t n = vt.block_length(p->m[i]), at;
+            uint8_t *b = n >= 0x30 ? malloc(n) : NULL;
+            if (b && !vt.block_copy(p->m[i], 0, n, b)) {
+                at = n >= 0x60 && !memcmp(b + 4, "subs", 4) ? 0x30 : 0;
+                if (!memcmp(b + at + 8, type, 4)) {
+                    CFRelease(p->m[i]);
+                    memmove(p->m + i, p->m + i + 1, (size_t)(p->n - i - 1) * sizeof p->m[0]);
+                    p->n--;
+                    pthread_mutex_unlock(&p->mu);
+                    *out_n = n;
+                    return b;
+                }
+            }
+            free(b);
+        }
+        pthread_mutex_unlock(&p->mu);
+        uint64_t t = now_ns();
+        if (t >= end || dispatch_semaphore_wait(p->got, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(end - t)))) return NULL;
+    }
+}
+
+static OSStatus probe_send(CFTypeRef s, const uint8_t *b, size_t n) {
+    uint8_t *buf = malloc(n);
+    BlockBuffer bb = NULL;
+    if (!buf) return -12904; /* kVTAllocationFailedErr */
+    memcpy(buf, b, n);
+    OSStatus rc = vt.block_create(NULL, buf, n, kCFAllocatorMalloc, NULL, 0, n, 0, &bb);
+    if (rc || !bb) return free(buf), rc ? rc : -12904;
+    rc = vt.deliver(s, bb, NULL, NULL, NULL, 0);
+    CFRelease(bb);
+    return rc;
+}
+
+/* The ID a 'decs' answer lists for a codec (retained), or NULL. */
+static CFStringRef listed_id(const uint8_t *b, size_t n, uint32_t codec) {
+    size_t size = 0, p = find_para(b, n, "para,dec=pls", &size);
+    CFDataRef data = p ? CFDataCreate(NULL, b + p + 16, (CFIndex)(size - 16)) : NULL;
+    CFPropertyListRef list = data ? CFPropertyListCreateWithData(NULL, data, 0, NULL, NULL) : NULL;
+    if (data) CFRelease(data);
+    CFStringRef id = NULL;
+    for (CFIndex i = 0; list && CFGetTypeID(list) == CFArrayGetTypeID() && !id && i < CFArrayGetCount(list); i++) {
+        CFDictionaryRef e = CFArrayGetValueAtIndex(list, i);
+        CFTypeRef v = entry_codec(e) == codec ? CFDictionaryGetValue(e, CFSTR("CMClassImplementationID")) : NULL;
+        if (v && CFGetTypeID(v) == CFStringGetTypeID()) id = CFRetain(v);
+    }
+    if (list) CFRelease(list);
+    return id;
+}
+
+/* Whether Henge itself gets this host's hardware H.264 decoder for the same stream: tells a host that won't decode
+   for the Mac from one that won't decode in hardware for this app at all. Log only. */
+static void own_decoder(void) {
+    void *h = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_LAZY);
+    void *cm = dlopen("/System/Library/Frameworks/CoreMedia.framework/CoreMedia", RTLD_LAZY);
+    OSStatus (*describe_video)(CFAllocatorRef, uint32_t, int32_t, int32_t, CFDictionaryRef, CFTypeRef *) =
+        cm ? dlsym(cm, "CMVideoFormatDescriptionCreate") : NULL;
+    OSStatus (*make)(CFAllocatorRef, CFTypeRef, CFDictionaryRef, CFDictionaryRef, const void *, CFTypeRef *) =
+        h ? dlsym(h, "VTDecompressionSessionCreate") : NULL;
+    void (*end)(CFTypeRef) = h ? dlsym(h, "VTDecompressionSessionInvalidate") : NULL;
+    if (!describe_video || !make || !end) return;
+    const uint8_t *e = h264_start + 0x30 + 16; /* the sample description: {size, 'avc1', ..., width, height, ..., avcC} */
+    size_t en = sizeof h264_start - 0x30 - 16, box = 0;
+    for (size_t i = 4; i + 8 <= en && !box; i++)
+        if (!memcmp(e + i, "avcC", 4)) box = i - 4;
+    uint32_t box_n = box ? fourcc(e + box) : 0;
+    if (!box || box_n < 8 || box + box_n > en) return;
+    CFDataRef avcc = CFDataCreate(NULL, e + box + 8, box_n - 8);
+    const void *ak[] = {CFSTR("avcC")}, *av[] = {avcc};
+    CFDictionaryRef atoms = CFDictionaryCreate(NULL, ak, av, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    const void *xk[] = {CFSTR("SampleDescriptionExtensionAtoms")}, *xv[] = {atoms};
+    CFDictionaryRef ext = CFDictionaryCreate(NULL, xk, xv, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFTypeRef fd = NULL;
+    OSStatus rc = describe_video(NULL, 'avc1', (int32_t)(e[32] << 8 | e[33]), (int32_t)(e[34] << 8 | e[35]), ext, &fd);
+    const void *sk[] = {CFSTR("RequireHardwareAcceleratedVideoDecoder")}, *sv[] = {kCFBooleanTrue};
+    CFDictionaryRef spec = CFDictionaryCreate(NULL, sk, sv, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    OSStatus hw = rc, any = rc;
+    for (int k = 0; !rc && k < 2; k++) {
+        CFTypeRef session = NULL;
+        OSStatus got = make(NULL, fd, k ? NULL : spec, NULL, NULL, &session);
+        if (session) end(session), CFRelease(session);
+        *(k ? &any : &hw) = got;
+    }
+    fprintf(stderr, "hengevm: video: Henge's own H.264 decoder for the same stream: hardware %d, any %d\n", (int)hw, (int)any);
+    if (fd) CFRelease(fd);
+    CFRelease(spec), CFRelease(ext), CFRelease(atoms), CFRelease(avcc);
+}
+
+/* At the start, in a session of its own: the host's decoder list (logged), and whether the host starts a decoder for
+   the Mac at all, an H.264 one asked for and started as the Mac's Safari does. iPadOS 27 refused every start
+   (-12913, kVTVideoDecoderNotAvailableNowErr: H.264, VP9 and AV1 in builds 189 and 190), and a refused start held up
+   QuickTime's first video before it fell back to its own decoder. HV_VT_FAIL=avc1 fakes the refusal (lab).
+   Returns the start's status: 0 started, 1 not tried (no H.264 decoder listed), else the host's error. */
+static OSStatus probe_decoders(void) {
     static const uint8_t ask[68] = {
         0x00, 0x00, 0x00, 0x30, 'v', 't', 'p', 'v', 'd', 'e', 'c', 's', 0x00, 0x00, 0x00, 0x01,
         0x4d, 0x71, 0xcd, 0x32, 0xf4, 0xf1, 0x4d, 0xbf, 0xb4, 0x6a, 0x42, 0xae, 0xda, 0x8b, 0xe0, 0x04,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x14, 'p', 'a', 'r', 'a', ',', 'v', 'e', 'r', '=', 'u', '3', '2', 0x00, 0x00, 0x00, 0x04};
-    dispatch_semaphore_t got = dispatch_semaphore_create(0);
-    __block BlockBuffer answer = NULL;
-    __block _Atomic int taken = 0;
+    /* Kept for good (one small block a start): the host could still answer after the session's invalidation. */
+    Probe *p = calloc(1, sizeof *p);
+    if (!p) return 1;
+    pthread_mutex_init(&p->mu, NULL);
+    p->got = dispatch_semaphore_create(0);
     CFTypeRef s = NULL;
-    OSStatus rc = vt.create(^OSStatus(BlockBuffer message) {
-        if (!atomic_exchange(&taken, 1)) {
-            answer = (BlockBuffer)CFRetain(message);
-            dispatch_semaphore_signal(got);
-        }
+    OSStatus started = 1, rc = vt.create(^OSStatus(BlockBuffer message) {
+        pthread_mutex_lock(&p->mu);
+        if (message && p->n < 16) p->m[p->n++] = (BlockBuffer)CFRetain(message);
+        pthread_mutex_unlock(&p->mu);
+        dispatch_semaphore_signal(p->got);
         return 0;
     }, &s);
-    if (!rc && s) {
-        uint8_t *buf = malloc(sizeof ask);
-        BlockBuffer bb = NULL;
-        if (buf) memcpy(buf, ask, sizeof ask);
-        if (buf && !vt.block_create(NULL, buf, sizeof ask, kCFAllocatorMalloc, NULL, 0, sizeof ask, 0, &bb) && bb) {
-            rc = vt.deliver(s, bb, NULL, NULL, NULL, 0);
-            CFRelease(bb);
-        }
-        if (dispatch_semaphore_wait(got, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)))
-            fprintf(stderr, "hengevm: video: the host didn't list its decoders (%d)\n", (int)rc);
+    size_t n = 0;
+    uint8_t *b = !rc && s && !(rc = probe_send(s, ask, sizeof ask)) ? probe_take(p, "decs", &n, 3 * NSEC_PER_SEC) : NULL;
+    CFStringRef id = NULL;
+    if (!b) fprintf(stderr, "hengevm: video: the host didn't list its decoders (%d)\n", (int)rc);
+    else {
+        size_t rn = 0;
+        free(decoder_list(b, n, &rn));
+        trace_message("from the host at start", b, n, 0);
+        id = listed_id(b, n, 'avc1');
+        free(b);
+    }
+    if (id) {
+        uint8_t v[4];
+        size_t size = 0, at = find_para(h264_request, sizeof h264_request, "para,cid=pls", &size), qn = 0;
+        uint8_t *q = at ? with_para(h264_request, sizeof h264_request, at, size, id, &qn) : NULL;
+        started = q ? probe_send(s, q, qn) : -12902;
+        free(q);
+        b = started ? NULL : probe_take(p, "+dec", &n, 3 * NSEC_PER_SEC);
+        if (!started) started = !b ? -1 : para_value(b, n, "err", v) ? (OSStatus)fourcc(v) : 0;
+        free(b);
+        b = !started && !(started = probe_send(s, h264_start, sizeof h264_start)) ? probe_take(p, "dsta", &n, 5 * NSEC_PER_SEC) : NULL;
+        if (!started) started = !b ? -1 : para_value(b, n, "err", v) ? (OSStatus)fourcc(v) : 0;
+        free(b);
+        const char *fail = getenv("HV_VT_FAIL");
+        if (!started && fail && strstr(fail, "avc1")) started = -12913;
+        if (started == -1) fprintf(stderr, "hengevm: video: the host didn't answer an H.264 decoder's start for the Mac\n");
+        else if (started) fprintf(stderr, "hengevm: video: the host refused to start an H.264 decoder for the Mac (%d)\n", (int)started);
+        else fprintf(stderr, "hengevm: video: the host starts an H.264 decoder for the Mac\n");
+        CFRelease(id);
+    }
+    if (s) {
         vt.invalidate(s);
         vt.complete_invalidate(s);
         CFRelease(s);
     }
-    if (answer) {
-        size_t n = vt.block_length(answer), rn = 0;
-        uint8_t *b = n ? malloc(n) : NULL;
-        if (b && !vt.block_copy(answer, 0, n, b)) {
-            free(decoder_list(b, n, &rn));
-            trace_message("from the host at start", b, n, 0);
-        }
-        free(b);
-        CFRelease(answer);
-    }
-    dispatch_release(got);
+    pthread_mutex_lock(&p->mu);
+    while (p->n) CFRelease(p->m[--p->n]);
+    pthread_mutex_unlock(&p->mu);
+    if (started && started != 1) own_decoder();
+    return started;
 }
 
 HvVirtioVt *hv_virtio_vt_create(HvMachine *m, HvPcie *bus, HvPvgLite *pvg) {
@@ -1031,7 +1197,11 @@ HvVirtioVt *hv_virtio_vt_create(HvMachine *m, HvPcie *bus, HvPvgLite *pvg) {
         fprintf(stderr, "hengevm: video: no IOSurface over guest RAM on this host; the Mac decodes video in software\n");
         return NULL;
     }
-    probe_decoders();
+    OSStatus started = probe_decoders();
+    if (started && started != 1 && !(getenv("HV_VT") && atoi(getenv("HV_VT")))) {
+        fprintf(stderr, "hengevm: video: the host won't start its decoders for the Mac; the Mac decodes video itself (HV_VT=1 keeps the device)\n");
+        return NULL;
+    }
     /* iPadOS 27 refused every start of its AV1 decoder (-12913 in builds 186 and 189, about 47 tries a second while
        YouTube played), so on an iPad the Mac decodes AV1 itself and YouTube sends it another codec. HV_VT_REFUSE=
        CODEC[,CODEC] or "none" sets the codecs left to the Mac (lab). */
