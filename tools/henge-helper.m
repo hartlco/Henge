@@ -145,6 +145,7 @@ static NSString *const QuietOfferedKey = @"QuietMacOffered";
     [self refreshQuiet];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self checkForUpdate]; });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self offerQuietOnce]; });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self offerAudioOffOnce]; });
 }
 
 // ---- status ----
@@ -266,9 +267,11 @@ static NSMenuItem *info(NSString *title) {
     NSMenuItem *lighter = [self action:@"Lighter macOS" selector:@selector(toggleLighter:) on:self.lighter];
     lighter.enabled = !self.busy;
     [menu addItem:lighter];
-    NSMenuItem *audio = [self action:@"Audio Power Saving" selector:@selector(toggleAudio:) on:self.audioSaving];
-    audio.enabled = !self.busy && self.audioKnown;
-    [menu addItem:audio];
+    if (self.audioKnown && self.audioSaving) { /* retired: only ever offered to turn off */
+        NSMenuItem *audio = [self action:@"Audio Power Saving" selector:@selector(toggleAudio:) on:YES];
+        audio.enabled = !self.busy;
+        [menu addItem:audio];
+    }
     NSMenuItem *quiet = [self action:@"Quiet Mac" selector:@selector(toggleQuiet:) on:self.quietOn];
     quiet.enabled = !self.busy && self.quietKnown;
     [menu addItem:quiet];
@@ -527,7 +530,10 @@ static NSString *run(NSString *command) {
     });
 }
 
-// Sequoia's smart audio routing (tools/guest-audio-routing.sh): off saves power. Reading it needs no password.
+// Audio Power Saving, retired: Sequoia's smart audio routing off (tools/guest-audio-routing.sh). It saved power only at
+// Setup Assistant's language chooser (audiomxd spun there); at the desktop the lab measured no difference (0.12-0.19
+// host cores either way), and with it off, AVAudioSession's smart routing call crashes, which takes down Safari's media
+// (WebKit's GPU process) whenever video starts. So Henge Helper only offers to turn it off. Reading it needs no password.
 static NSString *const AudioTool = @"f=$(mktemp) || exit 1; curl --noproxy '*' -fsS http://" HOST "/.henge/audio-routing -o \"$f\" && "
                                    @"/bin/sh \"$f\" %@; r=$?; rm -f \"$f\"; exit $r";
 
@@ -569,15 +575,27 @@ static NSString *const AudioTool = @"f=$(mktemp) || exit 1; curl --noproxy '*' -
     });
 }
 
+static NSString *const AudioOffText = @"It makes Safari's video crash, and it saves no power that Henge can measure. Sequoia's audio routing comes back "
+                                      @"as it was. macOS asks for your password, and the change takes effect when the Mac restarts.";
+static NSString *const AudioOfferedKey = @"AudioSavingOffOffered";
+
+- (void)offerAudioOffOnce {
+    if (!self.audioKnown || !self.audioSaving || self.busy || [NSUserDefaults.standardUserDefaults boolForKey:AudioOfferedKey]) return;
+    [NSUserDefaults.standardUserDefaults setBool:YES forKey:AudioOfferedKey];
+    if ([self alert:@"Turn off Audio Power Saving?" text:AudioOffText buttons:@[ @"Turn Off", @"Not Now" ]] == NSAlertFirstButtonReturn)
+        [self toggleAudioOff];
+}
+
 - (void)toggleAudio:(id)sender {
     (void)sender;
-    BOOL on = self.audioSaving;
-    NSString *text = on ? @"Sequoia's smart audio routing comes back as it was. macOS asks for your password, and the change takes effect when the Mac restarts."
-                        : @"Sequoia's smart audio routing keeps the emulated CPUs busy. macOS asks for your password, and the change takes effect when the Mac restarts.";
-    if ([self alert:on ? @"Turn off Audio Power Saving?" : @"Turn on Audio Power Saving?" text:text buttons:@[ on ? @"Turn Off" : @"Turn On", @"Cancel" ]] !=
-        NSAlertFirstButtonReturn)
+    if (!self.audioSaving ||
+        [self alert:@"Turn off Audio Power Saving?" text:AudioOffText buttons:@[ @"Turn Off", @"Cancel" ]] != NSAlertFirstButtonReturn)
         return;
-    NSString *command = [NSString stringWithFormat:AudioTool, on ? @"restore" : @"apply"];
+    [self toggleAudioOff];
+}
+
+- (void)toggleAudioOff {
+    NSString *command = [NSString stringWithFormat:AudioTool, @"restore"];
     [self asAdmin:command prompt:@"Henge Helper wants to change how Sequoia routes audio." done:^(BOOL ok, BOOL cancelled) {
         [self refreshAudio];
         if (ok) [self alert:@"Restart the Mac to finish" text:@"Sequoia reads this setting when it starts." buttons:@[ @"OK" ]];

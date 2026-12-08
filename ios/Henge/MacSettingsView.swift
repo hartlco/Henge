@@ -64,18 +64,17 @@ struct MacSettingsView: View {
                     Text("Turn this off to save power when you don’t need sound. Changes take effect after you shut down macOS and start it again.")
                         .font(.system(size: 13)).foregroundStyle(Desk.dim)
                     if let tool = Bundle.main.url(forResource: "guest-audio-routing", withExtension: "sh") {
-                        DisclosureGroup("Keep sound on in Sequoia") {
+                        DisclosureGroup("Undo Audio Power Saving") {
                             VStack(alignment: .leading, spacing: 10) {
-                                Text("Leave Mac audio output on. In the running Mac, open Terminal and choose Details → Sequoia audio to type the power saving or restore command. To run the tool from the shared folder instead, copy it below.")
+                                Text("Audio Power Saving from earlier Henge builds makes Safari’s video crash and saves no power Henge can measure. Henge Helper offers to turn it off. Without it, open Terminal in the running Mac and choose Details → Sequoia audio to type the restore command, or copy the tool below.")
                                 Button("Copy audio tool to Shared") { copyAudioTool(tool) }
                                 if let audioToolMessage {
                                     Text(audioToolMessage)
                                 }
                                 Text("With Henge file sharing set up, run this in the virtual Mac’s Terminal and restart macOS.")
-                                Text("sudo /bin/sh ~/Henge/guest-audio-routing.sh apply")
+                                Text("sudo /bin/sh ~/Henge/guest-audio-routing.sh restore")
                                     .font(.system(.caption, design: .monospaced))
                                     .textSelection(.enabled)
-                                Text("To undo, run the same command with restore in place of apply and restart.")
                             }
                             .padding(.top, 8)
                             .font(.footnote)

@@ -1,5 +1,8 @@
 #!/bin/sh
 # Run inside the virtual Mac. Sequoia reads this preference when it starts.
+# apply (Audio Power Saving) is retired and kept only for the lab: with smart routing off, AVAudioSession's smart
+# routing call crashes, which takes down Safari's media, and at the desktop it saves nothing measurable. Henge offers
+# only restore.
 set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH

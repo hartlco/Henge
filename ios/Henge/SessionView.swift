@@ -590,9 +590,9 @@ struct SessionView: View {
                         }
                     }
                     Text(helperVersion != nil
-                         ? "Henge Helper is in the Mac's menu bar: this iPad's battery and temperature, clipboard sync, the shared folder (Files, Henge, Shared here; the Henge folder in the Mac's home folder), Lighter macOS, audio power saving, Quiet Mac (no automatic macOS downloads), removing downloaded updates and Pause Mac. It updates itself with Henge."
+                         ? "Henge Helper is in the Mac's menu bar: this iPad's battery and temperature, clipboard sync, the shared folder (Files, Henge, Shared here; the Henge folder in the Mac's home folder), Lighter macOS, Quiet Mac (no automatic macOS downloads), removing downloaded updates and Pause Mac. It updates itself with Henge."
                          : (helperRunning ? "This Mac has the first, clipboard-only helper. " : "Once for each Mac. ")
-                           + "Open Terminal on the Mac, tap this, then press Return: Henge Helper goes in the Mac's menu bar, with this iPad's battery and temperature, clipboard sync, the shared folder, Lighter macOS, audio power saving, Quiet Mac (no automatic macOS downloads), removing downloaded updates and Pause Mac. When macOS asks about Henge Helper and local networks, choose Allow. It types \(Sharing.setUpCommand) and needs the Mac's keyboard layout to be U.S.")
+                           + "Open Terminal on the Mac, tap this, then press Return: Henge Helper goes in the Mac's menu bar, with this iPad's battery and temperature, clipboard sync, the shared folder, Lighter macOS, Quiet Mac (no automatic macOS downloads), removing downloaded updates and Pause Mac. When macOS asks about Henge Helper and local networks, choose Allow. It types \(Sharing.setUpCommand) and needs the Mac's keyboard layout to be U.S.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Toggle("Send iPad Copies to the Mac", isOn: $sendCopies)
                     Text("What you copy on this iPad goes to the Mac's clipboard too, as soon as you're back in Henge; what you copy on the Mac always comes here. iPadOS asks each time Henge reads what another app copied. To skip the question, set Paste from Other Apps to Allow in Settings, Apps, Henge.")
