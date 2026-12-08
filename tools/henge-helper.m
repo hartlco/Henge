@@ -193,8 +193,9 @@ static NSString *const QuietOfferedKey = @"QuietMacOffered";
     NSImage *image = [NSImage imageWithSystemSymbolName:@"ipad.landscape" accessibilityDescription:@"Henge"];
     NSString *h = self.connected ? self.heat : @"nominal";
     // Hot: orange, very hot: red. The menu bar draws a template image in its own color, so the colored one is not one.
+    // Hierarchical, not palette: one palette color fills the screen too, and the iPad becomes a solid block.
     NSColor *tint = [h isEqual:@"critical"] ? NSColor.systemRedColor : [h isEqual:@"serious"] ? NSColor.systemOrangeColor : nil;
-    if (tint && image) image = [image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[ tint ]]];
+    if (tint && image) image = [image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:tint]];
     image.template = tint == nil;
     button.image = image;
     button.imagePosition = image ? NSImageOnly : NSNoImage;

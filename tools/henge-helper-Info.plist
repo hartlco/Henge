@@ -12,6 +12,6 @@
 	<key>LSMinimumSystemVersion</key><string>13.0</string>
 	<key>LSUIElement</key><true/>
 	<key>NSNetworkVolumesUsageDescription</key><string>Henge Helper opens the folder this Mac shares with your iPad.</string>
-	<key>NSLocalNetworkUsageDescription</key><string>Henge Helper talks to Henge on your iPad to share the clipboard and show the iPad's battery.</string>
+	<key>NSLocalNetworkUsageDescription</key><string>Henge Helper talks to Henge on your iPad to share the clipboard and show how warm the iPad is.</string>
 </dict>
 </plist>
