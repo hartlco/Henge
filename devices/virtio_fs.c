@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/uio.h>
@@ -143,13 +144,14 @@ typedef struct Node {
     uint64_t id, parent, nlookup;
     uint64_t dev, ino;
     uint32_t kids;           /* nodes that have this one as their parent: it stays while they do */
+    uint32_t extra;          /* an added folder's serial: this node is that folder, at the top of the share */
     char *name;              /* in the parent; NULL for the root */
     struct Node *hash_next;  /* by (dev, ino) */
 } Node;
 
 typedef struct DirList {
     uint32_t n;
-    struct { uint64_t ino; uint32_t type; char *name; } *e;
+    struct { uint64_t ino, dev; uint32_t type, name; } *e; /* name: where it starts in names */
     char *names;
 } DirList;
 
@@ -158,13 +160,17 @@ typedef struct Handle {
     int fd;                  /* -1: opened again by name when used (after a restore) */
     int flags;               /* this host's open flags */
     int dir;
-    DirList *list;           /* a folder's entries, read at OPENDIR (and again after a restore) */
+    DirList *list;           /* a folder's entries, read when a listing starts (under mu: workers swap it) */
     uint32_t refs;           /* the table's, and each request using it (under mu): a RELEASE can't free it mid-read */
 } Handle;
+
+#define TOPS 64
 
 struct HvVfsTable {
     pthread_mutex_t mu;
     int root;
+    uint64_t root_dev;
+    struct { uint32_t serial; uint64_t node; } tops[TOPS]; /* the node standing for each added folder */
     uint32_t minor, init_flags;
     Node **nodes;            /* by id; ids are never reused */
     uint64_t next_id, cap;
@@ -242,6 +248,9 @@ static void node_release(struct HvVfsTable *t, Node *n) {
     while (n && n->id != ROOT_ID && !n->nlookup && !n->kids) {
         Node *p = node_get(t, n->parent);
         hash_del(t, n);
+        if (n->extra)
+            for (int i = 0; i < TOPS; i++)
+                if (t->tops[i].node == n->id) t->tops[i].serial = 0, t->tops[i].node = 0;
         t->nodes[n->id] = NULL;
         free(n->name);
         free(n);
@@ -301,44 +310,114 @@ static Node *node_intern(struct HvVfsTable *t, uint64_t parent, const char *name
     return n;
 }
 
-/* The node's path in the folder ("." for the folder itself). 0, or -errno. Under mu. */
-static int node_path(struct HvVfsTable *t, uint64_t id, char *out, size_t cap) {
+/* ---- folders added beside the shared folder ----
+   Folders picked on the device (an SD card, a drive, another app's folder) appear at the top of the share as folders
+   of their own, by name, and can come and go while the Mac runs. One machine runs at a time, so the list is the
+   process's. Each gets a serial number, which the node standing for it keeps: a folder taken away or replaced leaves
+   its nodes gone (ENOENT) rather than pointing somewhere else. */
+
+#define MAX_EXTRA 16
+#define EXTRA_GONE UINT32_MAX /* a restored node for a folder that isn't added now */
+
+typedef struct Extra {
+    uint32_t serial;
+    int fd;
+    uint64_t dev, ino;
+    char name[NAME_MAX + 1], path[PATH_MAX];
+} Extra;
+
+static pthread_mutex_t extra_mu = PTHREAD_MUTEX_INITIALIZER;
+static Extra extras[MAX_EXTRA];
+static int nextras;
+static uint32_t extra_serial;
+
+static int extra_by_name(const char *name) { /* under extra_mu */
+    for (int i = 0; i < nextras; i++)
+        if (!strcmp(extras[i].name, name)) return i;
+    return -1;
+}
+
+static int extra_by_serial(uint32_t serial) { /* under extra_mu */
+    for (int i = 0; i < nextras; i++)
+        if (extras[i].serial == serial) return i;
+    return -1;
+}
+
+static uint32_t extra_named(const char *name) {
+    pthread_mutex_lock(&extra_mu);
+    int i = extra_by_name(name);
+    uint32_t serial = i >= 0 ? extras[i].serial : 0;
+    pthread_mutex_unlock(&extra_mu);
+    return serial;
+}
+
+/* A name at the top of the share that an added folder has: the Mac can't make, remove or rename it there. */
+static int reserved(uint64_t parent, const char *name) { return parent == ROOT_ID && extra_named(name); }
+
+/* Where a node is: the folder to start from and the path from there ("." for that folder itself). The start is the
+   shared folder's own descriptor, or a copy of an added folder's, so taking a folder away while a request uses it is
+   safe (close_base either way). 0, or -errno. */
+static int where(struct HvVfsTable *t, uint64_t id, int *base, char *out, size_t cap) {
     const char *parts[256];
-    int n = 0;
+    int n = 0, r = 0;
+    uint32_t extra = 0;
+    *base = -1;
+    pthread_mutex_lock(&t->mu);
     while (id != ROOT_ID) {
         Node *x = node_get(t, id);
-        if (!x) return -ESTALE;
-        if (n == 256) return -ENAMETOOLONG;
+        if (!x) {
+            r = -ESTALE;
+            break;
+        }
+        if (x->extra) {
+            extra = x->extra;
+            break;
+        }
+        if (n == 256) {
+            r = -ENAMETOOLONG;
+            break;
+        }
         parts[n++] = x->name;
         id = x->parent;
     }
-    if (!n) return snprintf(out, cap, ".") < (int)cap ? 0 : -ENAMETOOLONG;
+    if (!r && !n) r = snprintf(out, cap, ".") < (int)cap ? 0 : -ENAMETOOLONG;
     size_t len = 0;
-    for (int i = n - 1; i >= 0; i--) {
+    for (int i = n - 1; !r && i >= 0; i--) {
         size_t k = strlen(parts[i]);
-        if (len + k + 2 > cap) return -ENAMETOOLONG;
+        if (len + k + 2 > cap) {
+            r = -ENAMETOOLONG;
+            break;
+        }
         memcpy(out + len, parts[i], k);
         len += k;
         out[len++] = i ? '/' : 0;
     }
-    return 0;
-}
-
-static int path_of(struct HvVfsTable *t, uint64_t id, char *out, size_t cap) {
-    pthread_mutex_lock(&t->mu);
-    int r = node_path(t, id, out, cap);
+    if (!r) *base = t->root;
+    if (!r && extra) {
+        pthread_mutex_lock(&extra_mu);
+        int i = extra_by_serial(extra);
+        *base = i >= 0 ? fcntl(extras[i].fd, F_DUPFD_CLOEXEC, 0) : -1;
+        if (*base < 0) r = i >= 0 ? -errno : -ENOENT; /* taken away: gone, as a file deleted on the iPad is */
+        pthread_mutex_unlock(&extra_mu);
+    }
     pthread_mutex_unlock(&t->mu);
     return r;
+}
+
+static void close_base(struct HvVfsTable *t, int base) {
+    if (base >= 0 && base != t->root) close(base);
 }
 
 /* A folder node opened for calls relative to it (the folder itself is not closed: see close_dir). -errno on failure. */
 static int open_dir(struct HvVfsTable *t, uint64_t id) {
     if (id == ROOT_ID) return t->root;
     char path[PATH_MAX];
-    int r = path_of(t, id, path, sizeof path);
+    int base, r = where(t, id, &base, path, sizeof path);
     if (r) return r;
-    int fd = openat(t->root, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
-    return fd < 0 ? -errno : fd;
+    int fd = openat(base, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    r = fd < 0 ? -errno : fd;
+    close_base(t, base);
+    return r;
 }
 
 static void close_dir(struct HvVfsTable *t, int fd) {
@@ -353,14 +432,24 @@ static int bad_name(const char *s) {
 static int stat_node(struct HvVfsTable *t, uint64_t id, struct stat *st) {
     if (id == ROOT_ID) return fstat(t->root, st) ? -errno : 0;
     char path[PATH_MAX];
-    int r = path_of(t, id, path, sizeof path);
+    int base, r = where(t, id, &base, path, sizeof path);
     if (r) return r;
-    return fstatat(t->root, path, st, AT_SYMLINK_NOFOLLOW_ANY) ? -errno : 0;
+    r = fstatat(base, path, st, AT_SYMLINK_NOFOLLOW_ANY) ? -errno : 0;
+    close_base(t, base);
+    return r;
 }
 
-static void fill_attr(Attr *a, const struct stat *st) {
+/* The inode number the Mac sees. The Mac takes the whole share as one volume, and a folder added from another volume
+   can have the same numbers as files in the shared folder, so those carry a mark of their volume in the top bits. */
+static uint64_t guest_ino(struct HvVfsTable *t, uint64_t dev, uint64_t ino) {
+    if (dev == t->root_dev) return ino;
+    uint64_t h = (dev + 1) * 0x9e3779b97f4a7c15ull;
+    return ino ^ ((h >> 48 | 1) << 48);
+}
+
+static void fill_attr(struct HvVfsTable *t, Attr *a, const struct stat *st) {
     memset(a, 0, sizeof *a);
-    a->ino = st->st_ino;
+    a->ino = guest_ino(t, (uint64_t)st->st_dev, st->st_ino);
     a->size = (uint64_t)st->st_size;
     a->blocks = (uint64_t)st->st_blocks;
     a->atime = (uint64_t)st->st_atimespec.tv_sec, a->atimensec = (uint32_t)st->st_atimespec.tv_nsec;
@@ -378,11 +467,11 @@ static void fill_attr(Attr *a, const struct stat *st) {
    folder at any time. */
 #define VALID_SEC 1
 
-static void fill_entry(EntryOut *e, uint64_t id, const struct stat *st) {
+static void fill_entry(struct HvVfsTable *t, EntryOut *e, uint64_t id, const struct stat *st) {
     memset(e, 0, sizeof *e);
     e->nodeid = id;
     e->entry_valid = e->attr_valid = VALID_SEC;
-    fill_attr(&e->attr, st);
+    fill_attr(t, &e->attr, st);
 }
 
 static uint64_t handle_add(struct HvVfsTable *t, Handle *h) {
@@ -451,10 +540,12 @@ static void handle_free(Handle *h) {
 static int handle_fd(struct HvVfsTable *t, Handle *h) {
     if (h->fd >= 0) return h->fd;
     char path[PATH_MAX];
-    int r = path_of(t, h->node, path, sizeof path);
+    int base, r = where(t, h->node, &base, path, sizeof path);
     if (r) return r;
-    int fd = openat(t->root, path, (h->flags & ~(O_CREAT | O_EXCL | O_TRUNC)) | O_NOFOLLOW_ANY | O_CLOEXEC);
-    if (fd < 0) return -errno;
+    int fd = openat(base, path, (h->flags & ~(O_CREAT | O_EXCL | O_TRUNC)) | O_NOFOLLOW_ANY | O_CLOEXEC);
+    int e = errno;
+    close_base(t, base);
+    if (fd < 0) return -e;
     pthread_mutex_lock(&t->mu);
     if (h->fd < 0) h->fd = fd, fd = -1;
     pthread_mutex_unlock(&t->mu);
@@ -462,45 +553,55 @@ static int handle_fd(struct HvVfsTable *t, Handle *h) {
     return h->fd;
 }
 
-static DirList *dirlist_read(int dirfd) {
+static int dirlist_add(DirList *l, size_t *cap, size_t *ncap, size_t *nlen, const char *name, uint64_t ino, uint64_t dev,
+                       uint32_t type) {
+    size_t k = strlen(name) + 1;
+    if (l->n == *cap) {
+        size_t c = *cap ? *cap * 2 : 64;
+        void *e = realloc(l->e, c * sizeof *l->e);
+        if (!e) return 0;
+        l->e = e, *cap = c;
+    }
+    if (*nlen + k > *ncap || *nlen + k > UINT32_MAX) {
+        size_t c = *ncap ? *ncap : 4096;
+        while (*nlen + k > c) c *= 2;
+        char *nm = c <= UINT32_MAX ? realloc(l->names, c) : NULL;
+        if (!nm) return 0;
+        l->names = nm, *ncap = c;
+    }
+    memcpy(l->names + *nlen, name, k);
+    l->e[l->n].ino = ino, l->e[l->n].dev = dev, l->e[l->n].type = type, l->e[l->n].name = (uint32_t)*nlen;
+    l->n++;
+    *nlen += k;
+    return 1;
+}
+
+/* A folder's entries. At the top of the share (top) also the added folders, in place of anything there by their names. */
+static DirList *dirlist_read(int dirfd, int top) {
     int fd = openat(dirfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC); /* its own position: a dup would share the folder's */
-    DIR *d = fd >= 0 ? fdopendir(fd) : NULL;
+    struct stat st;
+    DIR *d = fd >= 0 && !fstat(fd, &st) ? fdopendir(fd) : NULL;
     if (!d) {
         if (fd >= 0) close(fd);
         return NULL;
     }
     DirList *l = calloc(1, sizeof *l);
     size_t cap = 0, ncap = 0, nlen = 0;
+    int ok = l != NULL;
     struct dirent *de;
-    while (l && (de = readdir(d))) {
-        size_t k = strlen(de->d_name) + 1;
-        if (l->n == cap) {
-            cap = cap ? cap * 2 : 64;
-            void *e = realloc(l->e, cap * sizeof *l->e);
-            if (!e) goto fail;
-            l->e = e;
-        }
-        if (nlen + k > ncap) {
-            while (nlen + k > ncap) ncap = ncap ? ncap * 2 : 4096;
-            char *nm = realloc(l->names, ncap);
-            if (!nm) goto fail;
-            l->names = nm;
-        }
-        memcpy(l->names + nlen, de->d_name, k);
-        l->e[l->n].ino = de->d_ino;
-        l->e[l->n].type = de->d_type;
-        l->e[l->n].name = (char *)(uintptr_t)nlen; /* an offset until the names stop moving */
-        l->n++;
-        nlen += k;
+    while (ok && (de = readdir(d)))
+        if (!top || !extra_named(de->d_name)) ok = dirlist_add(l, &cap, &ncap, &nlen, de->d_name, de->d_ino, (uint64_t)st.st_dev, de->d_type);
+    closedir(d);
+    if (ok && top) {
+        pthread_mutex_lock(&extra_mu);
+        for (int i = 0; ok && i < nextras; i++) ok = dirlist_add(l, &cap, &ncap, &nlen, extras[i].name, extras[i].ino, extras[i].dev, DT_DIR);
+        pthread_mutex_unlock(&extra_mu);
     }
-    closedir(d);
-    if (l)
-        for (uint32_t i = 0; i < l->n; i++) l->e[i].name = l->names + (uintptr_t)l->e[i].name;
+    if (!ok) {
+        dirlist_free(l);
+        return NULL;
+    }
     return l;
-fail:
-    closedir(d);
-    dirlist_free(l);
-    return NULL;
 }
 
 /* ---- requests ---- */
@@ -595,6 +696,56 @@ static int host_open_flags(uint32_t l) {
     return f; /* append, sync and the rest: the guest gives every write its offset and flushes by itself */
 }
 
+/* An added folder at the top of the share: its node (one per folder, kept in tops), counted. Under mu. */
+static Node *top_node(struct HvVfsTable *t, uint32_t serial, const char *name) {
+    for (int i = 0; i < TOPS; i++) {
+        Node *n = t->tops[i].serial == serial ? node_get(t, t->tops[i].node) : NULL;
+        if (n) {
+            n->nlookup++;
+            return n;
+        }
+    }
+    Node *p = node_get(t, ROOT_ID), *n = calloc(1, sizeof *n);
+    if (!n || !(n->name = strdup(name))) {
+        free(n);
+        return NULL;
+    }
+    n->id = t->next_id, n->parent = ROOT_ID, n->nlookup = 1, n->extra = serial;
+    if (node_put(t, n)) {
+        free(n->name);
+        free(n);
+        return NULL;
+    }
+    p->kids++;
+    for (int i = 0; i < TOPS; i++)
+        if (!t->tops[i].serial) {
+            t->tops[i].serial = serial, t->tops[i].node = n->id;
+            break;
+        }
+    return n;
+}
+
+/* LOOKUP at the top of the share of a name an added folder has. 1 if it was one (answered). */
+static int lookup_extra(struct HvVfsTable *t, Req *r, const char *name) {
+    struct stat st;
+    pthread_mutex_lock(&extra_mu);
+    int i = extra_by_name(name);
+    uint32_t serial = i >= 0 ? extras[i].serial : 0;
+    int e = i >= 0 && fstat(extras[i].fd, &st) ? errno : 0;
+    pthread_mutex_unlock(&extra_mu);
+    if (i < 0) return 0;
+    if (e) return r->error = lerr(e), 1;
+    pthread_mutex_lock(&t->mu);
+    Node *n = top_node(t, serial, name);
+    uint64_t id = n ? n->id : 0;
+    pthread_mutex_unlock(&t->mu);
+    if (!id) return r->error = -12, 1;
+    EntryOut eo;
+    fill_entry(t, &eo, id, &st);
+    reply(r, &eo, sizeof eo);
+    return 1;
+}
+
 static void do_lookup(struct HvVfsTable *t, Req *r) {
     uint32_t off = 0;
     const char *name = arg_str(r, &off);
@@ -614,11 +765,12 @@ static void do_lookup(struct HvVfsTable *t, Req *r) {
         pthread_mutex_unlock(&t->mu);
         if (!n) return (void)(r->error = lerr(ESTALE));
         EntryOut eo;
-        fill_entry(&eo, id, &st);
+        fill_entry(t, &eo, id, &st);
         reply(r, &eo, sizeof eo);
         return;
     }
     if (bad_name(name)) return (void)(r->error = -22);
+    if (parent == ROOT_ID && lookup_extra(t, r, name)) return;
     int dfd = open_dir(t, parent);
     if (dfd < 0) return (void)(r->error = lerr(-dfd));
     int e = fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) ? errno : 0;
@@ -630,7 +782,7 @@ static void do_lookup(struct HvVfsTable *t, Req *r) {
     pthread_mutex_unlock(&t->mu);
     if (!id) return (void)(r->error = -12);
     EntryOut eo;
-    fill_entry(&eo, id, &st);
+    fill_entry(t, &eo, id, &st);
     reply(r, &eo, sizeof eo);
 }
 
@@ -657,40 +809,41 @@ static void do_getattr(struct HvVfsTable *t, Req *r) {
     handle_put(t, h);
     if (e) return (void)(r->error = lerr(-e));
     AttrOut ao = {.attr_valid = VALID_SEC};
-    fill_attr(&ao.attr, &st);
+    fill_attr(t, &ao.attr, &st);
     reply(r, &ao, sizeof ao);
 }
 
-static void setattr_with(struct HvVfsTable *t, Req *r, const SetattrIn *in, const char *path, int fd);
+static void setattr_with(struct HvVfsTable *t, Req *r, const SetattrIn *in, int base, const char *path, int fd);
 
 static void do_setattr(struct HvVfsTable *t, Req *r) {
     SetattrIn s;
     if (r->arglen < sizeof s) return (void)(r->error = -22);
     memcpy(&s, r->arg, sizeof s);
     char path[PATH_MAX];
-    int e = path_of(t, r->in.nodeid, path, sizeof path);
+    int base, e = where(t, r->in.nodeid, &base, path, sizeof path);
     if (e) return (void)(r->error = lerr(-e));
     Handle *h = s.valid & FATTR_FH ? handle_get(t, s.fh) : NULL;
-    setattr_with(t, r, &s, path, h ? handle_fd(t, h) : -1);
+    setattr_with(t, r, &s, base, path, h ? handle_fd(t, h) : -1);
     handle_put(t, h);
+    close_base(t, base);
 }
 
-static void setattr_with(struct HvVfsTable *t, Req *r, const SetattrIn *in, const char *path, int fd) {
+static void setattr_with(struct HvVfsTable *t, Req *r, const SetattrIn *in, int base, const char *path, int fd) {
     SetattrIn s = *in;
     int e;
     if (s.valid & FATTR_MODE) {
-        if (fd >= 0 ? fchmod(fd, (mode_t)(s.mode & 07777)) : fchmodat(t->root, path, (mode_t)(s.mode & 07777), AT_SYMLINK_NOFOLLOW_ANY))
+        if (fd >= 0 ? fchmod(fd, (mode_t)(s.mode & 07777)) : fchmodat(base, path, (mode_t)(s.mode & 07777), AT_SYMLINK_NOFOLLOW_ANY))
             return (void)(r->error = lerr(errno));
     }
     if (s.valid & (FATTR_UID | FATTR_GID)) {
         /* An app can't give its files away: a copy that keeps owners would fail here otherwise. */
         uid_t u = s.valid & FATTR_UID ? s.uid : (uid_t)-1;
         gid_t g = s.valid & FATTR_GID ? s.gid : (gid_t)-1;
-        if ((fd >= 0 ? fchown(fd, u, g) : fchownat(t->root, path, u, g, AT_SYMLINK_NOFOLLOW_ANY)) && errno != EPERM)
+        if ((fd >= 0 ? fchown(fd, u, g) : fchownat(base, path, u, g, AT_SYMLINK_NOFOLLOW_ANY)) && errno != EPERM)
             return (void)(r->error = lerr(errno));
     }
     if (s.valid & FATTR_SIZE) {
-        int k = fd >= 0 ? fd : openat(t->root, path, O_WRONLY | O_NOFOLLOW_ANY | O_CLOEXEC);
+        int k = fd >= 0 ? fd : openat(base, path, O_WRONLY | O_NOFOLLOW_ANY | O_CLOEXEC);
         if (k < 0) return (void)(r->error = lerr(errno));
         e = ftruncate(k, (off_t)s.size) ? errno : 0;
         if (k != fd) close(k);
@@ -702,14 +855,14 @@ static void setattr_with(struct HvVfsTable *t, Req *r, const SetattrIn *in, cons
         else if (s.valid & FATTR_ATIME) ts[0] = (struct timespec){(time_t)s.atime, s.atimensec};
         if (s.valid & FATTR_MTIME_NOW) ts[1].tv_nsec = UTIME_NOW;
         else if (s.valid & FATTR_MTIME) ts[1] = (struct timespec){(time_t)s.mtime, s.mtimensec};
-        if (fd >= 0 ? futimens(fd, ts) : utimensat(t->root, path, ts, AT_SYMLINK_NOFOLLOW_ANY))
+        if (fd >= 0 ? futimens(fd, ts) : utimensat(base, path, ts, AT_SYMLINK_NOFOLLOW_ANY))
             return (void)(r->error = lerr(errno));
     }
     struct stat st;
     e = fd >= 0 ? (fstat(fd, &st) ? -errno : 0) : stat_node(t, r->in.nodeid, &st);
     if (e) return (void)(r->error = lerr(-e));
     AttrOut ao = {.attr_valid = VALID_SEC};
-    fill_attr(&ao.attr, &st);
+    fill_attr(t, &ao.attr, &st);
     reply(r, &ao, sizeof ao);
 }
 
@@ -722,7 +875,7 @@ static int made(struct HvVfsTable *t, int dfd, uint64_t parent, const char *name
     uint64_t id = n ? n->id : 0;
     pthread_mutex_unlock(&t->mu);
     if (!id) return -ENOMEM;
-    fill_entry(eo, id, &st);
+    fill_entry(t, eo, id, &st);
     return 0;
 }
 
@@ -732,6 +885,7 @@ static void do_mkdir(struct HvVfsTable *t, Req *r) {
     memcpy(&mode, r->arg, 4), memcpy(&umask_, r->arg + 4, 4);
     const char *name = arg_str(r, &off);
     if (!name || bad_name(name)) return (void)(r->error = -22);
+    if (reserved(r->in.nodeid, name)) return (void)(r->error = lerr(EEXIST));
     int dfd = open_dir(t, r->in.nodeid);
     if (dfd < 0) return (void)(r->error = lerr(-dfd));
     EntryOut eo;
@@ -746,6 +900,7 @@ static void do_symlink(struct HvVfsTable *t, Req *r) {
     uint32_t off = 0;
     const char *name = arg_str(r, &off), *target = arg_str(r, &off);
     if (!name || !target || bad_name(name)) return (void)(r->error = -22);
+    if (reserved(r->in.nodeid, name)) return (void)(r->error = lerr(EEXIST));
     int dfd = open_dir(t, r->in.nodeid);
     if (dfd < 0) return (void)(r->error = lerr(-dfd));
     EntryOut eo;
@@ -762,11 +917,12 @@ static void do_link(struct HvVfsTable *t, Req *r) {
     memcpy(&old, r->arg, 8);
     const char *name = arg_str(r, &off);
     if (!name || bad_name(name)) return (void)(r->error = -22);
+    if (reserved(r->in.nodeid, name)) return (void)(r->error = lerr(EEXIST));
     /* The file by its folder and name, so the folders on the way are checked for links as everywhere else. */
     char oname[NAME_MAX + 1] = "";
     pthread_mutex_lock(&t->mu);
     Node *o = node_get(t, old);
-    uint64_t oparent = o && o->id != ROOT_ID ? o->parent : 0;
+    uint64_t oparent = o && o->id != ROOT_ID && !o->extra ? o->parent : 0;
     if (oparent) snprintf(oname, sizeof oname, "%s", o->name);
     pthread_mutex_unlock(&t->mu);
     if (!oparent) return (void)(r->error = lerr(o ? EPERM : ESTALE));
@@ -789,6 +945,7 @@ static void do_remove(struct HvVfsTable *t, Req *r, int dir) {
     uint32_t off = 0;
     const char *name = arg_str(r, &off);
     if (!name || bad_name(name)) return (void)(r->error = -22);
+    if (reserved(r->in.nodeid, name)) return (void)(r->error = lerr(EPERM)); /* taken away on the device */
     int dfd = open_dir(t, r->in.nodeid);
     if (dfd < 0) return (void)(r->error = lerr(-dfd));
     int e = unlinkat(dfd, name, dir ? AT_REMOVEDIR : 0) ? errno : 0;
@@ -805,6 +962,7 @@ static void do_rename(struct HvVfsTable *t, Req *r, int v2) {
     const char *from = arg_str(r, &off), *to = arg_str(r, &off);
     if (!from || !to || bad_name(from) || bad_name(to)) return (void)(r->error = -22);
     if (flags & ~1u) return (void)(r->error = -22); /* only RENAME_NOREPLACE */
+    if (reserved(r->in.nodeid, from) || reserved(newdir, to)) return (void)(r->error = lerr(EPERM));
     int sfd = open_dir(t, r->in.nodeid);
     if (sfd < 0) return (void)(r->error = lerr(-sfd));
     int dfd = open_dir(t, newdir);
@@ -831,9 +989,7 @@ static void do_rename(struct HvVfsTable *t, Req *r, int v2) {
 static void do_open(struct HvVfsTable *t, Req *r, int dir) {
     uint32_t lflags = 0;
     if (r->arglen >= 4) memcpy(&lflags, r->arg, 4);
-    char path[PATH_MAX];
-    int e = path_of(t, r->in.nodeid, path, sizeof path);
-    if (e) return (void)(r->error = lerr(-e));
+    int e;
     Handle *h = calloc(1, sizeof *h);
     if (!h) return (void)(r->error = -12);
     h->node = r->in.nodeid, h->dir = dir, h->fd = -1;
@@ -844,23 +1000,25 @@ static void do_open(struct HvVfsTable *t, Req *r, int dir) {
             free(h);
             return (void)(r->error = lerr(-dfd));
         }
-        h->list = dirlist_read(dfd);
-        close_dir(t, dfd);
-        if (!h->list) {
-            free(h);
-            return (void)(r->error = -5);
-        }
+        close_dir(t, dfd); /* opens: the entries are read when the Mac lists them (readdir_with) */
     } else {
+        char path[PATH_MAX];
+        int base;
+        if ((e = where(t, r->in.nodeid, &base, path, sizeof path))) {
+            free(h);
+            return (void)(r->error = lerr(-e));
+        }
         int f = host_open_flags(lflags) & ~(O_CREAT | O_EXCL);
         /* The guest may write a file's cached pages back through any handle it has on it: read and write when
            allowed. */
         if ((f & O_ACCMODE) == O_RDONLY) {
-            h->fd = openat(t->root, path, (f & ~O_ACCMODE) | O_RDWR | O_NOFOLLOW_ANY | O_CLOEXEC);
+            h->fd = openat(base, path, (f & ~O_ACCMODE) | O_RDWR | O_NOFOLLOW_ANY | O_CLOEXEC);
             if (h->fd >= 0) f = (f & ~O_ACCMODE) | O_RDWR;
         }
-        if (h->fd < 0) h->fd = openat(t->root, path, f | O_NOFOLLOW_ANY | O_CLOEXEC);
+        if (h->fd < 0) h->fd = openat(base, path, f | O_NOFOLLOW_ANY | O_CLOEXEC);
+        e = errno;
+        close_base(t, base);
         if (h->fd < 0) {
-            e = errno;
             free(h);
             return (void)(r->error = lerr(e));
         }
@@ -881,6 +1039,7 @@ static void do_create(struct HvVfsTable *t, Req *r) {
     memcpy(&lflags, r->arg, 4), memcpy(&mode, r->arg + 4, 4), memcpy(&umask_, r->arg + 8, 4);
     const char *name = arg_str(r, &off);
     if (!name || bad_name(name)) return (void)(r->error = -22);
+    if (reserved(r->in.nodeid, name)) return (void)(r->error = lerr(EEXIST));
     int dfd = open_dir(t, r->in.nodeid);
     if (dfd < 0) return (void)(r->error = lerr(-dfd));
     int f = host_open_flags(lflags) | O_CREAT;
@@ -966,33 +1125,47 @@ static void do_readdir(struct HvVfsTable *t, Req *r) {
     handle_put(t, h);
 }
 
+/* A listing from the start reads the folder again: macOS keeps a folder's handle open and lists through it again and
+   again, so a reading kept from the open would never show what the iPad added since. The rest of a listing comes from
+   the same reading, so its offsets hold. */
 static void readdir_with(struct HvVfsTable *t, Req *r, const ReadIn *in, Handle *h) {
     ReadIn ri = *in;
-    if (!h->list) { /* after a restore */
+    pthread_mutex_lock(&t->mu);
+    int stale = ri.offset == 0 || !h->list;
+    pthread_mutex_unlock(&t->mu);
+    DirList *l = NULL;
+    if (stale) {
         int dfd = open_dir(t, h->node);
         if (dfd < 0) return (void)(r->error = lerr(-dfd));
-        DirList *l = dirlist_read(dfd);
+        l = dirlist_read(dfd, h->node == ROOT_ID);
         close_dir(t, dfd);
         if (!l) return (void)(r->error = -5);
-        pthread_mutex_lock(&t->mu);
-        if (!h->list) h->list = l, l = NULL;
-        pthread_mutex_unlock(&t->mu);
-        dirlist_free(l);
     }
     uint32_t room = r->writable > sizeof(OutHeader) ? r->writable - (uint32_t)sizeof(OutHeader) : 0;
     uint32_t cap = ri.size < room ? ri.size : room, n = 0;
     uint8_t *buf = malloc(cap ? cap : 1);
-    if (!buf) return (void)(r->error = -12);
+    if (!buf) {
+        dirlist_free(l);
+        return (void)(r->error = -12);
+    }
+    pthread_mutex_lock(&t->mu);
+    if (l) {
+        DirList *old = h->list;
+        h->list = l, l = old; /* the old one is freed below, outside the lock */
+    }
     for (uint64_t i = ri.offset; i < h->list->n; i++) {
-        uint32_t k = (uint32_t)strlen(h->list->e[i].name);
+        const char *name = h->list->names + h->list->e[i].name;
+        uint32_t k = (uint32_t)strlen(name);
         uint32_t size = ((uint32_t)sizeof(Dirent) + k + 7) & ~7u;
         if (n + size > cap) break;
-        Dirent d = {.ino = h->list->e[i].ino, .off = i + 1, .namelen = k, .type = h->list->e[i].type};
+        Dirent d = {.ino = guest_ino(t, h->list->e[i].dev, h->list->e[i].ino), .off = i + 1, .namelen = k, .type = h->list->e[i].type};
         memcpy(buf + n, &d, sizeof d);
-        memcpy(buf + n + sizeof d, h->list->e[i].name, k);
+        memcpy(buf + n + sizeof d, name, k);
         memset(buf + n + sizeof d + k, 0, size - sizeof d - k);
         n += size;
     }
+    pthread_mutex_unlock(&t->mu);
+    dirlist_free(l);
     free(r->out);
     r->out = buf, r->outlen = n;
 }
@@ -1015,7 +1188,12 @@ static void do_fsync(struct HvVfsTable *t, Req *r) {
 
 static void do_statfs(struct HvVfsTable *t, Req *r) {
     struct statfs s;
-    if (fstatfs(t->root, &s)) return (void)(r->error = lerr(errno));
+    char path[PATH_MAX];
+    int base = t->root, e = r->in.nodeid == ROOT_ID ? 0 : where(t, r->in.nodeid, &base, path, sizeof path);
+    if (e) return (void)(r->error = lerr(-e));
+    e = fstatfs(base, &s) ? errno : 0; /* the volume the node is on: an added folder can be on another */
+    close_base(t, base);
+    if (e) return (void)(r->error = lerr(e));
     /* Apple's driver takes bsize as the volume's I/O size (the most the Mac reads or writes at once: the host's 4 KB
        made it one 16 KB page per request) and frsize as the unit of the block counts. */
     StatfsOut o = {.blocks = s.f_blocks, .bfree = s.f_bfree, .bavail = s.f_bavail, .files = s.f_files, .ffree = s.f_ffree,
@@ -1025,19 +1203,24 @@ static void do_statfs(struct HvVfsTable *t, Req *r) {
 
 static void do_readlink(struct HvVfsTable *t, Req *r) {
     char path[PATH_MAX], target[PATH_MAX];
-    int e = path_of(t, r->in.nodeid, path, sizeof path);
+    int base, e = where(t, r->in.nodeid, &base, path, sizeof path);
     if (e) return (void)(r->error = lerr(-e));
     /* The link itself is the last part of the path, so the parent folders are checked for links first. */
     char *slash = strrchr(path, '/');
-    int dfd = t->root;
+    int dfd = base;
     if (slash) {
         *slash = 0;
-        dfd = openat(t->root, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
-        if (dfd < 0) return (void)(r->error = lerr(errno));
+        dfd = openat(base, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+        if (dfd < 0) {
+            e = errno;
+            close_base(t, base);
+            return (void)(r->error = lerr(e));
+        }
     }
     ssize_t n = readlinkat(dfd, slash ? slash + 1 : path, target, sizeof target);
     e = n < 0 ? errno : 0;
-    close_dir(t, dfd);
+    if (dfd != base) close(dfd);
+    close_base(t, base);
     if (e) return (void)(r->error = lerr(e));
     reply(r, target, (uint32_t)n);
 }
@@ -1046,11 +1229,13 @@ static void do_readlink(struct HvVfsTable *t, Req *r) {
 static int xattr_fd(struct HvVfsTable *t, uint64_t id) {
     if (id == ROOT_ID) return dup(t->root);
     char path[PATH_MAX];
-    int e = path_of(t, id, path, sizeof path);
+    int base, e = where(t, id, &base, path, sizeof path);
     if (e) return e;
-    int fd = openat(t->root, path, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC);
-    if (fd < 0 && errno == EACCES) fd = openat(t->root, path, O_WRONLY | O_NOFOLLOW_ANY | O_CLOEXEC);
-    return fd < 0 ? (errno == ELOOP ? -ENOTSUP : -errno) : fd;
+    int fd = openat(base, path, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    if (fd < 0 && errno == EACCES) fd = openat(base, path, O_WRONLY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    e = fd < 0 ? (errno == ELOOP ? -ENOTSUP : -errno) : fd;
+    close_base(t, base);
+    return e;
 }
 
 static void do_getxattr(struct HvVfsTable *t, Req *r, int list) {
@@ -1255,6 +1440,8 @@ static uint32_t serve(HvVirtioFs *f, HvVfsReq *q) {
 
 static void *worker(void *opaque) {
     HvVirtioFs *f = opaque;
+    /* A file kept only in the cloud (iCloud Drive and other providers' folders) is downloaded when the Mac reads it. */
+    setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_ON);
     for (;;) {
         pthread_mutex_lock(&f->mu);
         while (f->claimed == f->submitted) {
@@ -1380,6 +1567,7 @@ static void table_clear(struct HvVfsTable *t) {
         }
     }
     if (t->buckets) memset(t->hash, 0, t->buckets * sizeof *t->hash);
+    memset(t->tops, 0, sizeof t->tops);
     t->live = 0;
     Node *root = t->nodes[ROOT_ID];
     root->kids = 0;
@@ -1398,6 +1586,52 @@ void hv_virtio_fs_set_folder(const char *folder) {
 }
 
 const char *hv_virtio_fs_folder(void) { return saved_folder; }
+
+int hv_virtio_fs_add_folder(const char *name, const char *path) {
+    char real[PATH_MAX];
+    if (!name || bad_name(name) || strlen(name) > NAME_MAX) return -EINVAL;
+    if (!path || !realpath(path, real)) return -errno;
+    int fd = open(real, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st)) {
+        int e = errno;
+        if (fd >= 0) close(fd);
+        return -e;
+    }
+    pthread_mutex_lock(&extra_mu);
+    /* The same folder again is nothing to do; the same path on a drive connected anew (another device number) is
+       opened afresh. */
+    int i = extra_by_name(name), same = i >= 0 && !strcmp(extras[i].path, real) &&
+                                        extras[i].dev == (uint64_t)st.st_dev && extras[i].ino == st.st_ino;
+    if (!same && i < 0 && nextras == MAX_EXTRA) {
+        pthread_mutex_unlock(&extra_mu);
+        close(fd);
+        return -ENOSPC;
+    }
+    if (!same) {
+        if (i < 0) i = nextras++;
+        else close(extras[i].fd);
+        extras[i] = (Extra){.serial = ++extra_serial, .fd = fd, .dev = (uint64_t)st.st_dev, .ino = st.st_ino};
+        snprintf(extras[i].name, sizeof extras[i].name, "%s", name);
+        snprintf(extras[i].path, sizeof extras[i].path, "%s", real);
+    }
+    pthread_mutex_unlock(&extra_mu);
+    if (same) close(fd);
+    else fprintf(stderr, "virtio-fs: %s shared as '%s' in the shared folder\n", real, name);
+    return 0;
+}
+
+void hv_virtio_fs_remove_folder(const char *name) {
+    pthread_mutex_lock(&extra_mu);
+    int i = name ? extra_by_name(name) : -1;
+    if (i >= 0) {
+        close(extras[i].fd);
+        memmove(extras + i, extras + i + 1, (size_t)(nextras - i - 1) * sizeof *extras);
+        nextras--;
+    }
+    pthread_mutex_unlock(&extra_mu);
+    if (i >= 0) fprintf(stderr, "virtio-fs: '%s' no longer shared\n", name);
+}
 
 HvVirtioFs *hv_virtio_fs_create(HvMachine *m, struct HvPcie *bus, const char *folder, const char *tag) {
     int root = folder ? open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
@@ -1419,6 +1653,7 @@ HvVirtioFs *hv_virtio_fs_create(HvMachine *m, struct HvPcie *bus, const char *fo
     }
     pthread_mutex_init(&t->mu, NULL);
     t->root = root;
+    t->root_dev = (uint64_t)st.st_dev;
     t->log = getenv("HV_FS_LOG") && atoi(getenv("HV_FS_LOG"));
     t->next_id = ROOT_ID;
     n->id = ROOT_ID, n->nlookup = 1, n->dev = (uint64_t)st.st_dev, n->ino = st.st_ino;
@@ -1468,8 +1703,9 @@ void hv_virtio_fs_destroy(HvVirtioFs *f) {
 }
 
 /* ---- saving ----
-   'VFS1', minor, init flags, next id, node count, then each node {id, parent, nlookup, dev, ino, name length, name},
-   handle count, then each handle {fh, node, flags, dir}. */
+   'VFS2', minor, init flags, next id, node count, then each node {id, parent, nlookup, dev, ino, name length, name,
+   added folder (1 byte)}, handle count, then each handle {fh, node, flags, dir}. 'VFS1' (build 192) has no added
+   folder byte. An added folder's node finds its folder again by name. */
 
 typedef struct { uint8_t *p; size_t n, at; } Buf;
 
@@ -1493,7 +1729,7 @@ size_t hv_virtio_fs_state(HvVirtioFs *f, uint8_t *buf, size_t n) {
     uint64_t count = 0, hcount = 0;
     for (uint64_t i = ROOT_ID + 1; i < t->next_id; i++) count += t->nodes[i] != NULL;
     for (uint64_t i = 0; i < t->nhandles; i++) hcount += t->handles[i] != NULL;
-    put(&b, "VFS1", 4);
+    put(&b, "VFS2", 4);
     put(&b, &t->minor, 4);
     put(&b, &t->init_flags, 4);
     put(&b, &t->next_id, 8);
@@ -1503,7 +1739,8 @@ size_t hv_virtio_fs_state(HvVirtioFs *f, uint8_t *buf, size_t n) {
         if (!x) continue;
         uint32_t k = (uint32_t)strlen(x->name);
         put(&b, &x->id, 8), put(&b, &x->parent, 8), put(&b, &x->nlookup, 8), put(&b, &x->dev, 8), put(&b, &x->ino, 8);
-        put(&b, &k, 4), put(&b, x->name, k);
+        uint8_t top = x->extra != 0;
+        put(&b, &k, 4), put(&b, x->name, k), put(&b, &top, 1);
     }
     put(&b, &hcount, 8);
     for (uint64_t i = 0; i < t->nhandles; i++) {
@@ -1525,7 +1762,7 @@ int hv_virtio_fs_set_state(HvVirtioFs *f, const uint8_t *buf, size_t n) {
     char magic[4];
     uint64_t next = 0, count = 0, hcount = 0;
     uint32_t minor = 0, flags = 0;
-    if (get(&b, magic, 4) || memcmp(magic, "VFS1", 4) || get(&b, &minor, 4) || get(&b, &flags, 4) || get(&b, &next, 8) ||
+    if (get(&b, magic, 4) || (memcmp(magic, "VFS1", 4) && memcmp(magic, "VFS2", 4)) || get(&b, &minor, 4) || get(&b, &flags, 4) || get(&b, &next, 8) ||
         get(&b, &count, 8) || next < ROOT_ID + 1 || count >= next)
         return -1;
     pthread_mutex_lock(&t->mu);
@@ -1543,13 +1780,24 @@ int hv_virtio_fs_set_state(HvVirtioFs *f, const uint8_t *buf, size_t n) {
             break;
         }
         get(&b, x->name, k);
-        if (node_get(t, x->id) || node_put(t, x)) {
+        uint8_t top = 0;
+        if ((magic[3] == '2' && get(&b, &top, 1)) || node_get(t, x->id) || node_put(t, x)) {
             free(x->name);
             free(x);
             bad = 1;
             break;
         }
-        hash_add(t, x);
+        if (!top) {
+            hash_add(t, x);
+            continue;
+        }
+        x->extra = extra_named(x->name);
+        if (!x->extra) x->extra = EXTRA_GONE; /* not shared now: gone */
+        for (int j = 0; j < TOPS && x->extra != EXTRA_GONE; j++)
+            if (!t->tops[j].serial) {
+                t->tops[j].serial = x->extra, t->tops[j].node = x->id;
+                break;
+            }
     }
     if (t->next_id < next) {
         Node probe = {.id = next - 1};

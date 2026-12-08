@@ -51,6 +51,11 @@ typedef struct HvVirtioFs {
 void hv_virtio_fs_set_folder(const char *folder);
 const char *hv_virtio_fs_folder(void);
 
+/* Another folder of the device's (an SD card, a drive, another app's folder), shown at the top of the shared folder as
+   name. Added and taken away at any time, also while the Mac runs; a name already there is replaced. 0, or -errno. */
+int hv_virtio_fs_add_folder(const char *name, const char *path);
+void hv_virtio_fs_remove_folder(const char *name);
+
 /* NULL if the folder can't be opened. tag: what the guest knows it by (HV_VFS_TAG: macOS mounts it by itself). */
 HvVirtioFs *hv_virtio_fs_create(HvMachine *m, struct HvPcie *bus, const char *folder, const char *tag);
 /* CPU 0 with the device lock: publish finished requests and raise the interrupt. */

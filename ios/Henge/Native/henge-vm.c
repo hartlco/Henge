@@ -438,6 +438,8 @@ void henge_vm_share(const char *folder, const char *socket_path, const char *age
     hv_virtio_fs_set_folder(folder); /* the Mac also gets the folder as a disk of its own (devices/virtio_fs.c) */
 }
 void henge_vm_share_helper(const char *path, const char *version) { hv_share_set_helper(path, version); }
+int henge_vm_share_folder(const char *name, const char *path) { return -hv_virtio_fs_add_folder(name, path); }
+void henge_vm_unshare_folder(const char *name) { hv_virtio_fs_remove_folder(name); }
 void henge_share_set_clipboard(const char *text) { hv_share_set_clipboard(text); }
 char *henge_share_take_clipboard(void) { return hv_share_take_clipboard(); }
 void henge_share_set_clipboard_items(const void *items, size_t n) { hv_share_set_clipboard_items(items, n); }

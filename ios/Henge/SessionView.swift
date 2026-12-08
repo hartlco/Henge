@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// A running Mac. Upright, its screen sits above a trackpad; on its side the screen fills the device
 /// and is its own trackpad. Zoomed in, the screen fills the device either way and follows the pointer.
@@ -51,6 +52,9 @@ struct SessionView: View {
     @State private var zoomFollowing: Task<Void, Never>?
     @State private var helperRunning = false
     @State private var helperVersion: String?
+    @State private var sharedFolders: [SharedFolders.Entry] = []
+    @State private var pickingFolder = false
+    @State private var folderMessage: String?
     @AppStorage(Sharing.sendCopiesKey) private var sendCopies = true
     @AppStorage(Sharing.autoHideKey) private var autoHideControls = false
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
@@ -192,7 +196,12 @@ struct SessionView: View {
         }
         .statusBarHidden(zoomed || Device.isPad)
         .persistentSystemOverlays(.hidden)
-        .sheet(isPresented: $showDetails) { details.onAppear(perform: refreshDetails) }
+        .sheet(isPresented: $showDetails) {
+            details.onAppear {
+                SharedFolders.shareAll()
+                refreshDetails()
+            }
+        }
         .confirmationDialog("Shut down \(mac.name)?", isPresented: $confirmStop, titleVisibility: .visible) {
             Button("Pause Instead") { pauseTapped() }
             Button("Shut Down", role: .destructive) { finish() }
@@ -548,6 +557,7 @@ struct SessionView: View {
         framesIn = henge_vm_net_frames(0)
         helperRunning = Sharing.helperRunning
         helperVersion = Sharing.helperVersion
+        sharedFolders = SharedFolders.entries
         log = HengeLog.recentLines(30)
     }
 
@@ -580,6 +590,22 @@ struct SessionView: View {
                     LabeledContent("Scroll speed", value: String(format: "%.1f×", scrollSpeed))
                     Slider(value: $scrollSpeed, in: 0.1...1.5)
                     Text("The Mac supplies a small pointer image. Enlarging it can look blurry; 1× is the sharpest on an iPad. Scroll speed changes apply immediately.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("Shared Folders") {
+                    LabeledContent("Shared", value: "Henge in Files")
+                    ForEach(sharedFolders) { folder in
+                        LabeledContent(folder.name, value: SharedFolders.isShared(folder.name) ? "" : "Not connected")
+                    }
+                    .onDelete { offsets in
+                        for name in offsets.map({ sharedFolders[$0].name }) { SharedFolders.remove(name) }
+                        sharedFolders = SharedFolders.entries
+                    }
+                    Button("Share a Folder from Files") { pickingFolder = true }
+                    if let folderMessage {
+                        Text(folderMessage)
+                    }
+                    Text("On the Mac, each one is a folder in My Shared Files (Finder, Locations), which is also the Henge folder in the Mac's home folder. If Finder already shows My Shared Files, click it again to see a new one. A folder on an SD card or a drive is there while it's connected; after plugging it back in, open Details again. Swipe left on one to stop sharing it.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Henge Helper") {
@@ -625,6 +651,13 @@ struct SessionView: View {
             }
             .navigationTitle("Details")
             .navigationBarTitleDisplayMode(.inline)
+            .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder]) { result in
+                switch result {
+                case .success(let url): folderMessage = SharedFolders.add(url)
+                case .failure(let error): folderMessage = error.localizedDescription
+                }
+                sharedFolders = SharedFolders.entries
+            }
         }
     }
 

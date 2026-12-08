@@ -87,6 +87,10 @@ long henge_share_agent_seen(void);
    from and its version, the status its menu shows (JSON), the clipboard as typed items (host/share.h), and what it asked
    for (HV_SHARE_PAUSE = 1). */
 void henge_vm_share_helper(const char *path, const char *version);
+/* Another folder of this device's (picked in Files: an SD card, a drive, another app's folder), shown to the Mac inside
+   the shared folder as name. Any time, also while the Mac runs; the same name again replaces it. 0, or an errno. */
+int henge_vm_share_folder(const char *name, const char *path);
+void henge_vm_unshare_folder(const char *name);
 long henge_share_helper_seen(char *version, size_t n);
 void henge_share_set_status(const char *json);
 unsigned henge_share_take_requests(void);

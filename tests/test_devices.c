@@ -1,5 +1,6 @@
 #include "harness.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -465,6 +466,45 @@ static uint64_t fs_open(uint64_t node, uint32_t flags, int32_t *err) {
     return fh;
 }
 
+/* Whether a folder node's listing has name. */
+/* READDIR from the start through an open folder handle: whether name is listed. */
+static int fs_lists_fh(uint64_t node, uint64_t fh, const char *name) {
+    uint64_t rd[5] = {fh, 0, 8192};
+    static uint8_t buf[8192];
+    uint32_t n = 0;
+    int found = 0;
+    if (fs_call(28, node, rd, 40, buf, sizeof buf, &n) == 0)
+        for (uint32_t at = 0; at + 24 <= n;) {
+            uint32_t len;
+            memcpy(&len, buf + at + 16, 4);
+            if (len == strlen(name) && !memcmp(buf + at + 24, name, len)) found = 1;
+            at += (24 + len + 7) & ~7u;
+        }
+    return found;
+}
+
+static uint64_t fs_opendir(uint64_t node) {
+    uint64_t fh = 0;
+    uint32_t in[2] = {0, 0}; /* OPENDIR: flags as OPEN's */
+    uint8_t o[16] = {0};
+    if (fs_call(27, node, in, 8, o, 16, NULL)) return UINT64_MAX;
+    memcpy(&fh, o, 8);
+    return fh;
+}
+
+static void fs_releasedir(uint64_t node, uint64_t fh) {
+    uint64_t rel[3] = {fh};
+    fs_call(29, node, rel, 24, NULL, 0, NULL);
+}
+
+static int fs_lists(uint64_t node, const char *name) {
+    uint64_t fh = fs_opendir(node);
+    if (fh == UINT64_MAX) return -1;
+    int found = fs_lists_fh(node, fh, name);
+    fs_releasedir(node, fh);
+    return found;
+}
+
 static void test_virtio_fs(const char *dir) {
     HvVirtioFs *f = board.fs;
     check("virtio-fs present with a shared folder", f != NULL, 1);
@@ -569,6 +609,96 @@ static void test_virtio_fs(const char *dir) {
     rd[0] = fh;
     memset(text, 0, sizeof text);
     check("and reads", (uint32_t)fs_call(15, hello, rd, 40, text, sizeof text, &n) == 0 && n == 10, 1);
+
+    /* A folder added from elsewhere: at the top of the share, by name, in place of a real entry of that name. */
+    /* macOS keeps a folder's handle open and lists through it again: each listing shows what changed since. */
+    uint64_t dh = fs_opendir(1);
+    check("not there yet", fs_lists_fh(1, dh, "late.txt"), 0);
+    snprintf(path, sizeof path, "%s/late.txt", dir);
+    close(open(path, O_CREAT | O_WRONLY, 0644));
+    check("a file made on the iPad shows in the next listing", fs_lists_fh(1, dh, "late.txt"), 1);
+    unlink(path);
+    check("and is gone from the one after", fs_lists_fh(1, dh, "late.txt"), 0);
+    fs_releasedir(1, dh);
+
+    char card[1100];
+    snprintf(card, sizeof card, "%s-card", dir);
+    mkdir(card, 0755);
+    snprintf(path, sizeof path, "%s/card.txt", card);
+    int cf = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    check("card fixture", cf >= 0 && write(cf, "on the card", 11) == 11, 1);
+    if (cf >= 0) close(cf);
+    snprintf(path, sizeof path, "%s/Card", dir);
+    mkdir(path, 0755); /* a real folder by the same name, hidden while the card is shared */
+    check("add a folder", (uint32_t)hv_virtio_fs_add_folder("Card", card), 0);
+    check("a name with a slash refused", (uint32_t)hv_virtio_fs_add_folder("a/b", card), (uint32_t)-EINVAL);
+    check("listed at the top", fs_lists(1, "Card"), 1);
+    uint64_t top = fs_lookup(1, "Card", &err, &mode);
+    check("looked up as a folder", err == 0 && top > 1 && (mode & S_IFMT) == S_IFDIR, 1);
+    check("the same node again", fs_lookup(1, "Card", &err, NULL), top);
+    check("its listing is the card's", fs_lists(top, "card.txt"), 1);
+    uint64_t cardfile = fs_lookup(top, "card.txt", &err, NULL);
+    fh = fs_open(cardfile, 0, &err);
+    rd[0] = fh;
+    memset(text, 0, sizeof text);
+    check("read from the added folder", fs_call(15, cardfile, rd, 40, text, sizeof text, &n) == 0 && n == 11 && !memcmp(text, "on the card", 11), 1);
+    rel[0] = fh;
+    fs_call(18, cardfile, rel, 24, NULL, 0, NULL);
+    memcpy(cr + 16, "made.txt", 9);
+    check("CREATE in the added folder", (uint32_t)fs_call(35, top, cr, 25, co, sizeof co, NULL), 0);
+    memcpy(&nfh, co + 128, 8);
+    rel[0] = nfh;
+    fs_call(18, top, rel, 24, NULL, 0, NULL);
+    snprintf(path, sizeof path, "%s/made.txt", card);
+    check("made on the card", access(path, F_OK), 0);
+    uint64_t cards_up = fs_lookup(top, "..", &err, NULL);
+    check("'..' of the added folder is the top", cards_up, 1);
+    check("the Mac can't remove it", (uint32_t)fs_call(11, 1, "Card", 5, NULL, 0, NULL), (uint32_t)-1);
+    uint8_t md[8 + 5] = {0};
+    memcpy(md + 8, "Card", 5);
+    check("or make one by its name", (uint32_t)fs_call(9, 1, md, sizeof md, co, 128, NULL), (uint32_t)-17);
+    memcpy(rn, &sub, 8);
+    memcpy(rn + 8, "Card\0x\0", 7);
+    check("or rename it", (uint32_t)fs_call(12, 1, rn, 15, NULL, 0, NULL), (uint32_t)-1);
+    uint8_t sfc[80] = {0};
+    check("STATFS of the added folder", (uint32_t)fs_call(17, top, NULL, 0, sfc, sizeof sfc, NULL), 0);
+
+    /* Saved and put back with the folder still added: its node finds it again by name. */
+    len = hv_virtio_fs_state(f, NULL, 0);
+    saved = malloc(len);
+    hv_virtio_fs_state(f, saved, len);
+    check("put back with an added folder", (uint32_t)hv_virtio_fs_set_state(f, saved, len), 0);
+    free(saved);
+    check("its node still reads the card", fs_lists(top, "card.txt"), 1);
+
+    /* Shared again (the iPad does so each time Details opens): the same folder changes nothing; another folder at the
+       same path (a drive connected anew) replaces it, and the old node is stale. */
+    check("the same folder again", (uint32_t)hv_virtio_fs_add_folder("Card", card), 0);
+    check("its node is kept", fs_lists(top, "card.txt"), 1);
+    char moved[1200];
+    snprintf(moved, sizeof moved, "%s-old", card);
+    rename(card, moved);
+    mkdir(card, 0755);
+    check("a new folder at the same path", (uint32_t)hv_virtio_fs_add_folder("Card", card), 0);
+    check("the old node is gone", fs_lookup(top, "card.txt", &err, NULL) == 0 && err == -2, 1);
+    uint64_t fresh = fs_lookup(1, "Card", &err, NULL);
+    check("the name finds the new folder", err == 0 && fresh != top && fs_lists(fresh, "card.txt") == 0, 1);
+    rmdir(card);
+    rename(moved, card);
+    check("and back", (uint32_t)hv_virtio_fs_add_folder("Card", card), 0);
+    check("the name finds the card again", fs_lists(fs_lookup(1, "Card", &err, NULL), "card.txt"), 1);
+
+    /* Taken away while the Mac runs: gone from the top, the real folder is back, the old node is stale. */
+    hv_virtio_fs_remove_folder("Card");
+    check("no longer listed", fs_lists(1, "card.txt") == 0 && fs_lookup(top, "card.txt", &err, NULL) == 0 && err == -2, 1);
+    uint64_t real = fs_lookup(1, "Card", &err, NULL);
+    check("the real folder by that name is back", err == 0 && real != top && fs_lists(real, "card.txt") == 0, 1);
+    unlink(path);
+    snprintf(path, sizeof path, "%s/card.txt", card);
+    unlink(path);
+    rmdir(card);
+    snprintf(path, sizeof path, "%s/Card", dir);
+    rmdir(path);
 }
 
 static void test_virtio_blk(HvDisk *aux) {

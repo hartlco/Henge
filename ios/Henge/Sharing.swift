@@ -28,6 +28,7 @@ enum Sharing {
         let socket = (NSTemporaryDirectory() as NSString).appendingPathComponent("s.sock")
         henge_vm_share(folder.path, socket, Bundle.main.path(forResource: "henge-agent", ofType: "gz"),
                        Bundle.main.path(forResource: "guest-audio-routing", ofType: "sh"))
+        SharedFolders.shareAll()
         if let helper = Bundle.main.path(forResource: "henge-helper", ofType: "tar.gz"),
            let version = try? String(contentsOfFile: Bundle.main.path(forResource: "henge-helper", ofType: "version") ?? "", encoding: .utf8) {
             henge_vm_share_helper(helper, version.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -263,5 +264,93 @@ enum Battery {
             return min(100, max(0, Int((current * 100 / maximum).rounded())))
         }
         return nil
+    }
+}
+
+/// Folders picked in Files (an SD card, a drive, another app's folder, iCloud Drive) that the Mac sees inside its
+/// shared folder, each as a folder of its own (devices/virtio_fs.c). They are kept as bookmarks and shared again before
+/// each Mac starts; one on a drive that isn't connected is left out until it is. Adding and removing works while the
+/// Mac runs.
+enum SharedFolders {
+    struct Entry: Codable, Identifiable, Equatable {
+        var name: String
+        var bookmark: Data
+        var id: String { name }
+    }
+
+    private static let key = "henge.sharedFolders"
+    /// The folders being shared now, by name, kept open for as long as they are (and whether that took a scope).
+    private static var opened: [String: (url: URL, scoped: Bool)] = [:]
+
+    static var entries: [Entry] {
+        get {
+            guard let data = UserDefaults.standard.data(forKey: key) else { return [] }
+            return (try? JSONDecoder().decode([Entry].self, from: data)) ?? []
+        }
+        set { UserDefaults.standard.set(try? JSONEncoder().encode(newValue), forKey: key) }
+    }
+
+    static func isShared(_ name: String) -> Bool { opened[name] != nil }
+
+    /// Every saved folder that can be reached now. One shared before is checked again: a drive taken out is left out
+    /// until it is back, and one connected again is opened afresh.
+    static func shareAll() {
+        for entry in entries {
+            if let open = opened[entry.name] {
+                if henge_vm_share_folder(entry.name, open.url.path) == 0 { continue }
+                henge_vm_unshare_folder(entry.name)
+                if open.scoped { open.url.stopAccessingSecurityScopedResource() }
+                opened[entry.name] = nil
+            }
+            share(entry)
+        }
+    }
+
+    @discardableResult
+    private static func share(_ entry: Entry) -> Bool {
+        var stale = false
+        guard let url = try? URL(resolvingBookmarkData: entry.bookmark, bookmarkDataIsStale: &stale) else {
+            HengeLog.log("sharing", "folder \(entry.name): not reachable now")
+            return false
+        }
+        let scoped = url.startAccessingSecurityScopedResource()
+        let error = henge_vm_share_folder(entry.name, url.path)
+        guard error == 0 else {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            HengeLog.log("sharing", "folder \(entry.name): \(String(cString: strerror(error)))")
+            return false
+        }
+        opened[entry.name] = (url, scoped)
+        if stale, let fresh = try? url.bookmarkData() {
+            entries = entries.map { $0.name == entry.name ? Entry(name: entry.name, bookmark: fresh) : $0 }
+        }
+        return true
+    }
+
+    /// A folder picked in Files: shared under its own name (made unique), now and from then on. Nil, or what went wrong.
+    static func add(_ url: URL) -> String? {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let bookmark = try? url.bookmarkData() else { return "Henge can't keep this folder. Try another one." }
+        let taken = Set(entries.map(\.name))
+        var base = url.lastPathComponent.replacingOccurrences(of: "/", with: "-")
+        if base.isEmpty || base == "." || base == ".." { base = "Folder" }
+        base = String(base.prefix(200))
+        var name = base
+        var n = 2
+        // Also not the name of something in Shared, which the Mac couldn't see while this folder takes its place.
+        while taken.contains(name) || FileManager.default.fileExists(atPath: Sharing.folder.appendingPathComponent(name).path) {
+            name = "\(base) \(n)"
+            n += 1
+        }
+        let entry = Entry(name: name, bookmark: bookmark)
+        entries.append(entry)
+        return share(entry) ? nil : "\(name) is saved, but the Mac can't read it now."
+    }
+
+    static func remove(_ name: String) {
+        henge_vm_unshare_folder(name)
+        if let open = opened.removeValue(forKey: name), open.scoped { open.url.stopAccessingSecurityScopedResource() }
+        entries.removeAll { $0.name == name }
     }
 }

@@ -622,6 +622,13 @@ static void *input_thread(void *unused) {
         else if (!strncmp(line, "save ", 5)) save_now(line + 5, 0);
         else if (!strncmp(line, "saveexit ", 9)) save_now(line + 9, 1);
         else if (!strncmp(line, "linkflap", 8)) hv_vm_link_flap();
+        else if (!strncmp(line, "fsadd ", 6)) { /* "fsadd NAME=PATH": another folder in the shared folder, live */
+            char *eq = strchr(line + 6, '=');
+            if (eq) *eq = 0;
+            int e = eq ? hv_virtio_fs_add_folder(line + 6, eq + 1) : -EINVAL;
+            if (e) fprintf(stderr, "hengevm: fsadd: %s\n", strerror(-e));
+        }
+        else if (!strncmp(line, "fsdel ", 6)) hv_virtio_fs_remove_folder(line + 6);
         else if (!strncmp(line, "dis ", 4)) { /* debugging: "dis VA": 64 words of guest code at a kernel VA, through CPU 0's tables */
             uint64_t va = strtoull(line + 4, NULL, 16);
             HvCpu *c0 = hv_vm_cpu(0);
@@ -1203,6 +1210,17 @@ int main(int argc, char **argv) {
         snprintf(sock, sizeof sock, "%s.sock", share_folder);
         if (hv_share_start(share_folder, sock, getenv("HV_AGENT"), getenv("HV_AUDIO_TOOL")) == 0) hv_net_set_share_socket(sock);
         hv_virtio_fs_set_folder(share_folder); /* the Mac also gets the folder as a disk of its own (devices/virtio_fs.c) */
+        /* HV_FS_EXTRA="NAME=PATH;NAME=PATH": more folders at the top of that disk, as the iPad's Share a Folder does. */
+        if (getenv("HV_FS_EXTRA")) {
+            char *list = strdup(getenv("HV_FS_EXTRA")), *save = NULL;
+            for (char *one = strtok_r(list, ";", &save); one; one = strtok_r(NULL, ";", &save)) {
+                char *eq = strchr(one, '=');
+                if (eq) *eq = 0;
+                int e = eq ? hv_virtio_fs_add_folder(one, eq + 1) : -EINVAL;
+                if (e) fprintf(stderr, "hengevm: can't share %s: %s\n", one, strerror(-e));
+            }
+            free(list);
+        }
         /* HV_HELPER=build/henge-helper.tar.gz (its version from the .version file beside it): Henge Helper to install. */
         if (getenv("HV_HELPER")) {
             char vpath[PATH_MAX], version[64] = "";
