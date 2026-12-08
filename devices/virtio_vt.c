@@ -405,6 +405,134 @@ static void trace_message(const char *way, const uint8_t *b, size_t n, uint64_t 
     fprintf(stderr, "%.*s\n", len, line);
 }
 
+/* The 'para' entry with this 12-byte tag ("para,cid=pls"): its offset in b and its size, or 0. */
+static size_t find_para(const uint8_t *b, size_t n, const char *tag, size_t *size_out) {
+    size_t at = n >= 0x30 && !memcmp(b + 4, "subs", 4) ? 0x30 : 0;
+    if (n < at + 0x30 || memcmp(b + at + 4, "vtpv", 4)) return 0;
+    for (size_t p = at + 0x30, size; p + 16 <= n; p += size) {
+        size = (size_t)b[p] << 24 | (size_t)b[p + 1] << 16 | (size_t)b[p + 2] << 8 | b[p + 3];
+        if (size < 16 || size > n - p) return 0;
+        if (!memcmp(b + p + 4, tag, 12)) return *size_out = size, p;
+    }
+    return 0;
+}
+
+/* A copy of message b with its entry at p (size bytes, tag kept) holding pl as a binary property list instead, or
+   NULL (malloc'd; its length in *out_n). */
+static uint8_t *with_para(const uint8_t *b, size_t n, size_t p, size_t size, CFPropertyListRef pl, size_t *out_n) {
+    CFDataRef data = pl ? CFPropertyListCreateData(NULL, pl, kCFPropertyListBinaryFormat_v1_0, 0, NULL) : NULL;
+    if (!data) return NULL;
+    size_t dn = (size_t)CFDataGetLength(data), e = 16 + dn;
+    uint8_t *m = malloc(n - size + e);
+    if (m) {
+        memcpy(m, b, p + 16);
+        m[p] = (uint8_t)(e >> 24), m[p + 1] = (uint8_t)(e >> 16), m[p + 2] = (uint8_t)(e >> 8), m[p + 3] = (uint8_t)e;
+        memcpy(m + p + 16, CFDataGetBytePtr(data), dn);
+        memcpy(m + p + e, b + p + size, n - p - size);
+        *out_n = n - size + e;
+    }
+    CFRelease(data);
+    return m;
+}
+
+/* An entry's codec ('hvc1'): the first of its VTCodecType, given as strings or as numbers, or 0. */
+static uint32_t entry_codec(CFDictionaryRef e) {
+    CFTypeRef t = CFGetTypeID(e) == CFDictionaryGetTypeID() ? CFDictionaryGetValue(e, CFSTR("VTCodecType")) : NULL;
+    if (t && CFGetTypeID(t) == CFArrayGetTypeID()) t = CFArrayGetCount(t) ? CFArrayGetValueAtIndex(t, 0) : NULL;
+    uint32_t c = 0;
+    char text[8] = "";
+    if (t && CFGetTypeID(t) == CFNumberGetTypeID()) CFNumberGetValue(t, kCFNumberSInt32Type, &c);
+    else if (t && CFGetTypeID(t) == CFStringGetTypeID() && CFStringGetCString(t, text, sizeof text, kCFStringEncodingMacRoman) && strlen(text) == 4)
+        c = (uint32_t)(uint8_t)text[0] << 24 | (uint32_t)(uint8_t)text[1] << 16 | (uint32_t)(uint8_t)text[2] << 8 | (uint8_t)text[3];
+    return c;
+}
+
+/* An iPad lists its decoders as ...videodecoder.anon-N, and the Mac's VideoToolbox doesn't play through a host
+   decoder by such an ID: Safari and QuickTime then decode in software (lab: a Mac host's list with only the IDs
+   made anonymous). So the Mac is shown the IDs a Mac host gives the same decoders, and each request for one ('+dec')
+   goes to the host by the host's ID. Queue and CPU threads: a small table under its own lock. */
+static struct { char guest[96], host[96]; } shown[16];
+static int shown_n;
+static pthread_mutex_t shown_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static const char *mac_name(uint32_t codec) {
+    switch (codec) {
+    case 'hvc1': return "com.apple.videotoolbox.videodecoder.avd.hevc";
+    case 'avc1': return "com.apple.videotoolbox.videodecoder.avd.avc";
+    case 'vp09': return "com.apple.videotoolbox.videodecoder.avd.vp9";
+    case 'av01': return "com.apple.videotoolbox.videodecoder.avd.av1";
+    case 'jpeg': case 'dmb1': return "com.apple.videotoolbox.videodecoder.jpeg.ajpeg";
+    default: return NULL;
+    }
+}
+
+/* The host's 'decs' answer with its anonymous IDs replaced (NULL: none to replace). */
+static uint8_t *guest_names(const uint8_t *b, size_t n, size_t *out_n) {
+    size_t at = n >= 0x30 && !memcmp(b + 4, "subs", 4) ? 0x30 : 0, size = 0, p;
+    if (n < at + 0x30 || memcmp(b + at + 8, "decs", 4) || !(p = find_para(b, n, "para,dec=pls", &size))) return NULL;
+    CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, b + p + 16, (CFIndex)(size - 16), kCFAllocatorNull);
+    CFPropertyListRef list = data ? CFPropertyListCreateWithData(NULL, data, kCFPropertyListMutableContainers, NULL, NULL) : NULL;
+    if (data) CFRelease(data);
+    if (!list || CFGetTypeID(list) != CFArrayGetTypeID()) return list ? CFRelease(list), NULL : NULL;
+    CFMutableArrayRef l = (CFMutableArrayRef)list;
+    char line[1024] = "";
+    int any = 0, len = 0;
+    pthread_mutex_lock(&shown_mu);
+    shown_n = 0;
+    for (CFIndex i = 0; i < CFArrayGetCount(l); i++) {
+        CFMutableDictionaryRef e = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(l, i);
+        if (CFGetTypeID(e) != CFDictionaryGetTypeID()) continue;
+        CFTypeRef id = CFDictionaryGetValue(e, CFSTR("CMClassImplementationID"));
+        char host[96] = "";
+        if (!id || CFGetTypeID(id) != CFStringGetTypeID() || !CFStringGetCString(id, host, sizeof host, kCFStringEncodingUTF8)) continue;
+        const char *last = strrchr(host, '.'), *name = mac_name(entry_codec(e));
+        if (!name || !last || strncmp(last + 1, "anon-", 5) || shown_n == 16) continue;
+        int taken = 0; /* one decoder per name, and none that the list already has */
+        for (CFIndex k = 0; k < CFArrayGetCount(l); k++) {
+            CFDictionaryRef o = CFArrayGetValueAtIndex(l, k);
+            CFTypeRef oid = CFGetTypeID(o) == CFDictionaryGetTypeID() ? CFDictionaryGetValue(o, CFSTR("CMClassImplementationID")) : NULL;
+            char t[96];
+            if (oid && CFGetTypeID(oid) == CFStringGetTypeID() && CFStringGetCString(oid, t, sizeof t, kCFStringEncodingUTF8) && !strcmp(t, name)) taken = 1;
+        }
+        if (taken) continue;
+        CFStringRef to = CFStringCreateWithCString(NULL, name, kCFStringEncodingUTF8);
+        if (!to) continue;
+        CFDictionarySetValue(e, CFSTR("CMClassImplementationID"), to);
+        CFRelease(to);
+        snprintf(shown[shown_n].guest, sizeof shown[0].guest, "%s", name);
+        snprintf(shown[shown_n].host, sizeof shown[0].host, "%s", host);
+        shown_n++, any = 1;
+        len += snprintf(line + len, sizeof line - (size_t)len, " %s as %s", last + 1, name + strlen("com.apple.videotoolbox.videodecoder."));
+        if (len >= (int)sizeof line) len = (int)sizeof line - 1;
+    }
+    pthread_mutex_unlock(&shown_mu);
+    static _Atomic int said;
+    if (any && !atomic_exchange(&said, 1)) fprintf(stderr, "hengevm: video: the host's decoders shown to the Mac:%s\n", line);
+    uint8_t *m = any ? with_para(b, n, p, size, l, out_n) : NULL;
+    CFRelease(list);
+    return m;
+}
+
+/* A '+dec' for a decoder shown by another name: by the host's name (NULL: not one). */
+static uint8_t *host_names(const uint8_t *b, size_t n, size_t *out_n) {
+    size_t size = 0, p;
+    if (n < 0x30 || memcmp(b + 4, "vtpv", 4) || memcmp(b + 8, "+dec", 4) || !(p = find_para(b, n, "para,cid=pls", &size))) return NULL;
+    CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, b + p + 16, (CFIndex)(size - 16), kCFAllocatorNull);
+    CFPropertyListRef id = data ? CFPropertyListCreateWithData(NULL, data, 0, NULL, NULL) : NULL;
+    if (data) CFRelease(data);
+    char want[96] = "";
+    int got = id && CFGetTypeID(id) == CFStringGetTypeID() && CFStringGetCString(id, want, sizeof want, kCFStringEncodingUTF8);
+    if (id) CFRelease(id);
+    CFStringRef host = NULL;
+    pthread_mutex_lock(&shown_mu);
+    for (int i = 0; got && !host && i < shown_n; i++)
+        if (!strcmp(shown[i].guest, want)) host = CFStringCreateWithCString(NULL, shown[i].host, kCFStringEncodingUTF8);
+    pthread_mutex_unlock(&shown_mu);
+    uint8_t *m = host ? with_para(b, n, p, size, host, out_n) : NULL;
+    if (host) CFRelease(host);
+    return m;
+}
+
 /* Lab replay (HV_VT_DECS): this host's own decoder list, kept so that the guest's '+dec' requests, made with the
    replayed list's IDs, which this host does not know, can be sent with the ID this host lists for the same codec. */
 static CFArrayRef host_list;
@@ -426,25 +554,8 @@ static uint8_t *replay_request(const uint8_t *b, size_t n, size_t *out_n) {
         if (match && impl && CFGetTypeID(impl) == CFStringGetTypeID()) id = impl;
     }
     if (want) CFRelease(want);
-    CFDataRef pl = id ? CFPropertyListCreateData(NULL, id, kCFPropertyListBinaryFormat_v1_0, 0, NULL) : NULL;
-    if (!pl) return NULL;
-    size_t pn = (size_t)CFDataGetLength(pl), p = 0x30, size = 0;
-    for (; p + 16 <= n; p += size) {
-        size = (size_t)b[p] << 24 | (size_t)b[p + 1] << 16 | (size_t)b[p + 2] << 8 | b[p + 3];
-        if (size < 16 || size > n - p) break;
-        if (!memcmp(b + p + 4, "para,cid=pls", 12)) break;
-    }
-    uint8_t *m = p + 16 <= n && size >= 16 ? malloc(n - size + 16 + pn) : NULL;
-    if (m) {
-        size_t e = 16 + pn;
-        memcpy(m, b, p);
-        m[p] = (uint8_t)(e >> 24), m[p + 1] = (uint8_t)(e >> 16), m[p + 2] = (uint8_t)(e >> 8), m[p + 3] = (uint8_t)e;
-        memcpy(m + p + 4, "para,cid=pls", 12), memcpy(m + p + 16, CFDataGetBytePtr(pl), pn);
-        memcpy(m + p + e, b + p + size, n - p - size);
-        *out_n = n - size + e;
-    }
-    CFRelease(pl);
-    return m;
+    size_t size = 0, p = id ? find_para(b, n, "para,cid=pls", &size) : 0;
+    return p ? with_para(b, n, p, size, id, out_n) : NULL;
 }
 
 /* The host's decoder list (the 'dec' value of its 'decs' answer) decides which codecs the guest decodes here, and an
@@ -571,7 +682,9 @@ static void deliver(HvVirtioVt *d, HvVvtJob *j, uint8_t *buf, size_t len, uint32
     OSStatus rc = -12903; /* kVTInvalidSessionErr */
     if (gen == atomic_load(&d->gen) && d->session && len) {
         size_t rn = 0;
-        uint8_t *replaced = replay_request(buf, len, &rn);
+        uint8_t *replaced = host_names(buf, len, &rn);
+        if (replaced) free(buf), buf = replaced, len = rn;
+        replaced = replay_request(buf, len, &rn);
         if (replaced) free(buf), buf = replaced, len = rn;
         if (d->log) log_bytes("to host", buf, len);
         dump_message("host", buf, len);
@@ -660,6 +773,8 @@ static int give_messages(HvVirtioVt *d) {
         if (tmp && !vt.block_copy(m, 0, n, tmp)) {
             size_t rn = 0;
             uint8_t *replaced = decoder_list(tmp, n, &rn);
+            if (replaced) free(tmp), tmp = replaced, n = rn;
+            replaced = guest_names(tmp, n, &rn);
             if (replaced) free(tmp), tmp = replaced, n = rn;
             if (d->log) log_bytes("to guest", tmp, n);
             dump_message("guest", tmp, n);
