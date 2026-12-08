@@ -2,7 +2,6 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOSurface/IOSurfaceRef.h>
-#include <TargetConditionals.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
@@ -304,7 +303,11 @@ static int describe(CFPropertyListRef pl, char *to, size_t room) {
             }
             if (impl && CFGetTypeID(impl) == CFStringGetTypeID()) CFStringGetCString(impl, m, sizeof m, kCFStringEncodingUTF8);
             const char *last = strrchr(m, '.') ? strrchr(m, '.') + 1 : m;
-            tn += (size_t)snprintf(t + tn, sizeof t - tn, "%s%s:%s", i ? " " : "", c, last);
+            /* The rating decides between the host's decoder and the guest's own software one for the same codec. */
+            CFNumberRef rating = CFGetTypeID(e) == CFDictionaryGetTypeID() ? CFDictionaryGetValue(e, CFSTR("VTRating")) : NULL;
+            int r = -1;
+            if (rating && CFGetTypeID(rating) == CFNumberGetTypeID()) CFNumberGetValue(rating, kCFNumberIntType, &r);
+            tn += (size_t)snprintf(t + tn, sizeof t - tn, "%s%s:%s@%d", i ? " " : "", c, last, r);
         }
     } else {
         CFStringRef text = CFGetTypeID(pl) == CFStringGetTypeID() ? CFRetain(pl) : CFCopyDescription(pl);
@@ -327,14 +330,50 @@ static int describe(CFPropertyListRef pl, char *to, size_t room) {
     return n < (int)room ? n : (int)room - 1;
 }
 
+/* Messages by type each way (0 to the host, 1 to the Mac), for the stats line: which kinds a guest app sends long
+   after the trace below is used up. Returns how many of this type went that way before. */
+#define HV_VVT_TYPES 32
+static struct {
+    _Atomic uint32_t type;
+    _Atomic uint64_t n;
+} tally[2][HV_VVT_TYPES];
+
+static uint64_t count_type(int way, const uint8_t *b, size_t n) {
+    size_t at = n >= 0x30 && !memcmp(b + 4, "subs", 4) ? 0x30 : 0;
+    if (n < at + 12) return 0;
+    uint32_t t = (uint32_t)b[at + 8] << 24 | (uint32_t)b[at + 9] << 16 | (uint32_t)b[at + 10] << 8 | b[at + 11];
+    if (!t) t = 1;
+    for (int i = 0; i < HV_VVT_TYPES; i++) {
+        uint32_t cur = 0;
+        if (atomic_compare_exchange_strong(&tally[way][i].type, &cur, t)) cur = t;
+        if (cur == t) return atomic_fetch_add(&tally[way][i].n, 1);
+    }
+    return 0;
+}
+
+static int print_tally(int way, char *t, size_t room) {
+    int len = 0;
+    for (int i = 0; i < HV_VVT_TYPES && len < (int)room - 24; i++) {
+        uint32_t ty = atomic_load(&tally[way][i].type);
+        if (!ty) break;
+        char c[5] = {(char)(ty >> 24), (char)(ty >> 16), (char)(ty >> 8), (char)ty, 0};
+        for (int k = 0; k < 4; k++) if (c[k] < ' ' || c[k] > '~') c[k] = '?';
+        len += snprintf(t + len, room - len, "%s%s %llu", len ? ", " : "", c, (unsigned long long)atomic_load(&tally[way][i].n));
+    }
+    return len < (int)room ? len : (int)room - 1;
+}
+
 /* The first messages each way, readably, in the log: type, size and each 'para' value (numbers, codecs, property
-   lists as text), cut to a log line, except frame data. What the host answers differs between hosts (an iPad's
-   decoders are not a Mac's), and the guest's side shows nothing when it fails. HV_VT_TRACE=N for more or fewer. */
-static void trace_message(const char *way, const uint8_t *b, size_t n) {
-    static _Atomic int seen;
+   lists as text), cut to a log line, except frame data, from each new host session (a boot of the Mac or a reset of
+   the device), and the first three of each type whenever they come (`before`: how many of its type went before). What
+   the host answers differs between hosts (an iPad's decoders are not a Mac's), and the guest's side shows nothing when
+   it fails. HV_VT_TRACE=N for more or fewer. */
+static _Atomic int traced; /* messages logged since the last new host session */
+
+static void trace_message(const char *way, const uint8_t *b, size_t n, uint64_t before) {
     static int limit = -1;
     if (limit < 0) limit = getenv("HV_VT_TRACE") ? atoi(getenv("HV_VT_TRACE")) : 120;
-    if (atomic_fetch_add(&seen, 1) >= limit) return;
+    if (atomic_fetch_add(&traced, 1) >= limit && before >= 3) return;
     size_t at = n >= 0x30 && !memcmp(b + 4, "subs", 4) ? 0x30 : 0;
     if (n < at + 0x30) return;
     char line[1024];
@@ -468,6 +507,7 @@ static int new_session(HvVirtioVt *d) {
         return -1;
     }
     d->session = (void *)s;
+    atomic_store(&traced, 0); /* each boot of the Mac gets its first messages logged */
     return 0;
 }
 
@@ -484,7 +524,8 @@ static void deliver(HvVirtioVt *d, HvVvtJob *j, uint8_t *buf, size_t len, uint32
         if (d->log) log_bytes("to host", buf, len);
         dump_message("host", buf, len);
         note_decoder(buf, len, 0);
-        if (!d->log) trace_message("to host", buf, len);
+        uint64_t before = count_type(0, buf, len);
+        if (!d->log) trace_message("to host", buf, len, before);
         IOSurfaceRef surfaces[5] = {0};
         uint64_t ids[5] = {0};
         long count = 0;
@@ -571,7 +612,8 @@ static int give_messages(HvVirtioVt *d) {
             if (d->log) log_bytes("to guest", tmp, n);
             dump_message("guest", tmp, n);
             note_decoder(tmp, n, 1);
-            if (!d->log) trace_message("to the Mac", tmp, n);
+            uint64_t before = count_type(1, tmp, n);
+            if (!d->log) trace_message("to the Mac", tmp, n, before);
             if (n > room && atomic_fetch_add(&d->errors, 1) < 10)
                 fprintf(stderr, "hengevm: video: a %zu-byte message for a %u-byte guest buffer: cut\n", n, room);
             written = hv_virtq_write(v, &d->rx, 0, tmp, n > room ? room : (uint32_t)n);
@@ -597,6 +639,11 @@ static void stats_line(HvVirtioVt *d) {
                 (unsigned long long)(atomic_load(&d->to_host_bytes) >> 10), (unsigned long long)out,
                 (unsigned long long)atomic_load(&d->wraps), (unsigned long long)atomic_load(&d->wrap_fails),
                 (unsigned long long)atomic_load(&d->errors));
+    if (d->last_line_ns && (in != d->last_to_host || out != d->last_to_guest)) {
+        char a[512], b[512];
+        print_tally(0, a, sizeof a), print_tally(1, b, sizeof b);
+        fprintf(stderr, "hengevm: video: by type, to the host: %s; to the Mac: %s\n", a, b);
+    }
     d->last_line_ns = t, d->last_to_host = in, d->last_to_guest = out;
 }
 
@@ -732,7 +779,7 @@ static void probe_decoders(void) {
         uint8_t *b = n ? malloc(n) : NULL;
         if (b && !vt.block_copy(answer, 0, n, b)) {
             free(decoder_list(b, n, &rn));
-            trace_message("from the host at start", b, n);
+            trace_message("from the host at start", b, n, 0);
         }
         free(b);
         CFRelease(answer);
@@ -747,15 +794,6 @@ HvVirtioVt *hv_virtio_vt_create(HvMachine *m, HvPcie *bus, HvPvgLite *pvg) {
         return NULL;
     }
     probe_decoders();
-#if TARGET_OS_IPHONE
-    /* An iPad's VideoToolbox lists its decoders differently from a Mac's (build 186's log: anonymous names, ProRes
-       one entry per codec), and the guest's Safari and QuickTime never asked it for a decoder: their video stopped
-       and a guest process crashed. Left out on iPadOS until the guest gets a list it can use; HV_VT=1 to try it. */
-    if (!getenv("HV_VT") || !atoi(getenv("HV_VT"))) {
-        fprintf(stderr, "hengevm: video: left out on iPadOS for now (its decoder list breaks video in the Mac); the Mac decodes video in software\n");
-        return NULL;
-    }
-#endif
     HvVirtioVt *d = calloc(1, sizeof *d);
     if (!d) return NULL;
     d->jobs = calloc(HV_VVT_JOBS, sizeof *d->jobs);
