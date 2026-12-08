@@ -1242,7 +1242,7 @@ HvVirtioVt *hv_virtio_vt_create(HvMachine *m, HvPcie *bus, HvPvgLite *pvg) {
        CODEC[,CODEC] or "none" sets the codecs left to the Mac (lab). */
     const char *left = getenv("HV_VT_REFUSE");
 #if TARGET_OS_IPHONE
-    if (!left) left = "av01";
+    if (!left && !own) left = "av01"; /* Henge's own host decodes AV1 itself */
 #endif
     if (left && strcmp(left, "none")) {
         for (size_t i = 0; i + 4 <= strlen(left); i += 5) refuse(fourcc((const uint8_t *)left + i));

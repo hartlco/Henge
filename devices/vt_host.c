@@ -239,10 +239,10 @@ static const struct {
              "<key>IsPreferredInternalPlugin</key><false/><key>VTRating</key><integer>400</integer></dict>"},
 };
 
-/* Codecs answered: HV_VT_OWN_CODECS=avc1,hvc1,... (default H.264 and HEVC), each only if decoded in hardware here. */
+/* Codecs answered: HV_VT_OWN_CODECS=avc1,hvc1,... (default all four), each only if decoded in hardware here. */
 static int wanted(uint32_t codec) {
     const char *list = getenv("HV_VT_OWN_CODECS");
-    if (!list) list = "avc1,hvc1";
+    if (!list) list = "avc1,hvc1,vp09,av01";
     char s[5];
     fourcc_str(codec, s);
     if (!strstr(list, s)) return 0;
@@ -463,11 +463,20 @@ static void on_supported(VtHost *h, const Msg *m) {
 
 static CFNumberRef num(int64_t v) { return CFNumberCreate(NULL, kCFNumberSInt64Type, &v); }
 
-/* 10-bit HEVC comes out as 'x420', everything else as '420v' (as Apple's host chooses). */
-static uint32_t format_for(uint32_t codec, const uint8_t *fds, size_t n) {
-    if (codec == 'hvc1' || codec == 'hev1')
-        for (size_t i = 86; i + 8 + 18 <= n; i++)
-            if (!memcmp(fds + i + 4, "hvcC", 4)) return (fds[i + 8 + 17] & 7) ? 'x420' : '420v';
+/* 10-bit HEVC, VP9 and AV1 come out as 'x420', everything else as '420v' (as Apple's host chooses). The stream's
+   configuration box, after the 86-byte visual sample entry: hvcC bitDepthLumaMinus8 (byte 17), vpcC bitDepth (the
+   high 4 bits of byte 6, after version and flags), av1C high_bitdepth (bit 6 of byte 2). */
+static uint32_t format_for(const uint8_t *fds, size_t n) {
+    for (size_t at = 86; at + 8 <= n;) {
+        uint32_t size = be32(fds + at);
+        if (size < 8 || at + size > n) break;
+        const uint8_t *body = fds + at + 8, *type = fds + at + 4;
+        size_t len = size - 8;
+        if (!memcmp(type, "hvcC", 4) && len > 17) return (body[17] & 7) ? 'x420' : '420v';
+        if (!memcmp(type, "vpcC", 4) && len > 6) return (body[6] >> 4) > 8 ? 'x420' : '420v';
+        if (!memcmp(type, "av1C", 4) && len > 2) return (body[2] & 0x40) ? 'x420' : '420v';
+        at += size;
+    }
     return '420v';
 }
 
@@ -495,7 +504,7 @@ static void on_start(VtHost *h, const Msg *m) {
     OSStatus rc = vtapi.describe(NULL, fds, n, kCFStringEncodingUTF8, vtapi.iso, &d->fd);
     d->width = fds[32] << 8 | fds[33];
     d->height = fds[34] << 8 | fds[35];
-    d->format = format_for(be32(fds + 4), fds, n);
+    d->format = format_for(fds, n);
     if (!rc && d->fd) rc = make_session(d);
     else if (!rc)
         rc = PARAMETER;
