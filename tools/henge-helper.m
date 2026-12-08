@@ -1,5 +1,5 @@
-// Henge Helper: the menu bar app inside macOS on a Henge virtual Mac. It shows the iPad's battery and temperature and
-// what the emulation is doing, keeps the clipboard in step with the device (text, rich text, links and images), keeps
+// Henge Helper: the menu bar app inside macOS on a Henge virtual Mac. It shows the iPad's temperature (the Mac shows
+// the iPad's battery as its own) and what the emulation is doing, keeps the clipboard in step with the device (text, rich text, links and images), keeps
 // the shared folder mounted, turns Henge's macOS tweaks on and off, and asks Henge to pause the Mac (on request, or
 // offered when the iPad runs hot). It talks to host/share.c at 10.0.2.4, which only exists inside Henge, and updates
 // itself when the Henge app brings a newer version. Installed by "curl -s http://10.0.2.4/.henge/install | sh".
@@ -187,37 +187,19 @@ static NSString *const QuietOfferedKey = @"QuietMacOffered";
     return [h isEqual:@"critical"] ? @"Very hot" : [h isEqual:@"serious"] ? @"Hot" : [h isEqual:@"fair"] ? @"Warm" : @"Normal";
 }
 
-- (NSInteger)battery {
-    NSNumber *b = self.status[@"battery"];
-    return [b isKindOfClass:NSNumber.class] ? b.integerValue : -1;
-}
-
-- (NSString *)charging { return [self.status[@"charging"] isKindOfClass:NSString.class] ? self.status[@"charging"] : @"unknown"; }
-
 - (void)showStatus {
     NSStatusBarButton *button = self.item.button;
-    NSInteger level = self.connected ? self.battery : -1;
-    NSString *symbol;
-    if (level < 0) symbol = @"battery.0percent";
-    else if ([self.charging isEqual:@"charging"] || [self.charging isEqual:@"full"]) symbol = @"battery.100percent.bolt";
-    else symbol = level >= 88 ? @"battery.100percent" : level >= 63 ? @"battery.75percent" : level >= 38 ? @"battery.50percent"
-                : level >= 13 ? @"battery.25percent" : @"battery.0percent";
-    NSImage *image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:@"iPad battery"];
+    // Just a mark: the Mac shows the iPad's battery as its own, in its own battery menu.
+    NSImage *image = [NSImage imageWithSystemSymbolName:@"ipad.landscape" accessibilityDescription:@"Henge"];
     NSString *h = self.connected ? self.heat : @"nominal";
     // Hot: orange, very hot: red. The menu bar draws a template image in its own color, so the colored one is not one.
     NSColor *tint = [h isEqual:@"critical"] ? NSColor.systemRedColor : [h isEqual:@"serious"] ? NSColor.systemOrangeColor : nil;
     if (tint && image) image = [image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPaletteColors:@[ tint ]]];
     image.template = tint == nil;
     button.image = image;
-    button.imagePosition = NSImageLeading;
-    NSString *title = level >= 0 ? [NSString stringWithFormat:@" %ld%%", (long)level] : (image ? @"" : @"Henge");
-    if (tint)
-        button.attributedTitle = [[NSAttributedString alloc] initWithString:title attributes:@{
-            NSForegroundColorAttributeName : tint, NSFontAttributeName : [NSFont menuBarFontOfSize:0]
-        }];
-    else
-        button.title = title;
-    button.toolTip = self.connected ? [NSString stringWithFormat:@"iPad %ld%%, %@", (long)level, self.heatLabel.lowercaseString] : @"Henge";
+    button.imagePosition = image ? NSImageOnly : NSNoImage;
+    button.title = image ? @"" : @"Henge";
+    button.toolTip = self.connected ? [NSString stringWithFormat:@"Henge: iPad temperature %@", self.heatLabel.lowercaseString] : @"Henge";
 }
 
 // ---- the menu, built each time it opens ----
@@ -238,10 +220,6 @@ static NSMenuItem *info(NSString *title) {
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     [menu removeAllItems];
     if (self.connected) {
-        NSInteger level = self.battery;
-        NSString *c = self.charging;
-        NSString *power = [c isEqual:@"charging"] ? @", charging" : [c isEqual:@"full"] ? @", charged" : @"";
-        [menu addItem:info(level >= 0 ? [NSString stringWithFormat:@"iPad battery: %ld%%%@", (long)level, power] : @"iPad battery: unknown")];
         [menu addItem:info([NSString stringWithFormat:@"iPad temperature: %@", self.heatLabel])];
         [menu addItem:NSMenuItem.separatorItem];
         NSString *cpus = self.status[@"cpus"];
