@@ -405,6 +405,48 @@ static void trace_message(const char *way, const uint8_t *b, size_t n, uint64_t 
     fprintf(stderr, "%.*s\n", len, line);
 }
 
+/* Lab replay (HV_VT_DECS): this host's own decoder list, kept so that the guest's '+dec' requests, made with the
+   replayed list's IDs, which this host does not know, can be sent with the ID this host lists for the same codec. */
+static CFArrayRef host_list;
+
+static uint8_t *replay_request(const uint8_t *b, size_t n, size_t *out_n) {
+    uint8_t cod[4];
+    if (!host_list || n < 0x30 || memcmp(b + 4, "vtpv", 4) || memcmp(b + 8, "+dec", 4) || !para_value(b, n, "cod", cod))
+        return NULL;
+    char c[5] = {(char)cod[0], (char)cod[1], (char)cod[2], (char)cod[3], 0};
+    CFStringRef want = CFStringCreateWithCString(NULL, c, kCFStringEncodingMacRoman), id = NULL;
+    for (CFIndex i = 0; want && !id && i < CFArrayGetCount(host_list); i++) {
+        CFDictionaryRef e = CFArrayGetValueAtIndex(host_list, i);
+        if (CFGetTypeID(e) != CFDictionaryGetTypeID()) continue;
+        CFTypeRef types = CFDictionaryGetValue(e, CFSTR("VTCodecType"));
+        CFTypeRef impl = CFDictionaryGetValue(e, CFSTR("CMClassImplementationID"));
+        int match = types && CFGetTypeID(types) == CFArrayGetTypeID()
+                        ? CFArrayContainsValue(types, CFRangeMake(0, CFArrayGetCount(types)), want)
+                        : types && CFEqual(types, want);
+        if (match && impl && CFGetTypeID(impl) == CFStringGetTypeID()) id = impl;
+    }
+    if (want) CFRelease(want);
+    CFDataRef pl = id ? CFPropertyListCreateData(NULL, id, kCFPropertyListBinaryFormat_v1_0, 0, NULL) : NULL;
+    if (!pl) return NULL;
+    size_t pn = (size_t)CFDataGetLength(pl), p = 0x30, size = 0;
+    for (; p + 16 <= n; p += size) {
+        size = (size_t)b[p] << 24 | (size_t)b[p + 1] << 16 | (size_t)b[p + 2] << 8 | b[p + 3];
+        if (size < 16 || size > n - p) break;
+        if (!memcmp(b + p + 4, "para,cid=pls", 12)) break;
+    }
+    uint8_t *m = p + 16 <= n && size >= 16 ? malloc(n - size + 16 + pn) : NULL;
+    if (m) {
+        size_t e = 16 + pn;
+        memcpy(m, b, p);
+        m[p] = (uint8_t)(e >> 24), m[p + 1] = (uint8_t)(e >> 16), m[p + 2] = (uint8_t)(e >> 8), m[p + 3] = (uint8_t)e;
+        memcpy(m + p + 4, "para,cid=pls", 12), memcpy(m + p + 16, CFDataGetBytePtr(pl), pn);
+        memcpy(m + p + e, b + p + size, n - p - size);
+        *out_n = n - size + e;
+    }
+    CFRelease(pl);
+    return m;
+}
+
 /* The host's decoder list (the 'dec' value of its 'decs' answer) decides which codecs the guest decodes here, and an
    iPad's differs from a Mac's, so the first one goes to the log whole, as base64 of its binary property list.
    HV_VT_DECS=FILE (lab only) gives the guest that file's list instead, to replay another host's. Returns a new
@@ -436,6 +478,13 @@ static uint8_t *decoder_list(const uint8_t *b, size_t n, size_t *out_n) {
     const char *path = getenv("HV_VT_DECS");
     FILE *f = path ? fopen(path, "rb") : NULL;
     if (!f) return NULL;
+    if (!host_list) {
+        CFDataRef data = CFDataCreate(NULL, b + p + 16, (CFIndex)(size - 16));
+        CFPropertyListRef pl = data ? CFPropertyListCreateWithData(NULL, data, 0, NULL, NULL) : NULL;
+        if (pl && CFGetTypeID(pl) == CFArrayGetTypeID()) host_list = pl;
+        else if (pl) CFRelease(pl);
+        if (data) CFRelease(data);
+    }
     uint8_t list[65536];
     size_t ln = fread(list, 1, sizeof list, f);
     fclose(f);
@@ -521,6 +570,9 @@ static void drop_pending(HvVirtioVt *d) {
 static void deliver(HvVirtioVt *d, HvVvtJob *j, uint8_t *buf, size_t len, uint32_t gen) {
     OSStatus rc = -12903; /* kVTInvalidSessionErr */
     if (gen == atomic_load(&d->gen) && d->session && len) {
+        size_t rn = 0;
+        uint8_t *replaced = replay_request(buf, len, &rn);
+        if (replaced) free(buf), buf = replaced, len = rn;
         if (d->log) log_bytes("to host", buf, len);
         dump_message("host", buf, len);
         note_decoder(buf, len, 0);
