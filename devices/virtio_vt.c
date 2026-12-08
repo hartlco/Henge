@@ -13,6 +13,7 @@
 
 #include "pcie.h"
 #include "pvg_lite.h"
+#include "vt_bench.h"
 
 #define TO_HOST 0
 #define TO_GUEST 1
@@ -1192,6 +1193,8 @@ static OSStatus probe_decoders(void) {
 }
 
 HvVirtioVt *hv_virtio_vt_create(HvMachine *m, HvPcie *bus, HvPvgLite *pvg) {
+    /* HV_VT_BENCH=FILE: how this host's own decoders do on the file's clips (log only, in the background). */
+    hv_vt_bench_soon(getenv("HV_VT_BENCH"));
     if (!load_vt()) return NULL;
     if (!pvg || !surfaces_over_guest_ram(m)) {
         fprintf(stderr, "hengevm: video: no IOSurface over guest RAM on this host; the Mac decodes video in software\n");

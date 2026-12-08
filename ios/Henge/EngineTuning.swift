@@ -35,6 +35,9 @@ enum EngineTuning {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         // GPU command trace: on while Documents/trace-on exists (it is checked every frame, so it can be toggled live).
         env["HV_PVG_TRACE_FILE"] = docs.appendingPathComponent("trace-on").path
+        // Test builds: how the iPad's own video decoders do on short clips of each codec, logged once at the first
+        // start (devices/vt_bench.c), to see which codecs Henge could decode for the Mac itself.
+        if let bench = Bundle.main.path(forResource: "video-bench", ofType: "bin") { env["HV_VT_BENCH"] = bench }
         let url = docs.appendingPathComponent("henge-env.txt")
         if let text = try? String(contentsOf: url, encoding: .utf8) {
             for raw in text.split(whereSeparator: \.isNewline) {
