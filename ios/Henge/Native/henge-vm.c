@@ -20,6 +20,7 @@
 #include "vm.h"
 #include "install.h"
 #include "snapshot.h"
+#include "virtio_power.h"
 #include "scroll_trace.h"
 
 #include <fcntl.h>
@@ -448,6 +449,7 @@ long henge_share_agent_seen(void) { return hv_share_agent_seen(); }
 long henge_share_helper_seen(char *version, size_t n) { return hv_share_helper_seen(version, n); }
 void henge_share_set_status(const char *json) { hv_share_set_status(json); }
 unsigned henge_share_take_requests(void) { return hv_share_take_requests(); }
+void henge_vm_set_battery(double percent, int plugged, int charging, int full) { hv_power_set(percent, plugged, charging, full); }
 
 /* Efficiency cores (HvQos): the class the Mac's CPUs are in: 0 fast, 1 efficiency cores, 2 the pointer class; -1 when
    the policy is off or no Mac runs. */
@@ -545,6 +547,12 @@ void henge_vm_set_display_layer(void *layer) {
     /* vm.c serializes this with unpublishing the old display before free.
        Main-thread layer detachment need not wait for disk/GPU teardown. */
     hv_vm_set_display_layer(layer);
+}
+int henge_vm_display_off(void) {
+    if (!lock_running()) return 0;
+    int off = hv_vm_display_off();
+    pthread_rwlock_unlock(&api_lock);
+    return off;
 }
 uint64_t henge_vm_gpu_frames(void) {
     if (!lock_running()) return 0;

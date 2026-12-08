@@ -546,7 +546,7 @@ static void both_hook(HvCpu *c) {
 }
 
 /* Debugging: HV_INPUT_FILE=path follows a file of lines, for driving a running guest:
-   "click x y", "move x y", "scroll dx dy", "steps dx dy n", "fingers dx dy n", "abs x y" (1/10000ths), "key code" (Linux), "hidkey usage", "hiddown usage", "hidup usage", "shiftkey code", "type words", "wait seconds". */
+   "click x y", "move x y", "rel dx dy" (as the iPad), "rawrel dx dy", "vclick", "scroll dx dy", "steps dx dy n", "fingers dx dy n", "abs x y" (1/10000ths), "key code" (Linux), "hidkey usage", "hiddown usage", "hidup usage", "shiftkey code", "type words", "wait seconds". */
 static void *input_thread(void *unused) {
     (void)unused;
     FILE *f = fopen(getenv("HV_INPUT_FILE"), "a+");
@@ -570,6 +570,13 @@ static void *input_thread(void *unused) {
         /* Input reaches the efficiency cores' policy (HvQos) as the app's does: moves as the pointer, the rest as input. */
         if (sscanf(line, "click %d %d", &x, &y) == 2) hv_qos_input(hv_vm_machine()), pointer_to(x, y), click_here();
         else if (sscanf(line, "move %d %d", &x, &y) == 2) hv_qos_pointer(hv_vm_machine()), pointer_to(x, y);
+        else if (sscanf(line, "rel %d %d", &x, &y) == 2) hv_vm_mouse_move(x, y); /* the iPad's pointer moving */
+        else if (sscanf(line, "rawrel %d %d", &x, &y) == 2) { /* one virtio mouse report, nothing else */
+            hv_virtio_input_send(board.mouse, HV_EV_REL, HV_REL_X, (uint32_t)x);
+            hv_virtio_input_send(board.mouse, HV_EV_REL, HV_REL_Y, (uint32_t)y);
+            hv_virtio_input_send(board.mouse, HV_EV_SYN, 0, 0);
+        }
+        else if (!strcmp(line, "vclick")) click_here(); /* a virtio mouse click where the pointer is */
         else if (sscanf(line, "scroll %d %d", &x, &y) == 2) {
             if (y) hv_vm_mouse_wheel(y);
             if (x) hv_vm_mouse_hwheel(x);

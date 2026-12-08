@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <time.h>
+#include <TargetConditionals.h>
 
 #include "timer.h"
 
@@ -236,6 +237,7 @@ static uint64_t tick_locked(HvMachine *m, HvCpu *cpu) {
     hv_virtio_balloon_poll(b->balloon);
     hv_virtio_vt_poll(b->vt);
     hv_virtio_fs_poll(b->fs);
+    hv_virtio_power_poll(b->power);
     hv_bdif_poll(b->bdif);
     return deadline; /* every GIC state change already updated the CPU's lines */
 }
@@ -341,6 +343,13 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
        it out; HV_FS_TAG names it otherwise (then mount_virtiofs mounts it by that name). */
     if (hv_virtio_fs_folder() && !(getenv("HV_FS") && !atoi(getenv("HV_FS"))))
         b->fs = hv_virtio_fs_create(m, b->pcie, hv_virtio_fs_folder(), getenv("HV_FS_TAG") ? getenv("HV_FS_TAG") : HV_VFS_TAG);
+    /* The host's battery as the Mac's own (Apple's virtual battery, devices/virtio_power.c): on an iPad always, on a
+       Mac only with HV_BATTERY or HV_BATTERY_FILE (lab). HV_POWER=0 leaves it out. */
+    int battery = hv_power_from_env();
+#if TARGET_OS_IPHONE
+    battery = 1;
+#endif
+    if (battery && !(getenv("HV_POWER") && !atoi(getenv("HV_POWER")))) b->power = hv_virtio_power_create(m, b->pcie);
     /* Installer boots (the ROM goes to DFU) get the USB device port, as VZ gives it. */
     if (cfg->run_installer1 || cfg->run_installer2) {
         b->vusb = hv_virtio_usb_create(m, b->pcie);
@@ -390,6 +399,7 @@ void hv_vmapple_destroy(HvVmapple *b) {
     }
     if (b->snd) { free(b->snd->ring); free(b->snd); }
     free(b->balloon);
+    free(b->power);
     if (b->keyboard) { pthread_mutex_destroy(&b->keyboard->mu); free(b->keyboard); }
     if (b->mouse) { pthread_mutex_destroy(&b->mouse->mu); free(b->mouse); }
     if (b->usb) { pthread_mutex_destroy(&b->usb->mu); free(b->usb); }

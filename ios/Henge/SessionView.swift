@@ -58,6 +58,7 @@ struct SessionView: View {
     @AppStorage(Sharing.sendCopiesKey) private var sendCopies = true
     @AppStorage(Sharing.autoHideKey) private var autoHideControls = false
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
+    @State private var macDisplayOff = false // the Mac turned its display off: black here, as a sleeping display is
     @Environment(\.scenePhase) private var scenePhase
 
 
@@ -73,6 +74,13 @@ struct SessionView: View {
                 // One view in every layout: it holds the layer the engine draws into.
                 BootDisplay(display: display, role: .device)
                     .opacity(display.isExternal ? 0 : 1)
+                    .overlay {
+                        // Its last picture would stay, looking stuck; a touch, the pointer or a key wakes it.
+                        if macDisplayOff && !display.isExternal && state == 1 {
+                            Color.black.allowsHitTesting(false).transition(.opacity)
+                        }
+                    }
+                    .animation(.easeInOut(duration: 0.4), value: macDisplayOff)
                     .overlay {
                         if display.isExternal && state != 2 {
                             VStack(spacing: 8) {
@@ -176,6 +184,9 @@ struct SessionView: View {
                     controlsHidden = false
                     showRevealHint = false
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: Sharing.macDisplayChanged)) { note in
+                macDisplayOff = note.userInfo?["off"] as? Bool ?? false
             }
             .onChange(of: controlsHidden) { Sharing.controlsHidden = $0 }
             .onChange(of: autoHideControls) { on in

@@ -64,6 +64,9 @@ enum Sharing {
     /// hide them, and four fingers on the screen still bring them back.
     static let autoHideKey = "henge.controls.autoHideWithHelper"
     static let controlsRequest = Notification.Name("henge.sharing.controlsRequest") /* userInfo["hidden"]: Bool */
+    /// The Mac turned its display off or on (userInfo["off"]: Bool). It turns it off after some idle minutes, 2 on
+    /// battery; any input from here turns it on again.
+    static let macDisplayChanged = Notification.Name("henge.sharing.macDisplayChanged")
     @MainActor static var controlsHidden = false /* as the session shows them, for the helper's menu */
 
     @MainActor private static func requestControls(hidden: Bool) {
@@ -80,6 +83,7 @@ enum Sharing {
         var helperWasThere = false
         var loggedBattery = ""
         var exactBattery: Int?
+        var displayOff = false
 
         var lastCPU = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID), lastTime = DispatchTime.now().uptimeNanoseconds
         var busy = 0.0
@@ -106,6 +110,12 @@ enum Sharing {
                 requestControls(hidden: true)
             }
             if asked & 16 != 0 { UserDefaults.standard.set(false, forKey: autoHideKey) }
+            let off = henge_vm_display_off() != 0
+            if off != displayOff {
+                displayOff = off
+                HengeLog.log("sharing", "the Mac turned its display \(off ? "off" : "on")")
+                NotificationCenter.default.post(name: macDisplayChanged, object: nil, userInfo: ["off": off])
+            }
             let board = UIPasteboard.general
             if board.changeCount != sentChange && sendCopies && UIApplication.shared.applicationState == .active {
                 sentChange = board.changeCount /* once per change, even if iPadOS asks and the answer is no */
@@ -131,6 +141,13 @@ enum Sharing {
                         HengeLog.log("sharing", "battery: \(battery)")
                         loggedBattery = battery
                     }
+                }
+                /* The Mac shows this iPad's battery as its own (devices/virtio_power.c) and runs its laptop power
+                   policy on it: the charge, and whether the iPad is plugged in. */
+                let state = UIDevice.current.batteryState, level = UIDevice.current.batteryLevel
+                let percent = exactBattery.map(Double.init) ?? (level >= 0 ? Double(level) * 100 : -1)
+                if percent >= 0 && state != .unknown {
+                    henge_vm_set_battery(percent, state == .unplugged ? 0 : 1, state == .charging ? 1 : 0, state == .full ? 1 : 0)
                 }
                 henge_share_set_status(statusJSON(busy: busy, battery: exactBattery))
             }

@@ -1143,6 +1143,55 @@ static void test_virtio_net(void) {
     test_tcp_send_offload(slot, bar, ring, buf);
 }
 
+/* The battery (Apple's virtual battery, PCI 106b:1a07): the driver's 12-byte buffer gets the host's state
+   {type 1, f64 percent, plugged, charging, full} once per change, again after the driver resets. */
+static void test_virtio_power(void) {
+    int slot = (int)find_slot(0x106b, 0x1a07, 0);
+    check("battery enumerated (HV_BATTERY)", slot >= 0 && slot < 32, 1);
+    if (slot < 0 || slot >= 32 || !board.power) return;
+    uint64_t bar = VMAPPLE_PCIE_MMIO + 0x700000;
+    check("subsystem is Apple's battery", rd32(VMAPPLE_PCIE_ECAM + ((uint64_t)slot << 15) + 0x2c), 0x1a07106bu);
+    uint64_t ring = setup_virtio(slot, bar, VMAPPLE_MEM + 0x3800000), buf = VMAPPLE_MEM + 0x3900000;
+    check("config byte 0: a battery", rd8(bar + 0x2000), 0);
+    memset(ram(buf), 0xee, 16);
+    put_desc(ring, 0, buf, 12, 2, 0); /* device-writable */
+    offer(ring, 0);
+    wr16(bar + 0x3000, 0);
+    check("state handed over at once (HV_BATTERY=37,charging)", used_idx(ring), 1);
+    check("used length 12", rd32(ring + 0x2000 + 4 + 4), 12);
+    double pct;
+    memcpy(&pct, ram(buf + 1), 8);
+    check("message type 1", ram(buf)[0], 1);
+    check("percent 37", (uint64_t)(pct * 100), 3700);
+    check("plugged, charging, not full", ram(buf)[9] << 16 | ram(buf)[10] << 8 | ram(buf)[11], 0x010100);
+    check("bytes after the message untouched", ram(buf)[12], 0xee);
+    hv_virtio_power_poll(board.power);
+    check("no change: nothing more", board.power->messages, 1);
+    hv_power_set(36.5, 0, 0, 0);
+    hv_virtio_power_poll(board.power);
+    check("a change waits for the driver's buffer", board.power->messages, 1);
+    offer(ring, 0);
+    wr16(bar + 0x3000, 0);
+    memcpy(&pct, ram(buf + 1), 8);
+    check("then goes: 36.5%, on battery", (uint64_t)(pct * 10) << 8 | ram(buf)[9] << 2 | ram(buf)[10] << 1 | ram(buf)[11], 365u << 8);
+    hv_power_set(250, 1, 0, 1);
+    offer(ring, 0);
+    hv_virtio_power_poll(board.power);
+    memcpy(&pct, ram(buf + 1), 8);
+    check("percent kept within 0-100, full", (uint64_t)pct << 8 | ram(buf)[11], 100u << 8 | 1);
+    wr8(bar + 0x14, 0); /* the driver resets and starts again */
+    ring = setup_virtio(slot, bar, VMAPPLE_MEM + 0x3800000);
+    put_desc(ring, 0, buf, 12, 2, 0);
+    offer(ring, 0);
+    wr16(bar + 0x3000, 0);
+    check("a new driver gets the state again", board.power->messages, 4);
+    put_desc(ring, 1, buf, 8, 2, 0);
+    hv_power_set(50, 0, 0, 0);
+    offer(ring, 1);
+    wr16(bar + 0x3000, 0);
+    check("a buffer too small: used with nothing", rd32(ring + 0x2000 + 4 + 8 + 4), 0);
+}
+
 /* The memory balloon: a new target reaches the driver (config change interrupt), inflated 16 KB pages go back
    to the OS (with the RAM file under the board, as holes: they read as zero at once), a page with only some
    of its 4 KB quarters stays, a driver listing one page number per 16 KB page works too, and deflate counts. */
@@ -1558,6 +1607,7 @@ int main(void) {
     char ram_path[1024];
     snprintf(ram_path, sizeof ram_path, "%s/hv-test-ram", work_dir());
     setenv("HV_BALLOON", "0", 1);
+    setenv("HV_BATTERY", "37,charging", 1);
     setenv("HV_RAM_FILE", ram_path, 1);
     setenv("HV_RAM_NO_LEDGER", "1", 1);
     setenv("HV_RAM_NO_PREFAULT", "1", 1);
@@ -1588,6 +1638,7 @@ int main(void) {
     test_virtio_net();
     test_mouse_report();
     test_virtio_balloon();
+    test_virtio_power();
     test_aes();
     test_qos_policy();
     /* MSI frame: valid type register, doorbell pends the INTID */

@@ -18,6 +18,7 @@
 #include "virtio_net.h"
 #include "virtio_snd.h"
 #include "virtio_balloon.h"
+#include "virtio_power.h"
 #include "virtio_vt.h"
 #include "virtio_fs.h"
 
@@ -74,6 +75,7 @@ typedef struct HvVmapple {
     HvVirtioUsb *vusb;       /* the USB device port an installer talks to (installer boots only) */
     HvVirtioVt *vt;          /* hardware video decoding on the host's VideoToolbox (HV_VT=1) */
     HvVirtioFs *fs;          /* the shared folder as a file system (virtio-fs), when there is one */
+    HvVirtioPower *power;    /* the host's battery as the Mac's own (Apple's virtual battery) */
     uint8_t *cfg, *rom, *ram;
     uint64_t ram_size;
     int ram_fd;              /* the file under guest RAM, kept open for the balloon's holes, or -1 */

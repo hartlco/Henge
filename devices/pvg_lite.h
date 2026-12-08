@@ -57,6 +57,8 @@ uint64_t hv_pvg_lite_gpu_frames(HvPvgLite *p);
 void hv_pvg_lite_barrier_stats(HvPvgLite *p, uint64_t out[4]);
 /* The display's shared state page, or NULL before the guest named it. */
 uint8_t *hv_pvg_lite_display_page(HvPvgLite *p);
+/* Whether the Mac has turned its display off (it does after a few idle minutes on battery). Any thread. */
+int hv_pvg_lite_display_off(HvPvgLite *p);
 void hv_pvg_lite_command(HvPvgLite *p, const uint32_t *command, uint32_t length);
 void hv_pvg_lite_complete(HvPvgLite *p, uint32_t channel, uint32_t stamp);
 

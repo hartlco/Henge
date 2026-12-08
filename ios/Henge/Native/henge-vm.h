@@ -97,6 +97,9 @@ unsigned henge_share_take_requests(void);
 void henge_share_set_clipboard_items(const void *items, size_t n);
 void *henge_share_take_clipboard_items(size_t *n);
 int henge_vm_cpu_class(void); /* 0 fast, 1 efficiency cores, 2 pointer class, -1 off */
+/* This iPad's battery, for the Mac to show as its own (devices/virtio_power.c). Any time, also before a Mac starts:
+   percent 0-100; plugged: on external power. */
+void henge_vm_set_battery(double percent, int plugged, int charging, int full);
 
 /* The size macOS is told its screen is. Before henge_vm_boot. */
 void henge_vm_set_display(uint32_t width, uint32_t height);
@@ -142,6 +145,9 @@ int henge_vm_snapshot(uint8_t *bgra, int width, int height);
 void henge_vm_set_display_layer(void *layer);
 /// How many frames have gone to it.
 uint64_t henge_vm_gpu_frames(void);
+/* 1 while the Mac has its display off (it turns it off after some idle minutes, 2 on battery); any input from the
+   iPad turns it on again. */
+int henge_vm_display_off(void);
 int henge_vm_boot_display(const uint8_t **pixels, int *width, int *height, int *stride);
 void henge_vm_free_display(const uint8_t *pixels);
 

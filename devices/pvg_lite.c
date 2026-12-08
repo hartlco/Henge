@@ -70,6 +70,7 @@ struct HvPvgLite {
     int root_pending, iosfc_pending;
     uint64_t display_pa;
     uint64_t swaps;
+    _Atomic int display_off; /* the Mac turned its display off (op 9); input from the iPad turns it on again */
     /* The last stamp handed to the worker per channel, and who is being drained. */
     uint32_t submitted[MAX_CHANNELS];
     uint32_t draining;
@@ -563,6 +564,14 @@ static void channel_command(HvPvgLite *p, const uint32_t *table, uint32_t size, 
             fprintf(stderr, "\n");
         }
     }
+    if (op == 9) { /* the display's power: {display, 1 off / 0 on} (macOS 15.6.1: once the display sleeps, as it does
+                      after a few idle minutes on battery) */
+        uint32_t a[2] = {0};
+        ring_read(p, table, size, rd + 12 + skip, a, n < sizeof a ? n : sizeof a);
+        int off = a[1] != 0;
+        if (atomic_exchange(&p->display_off, off) != off)
+            fprintf(stderr, "hengevm: pvg: the Mac turned its display %s (%u)\n", off ? "off" : "on", a[1]);
+    }
     if (op == 0x38) {
         ring_read(p, table, size, rd + 12 + skip, args, 16);
         if (args[0] >> 1 < 512) p->task_root[args[0] >> 1] = args[3];
@@ -604,6 +613,10 @@ const uint8_t *hv_pvg_lite_surface(HvPvgLite *p, uint32_t mapping) {
     uint32_t *e = table ? hv_phys_ptr(p->m, table + (mapping / per) * 4ull, 4) : NULL;
     if (!e || !(*e & 1)) return NULL;
     return hv_phys_ptr(p->m, ((uint64_t)(*e & ~1u) << 12) + (mapping % per) * (uint64_t)size, size);
+}
+
+int hv_pvg_lite_display_off(HvPvgLite *p) {
+    return p && atomic_load_explicit(&p->display_off, memory_order_relaxed);
 }
 
 uint8_t *hv_pvg_lite_display_page(HvPvgLite *p) {
@@ -912,6 +925,7 @@ typedef struct PvgState {
     uint32_t root_rp, status, chan_pending, draining, stamps_pending;
     int root_pending, iosfc_pending, old_driver;
     uint64_t display_pa, swaps;
+    int display_off, pad;
     uint32_t submitted[MAX_CHANNELS], barrier_waits[MAX_CHANNELS];
     uint32_t task_root[512];
     uint64_t task_objects[512], task_placement[512];
@@ -927,6 +941,7 @@ size_t hv_pvg_lite_state(HvPvgLite *p, void *out, size_t cap) {
     s->draining = p->draining, s->stamps_pending = p->stamps_pending;
     s->root_pending = p->root_pending, s->iosfc_pending = p->iosfc_pending, s->old_driver = p->old_driver;
     s->display_pa = p->display_pa, s->swaps = p->swaps;
+    s->display_off = atomic_load(&p->display_off);
     memcpy(s->submitted, p->submitted, sizeof s->submitted);
     memcpy(s->barrier_waits, p->barrier_waits, sizeof s->barrier_waits);
     memcpy(s->task_root, p->task_root, sizeof s->task_root);
@@ -944,6 +959,7 @@ int hv_pvg_lite_set_state(HvPvgLite *p, const void *in, size_t len) {
     p->draining = s->draining, p->stamps_pending = s->stamps_pending;
     p->root_pending = s->root_pending, p->iosfc_pending = s->iosfc_pending, p->old_driver = s->old_driver;
     p->display_pa = s->display_pa, p->swaps = s->swaps;
+    atomic_store(&p->display_off, s->display_off);
     memcpy(p->submitted, s->submitted, sizeof s->submitted);
     memcpy(p->barrier_waits, s->barrier_waits, sizeof s->barrier_waits);
     memcpy(p->task_root, s->task_root, sizeof s->task_root);
