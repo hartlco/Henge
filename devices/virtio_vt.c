@@ -2,6 +2,7 @@
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOSurface/IOSurfaceRef.h>
+#include <TargetConditionals.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
@@ -231,31 +232,63 @@ static void unmapped(void *opaque, uint32_t mapping) {
 
 /* A message's 'para' value for a three-letter key (4 bytes, as sent), or 0 if it has none. Entries follow the 0x30-byte
    'vtpv' header (after a 'subs' box, if any): {u32 big-endian size, "para,KEY=TYP", value}. */
-static int para_value(const uint8_t *b, size_t n, const char *key, uint8_t value[4]) {
+static size_t para_at(const uint8_t *b, size_t n, const char *key) {
     size_t at = n >= 0x30 && !memcmp(b + 4, "subs", 4) ? 0x30 : 0;
     if (n < at + 0x30 || memcmp(b + at + 4, "vtpv", 4)) return 0;
     for (size_t p = at + 0x30; p + 0x14 <= n;) {
         uint32_t size = (uint32_t)b[p] << 24 | (uint32_t)b[p + 1] << 16 | (uint32_t)b[p + 2] << 8 | b[p + 3];
         if (size < 8 || size > n - p) break;
-        if (size >= 0x14 && !memcmp(b + p + 4, "para,", 5) && !memcmp(b + p + 9, key, 3) && b[p + 12] == '=') {
-            memcpy(value, b + p + 16, 4);
-            return 1;
-        }
+        if (size >= 0x14 && !memcmp(b + p + 4, "para,", 5) && !memcmp(b + p + 9, key, 3) && b[p + 12] == '=') return p + 16;
         p += size;
     }
     return 0;
 }
 
-/* Decoders the guest asks for ('+dec': its codec) and the host's answers (an error in the reply): each refusal is
-   logged with the codec, as nothing else would show why a video never starts. Queue and CPU threads: a small table
-   under its own lock, by the session's UUID. */
+static int para_value(const uint8_t *b, size_t n, const char *key, uint8_t value[4]) {
+    size_t p = para_at(b, n, key);
+    if (p) memcpy(value, b + p, 4);
+    return p != 0;
+}
+
+/* Codecs the Mac decodes itself although the host lists a decoder: one the host would not start ('dsta' answered
+   with an error) is left out of the lists the Mac gets from then on, and the Mac's requests for it are refused, so
+   that it falls back to its own decoder at once instead of trying the host's again for every frame (an iPad's AV1:
+   about 47 tries a second, each refused). Any thread. */
+static _Atomic uint32_t left_to_mac[8];
+
+static int is_refused(uint32_t codec) {
+    for (int i = 0; codec && i < 8; i++)
+        if (atomic_load(&left_to_mac[i]) == codec) return 1;
+    return 0;
+}
+
+static int refuse(uint32_t codec) { /* 1: newly refused */
+    for (int i = 0; codec && i < 8; i++) {
+        uint32_t was = 0;
+        if (atomic_compare_exchange_strong(&left_to_mac[i], &was, codec)) return 1;
+        if (was == codec) return 0;
+    }
+    return 0;
+}
+
+static uint32_t fourcc(const uint8_t c[4]) {
+    return (uint32_t)c[0] << 24 | (uint32_t)c[1] << 16 | (uint32_t)c[2] << 8 | c[3];
+}
+
+/* Decoders the guest asks for ('+dec': its codec) and the host's answers (an error in the reply to '+dec' or to
+   the decoder's start, 'dsta'): each refusal is logged with the codec, as nothing else would show why a video never
+   starts, and a codec whose decoder the host won't start is left to the Mac (refuse). HV_VT_FAIL=CODEC[,CODEC]
+   (lab only) answers the start of those codecs' decoders with -12913 (kVTVideoDecoderNotAvailableNowErr), as an
+   iPad does its AV1 one. Queue and CPU threads: a small table under its own lock, by the session's UUID. */
 static struct { uint8_t uuid[16]; char codec[5]; } asked[16];
 static unsigned asked_next;
 static pthread_mutex_t asked_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static void note_decoder(const uint8_t *b, size_t n, int to_guest) {
+static void note_decoder(uint8_t *b, size_t n, int to_guest) {
     size_t at = n >= 0x30 && !memcmp(b + 4, "subs", 4) ? 0x30 : 0;
-    if (n < at + 0x30 || memcmp(b + at + 8, "+dec", 4)) return;
+    if (n < at + 0x30) return;
+    int dec = !memcmp(b + at + 8, "+dec", 4), start = to_guest && !memcmp(b + at + 8, "dsta", 4);
+    if (!dec && !start) return;
     const uint8_t *uuid = b + at + 0x10;
     uint8_t v[4];
     pthread_mutex_lock(&asked_mu);
@@ -265,15 +298,28 @@ static void note_decoder(const uint8_t *b, size_t n, int to_guest) {
             memcpy(asked[asked_next % 16].codec, v, 4), asked[asked_next % 16].codec[4] = 0;
             asked_next++;
         }
-    } else if (para_value(b, n, "err", v)) {
-        int32_t err = (int32_t)((uint32_t)v[0] << 24 | (uint32_t)v[1] << 16 | (uint32_t)v[2] << 8 | v[3]);
-        const char *codec = "?";
-        for (int i = 0; i < 16; i++)
-            if (!memcmp(asked[i].uuid, uuid, 16)) codec = asked[i].codec;
-        static int said;
-        if (err && said++ < 20) fprintf(stderr, "hengevm: video: the host refused a '%s' decoder (%d)\n", codec, (int)err);
+        pthread_mutex_unlock(&asked_mu);
+        return;
     }
+    char codec[5] = "?";
+    for (int i = 0; i < 16; i++)
+        if (!memcmp(asked[i].uuid, uuid, 16)) memcpy(codec, asked[i].codec, 5);
     pthread_mutex_unlock(&asked_mu);
+    size_t p = para_at(b, n, "err");
+    if (!p) return;
+    const char *fail = getenv("HV_VT_FAIL");
+    if (start && fail && codec[0] != '?' && strstr(fail, codec)) {
+        static const uint8_t not_now[4] = {0xff, 0xff, 0xcd, 0x8f}; /* -12913 */
+        memcpy(b + p, not_now, 4);
+    }
+    int32_t err = (int32_t)fourcc(b + p);
+    uint32_t c = codec[0] != '?' ? fourcc((const uint8_t *)codec) : 0;
+    if (!err || is_refused(c)) return; /* a refusal Henge asked for (refused_request) is not news */
+    static _Atomic int said;
+    if (atomic_fetch_add(&said, 1) < 20)
+        fprintf(stderr, "hengevm: video: the host refused %s '%s' decoder (%d)\n", start ? "to start a" : "a", codec, (int)err);
+    if (start && refuse(c))
+        fprintf(stderr, "hengevm: video: '%s' is left to the Mac's own decoder from now on\n", codec);
 }
 
 /* A property list as short text: strings as they are, the host's decoder list as "codecs:implementation", anything
@@ -466,7 +512,7 @@ static const char *mac_name(uint32_t codec) {
     }
 }
 
-/* The host's 'decs' answer with its anonymous IDs replaced (NULL: none to replace). */
+/* The host's 'decs' answer with its anonymous IDs replaced and the codecs left to the Mac taken out (NULL: no change). */
 static uint8_t *guest_names(const uint8_t *b, size_t n, size_t *out_n) {
     size_t at = n >= 0x30 && !memcmp(b + 4, "subs", 4) ? 0x30 : 0, size = 0, p;
     if (n < at + 0x30 || memcmp(b + at + 8, "decs", 4) || !(p = find_para(b, n, "para,dec=pls", &size))) return NULL;
@@ -477,6 +523,9 @@ static uint8_t *guest_names(const uint8_t *b, size_t n, size_t *out_n) {
     CFMutableArrayRef l = (CFMutableArrayRef)list;
     char line[1024] = "";
     int any = 0, len = 0;
+    for (CFIndex i = CFArrayGetCount(l) - 1; i >= 0; i--) /* codecs left to the Mac */
+        if (CFGetTypeID(CFArrayGetValueAtIndex(l, i)) == CFDictionaryGetTypeID() && is_refused(entry_codec(CFArrayGetValueAtIndex(l, i))))
+            CFArrayRemoveValueAtIndex(l, i), any = 1;
     pthread_mutex_lock(&shown_mu);
     shown_n = 0;
     for (CFIndex i = 0; i < CFArrayGetCount(l); i++) {
@@ -499,15 +548,24 @@ static uint8_t *guest_names(const uint8_t *b, size_t n, size_t *out_n) {
         if (!to) continue;
         CFDictionarySetValue(e, CFSTR("CMClassImplementationID"), to);
         CFRelease(to);
+        /* The iPad also rates every decoder 0, where a Mac host rates its avd ones 400. The Mac's VideoToolbox
+           takes the highest rating, so at 0 its own software decoder wins whenever it has one (QuickTime, H.264,
+           HEVC; lab: the iPad's list replayed). */
+        CFNumberRef old = CFDictionaryGetValue(e, CFSTR("VTRating"));
+        int r = 0, mac = strstr(name, ".avd.") ? 400 : 0;
+        if (old && CFGetTypeID(old) == CFNumberGetTypeID()) CFNumberGetValue(old, kCFNumberIntType, &r);
+        CFNumberRef rating = r < mac ? CFNumberCreate(NULL, kCFNumberIntType, &mac) : NULL;
+        if (rating) CFDictionarySetValue(e, CFSTR("VTRating"), rating), CFRelease(rating);
         snprintf(shown[shown_n].guest, sizeof shown[0].guest, "%s", name);
         snprintf(shown[shown_n].host, sizeof shown[0].host, "%s", host);
         shown_n++, any = 1;
-        len += snprintf(line + len, sizeof line - (size_t)len, " %s as %s", last + 1, name + strlen("com.apple.videotoolbox.videodecoder."));
+        len += snprintf(line + len, sizeof line - (size_t)len, " %s as %s%s", last + 1, name + strlen("com.apple.videotoolbox.videodecoder."),
+                        rating ? " (rated 400)" : "");
         if (len >= (int)sizeof line) len = (int)sizeof line - 1;
     }
     pthread_mutex_unlock(&shown_mu);
     static _Atomic int said;
-    if (any && !atomic_exchange(&said, 1)) fprintf(stderr, "hengevm: video: the host's decoders shown to the Mac:%s\n", line);
+    if (line[0] && !atomic_exchange(&said, 1)) fprintf(stderr, "hengevm: video: the host's decoders shown to the Mac:%s\n", line);
     uint8_t *m = any ? with_para(b, n, p, size, l, out_n) : NULL;
     CFRelease(list);
     return m;
@@ -556,6 +614,17 @@ static uint8_t *replay_request(const uint8_t *b, size_t n, size_t *out_n) {
     if (want) CFRelease(want);
     size_t size = 0, p = id ? find_para(b, n, "para,cid=pls", &size) : 0;
     return p ? with_para(b, n, p, size, id, out_n) : NULL;
+}
+
+/* A '+dec' for a codec left to the Mac: for a decoder the host doesn't have, so that the host refuses it (-12906,
+   kVTCouldNotFindVideoDecoderErr) and the Mac's VideoToolbox takes its own (NULL: not one). */
+static uint8_t *refused_request(const uint8_t *b, size_t n, size_t *out_n) {
+    uint8_t cod[4];
+    size_t size = 0, p;
+    if (n < 0x30 || memcmp(b + 4, "vtpv", 4) || memcmp(b + 8, "+dec", 4) || !para_value(b, n, "cod", cod) ||
+        !is_refused(fourcc(cod)) || !(p = find_para(b, n, "para,cid=pls", &size)))
+        return NULL;
+    return with_para(b, n, p, size, CFSTR("com.apple.videotoolbox.videodecoder.henge.left-to-the-mac"), out_n);
 }
 
 /* The host's decoder list (the 'dec' value of its 'decs' answer) decides which codecs the guest decodes here, and an
@@ -685,6 +754,8 @@ static void deliver(HvVirtioVt *d, HvVvtJob *j, uint8_t *buf, size_t len, uint32
         uint8_t *replaced = host_names(buf, len, &rn);
         if (replaced) free(buf), buf = replaced, len = rn;
         replaced = replay_request(buf, len, &rn);
+        if (replaced) free(buf), buf = replaced, len = rn;
+        replaced = refused_request(buf, len, &rn);
         if (replaced) free(buf), buf = replaced, len = rn;
         if (d->log) log_bytes("to host", buf, len);
         dump_message("host", buf, len);
@@ -961,6 +1032,17 @@ HvVirtioVt *hv_virtio_vt_create(HvMachine *m, HvPcie *bus, HvPvgLite *pvg) {
         return NULL;
     }
     probe_decoders();
+    /* iPadOS 27 refused every start of its AV1 decoder (-12913 in builds 186 and 189, about 47 tries a second while
+       YouTube played), so on an iPad the Mac decodes AV1 itself and YouTube sends it another codec. HV_VT_REFUSE=
+       CODEC[,CODEC] or "none" sets the codecs left to the Mac (lab). */
+    const char *left = getenv("HV_VT_REFUSE");
+#if TARGET_OS_IPHONE
+    if (!left) left = "av01";
+#endif
+    if (left && strcmp(left, "none")) {
+        for (size_t i = 0; i + 4 <= strlen(left); i += 5) refuse(fourcc((const uint8_t *)left + i));
+        fprintf(stderr, "hengevm: video: left to the Mac's own decoders: %s\n", left);
+    }
     HvVirtioVt *d = calloc(1, sizeof *d);
     if (!d) return NULL;
     d->jobs = calloc(HV_VVT_JOBS, sizeof *d->jobs);
