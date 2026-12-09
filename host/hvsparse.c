@@ -35,9 +35,20 @@ static int all_zero(const uint8_t *p, size_t n) {
     return 1;
 }
 
+/* Packing and unpacking stream tens of gigabytes once, so they skip the host's cache (F_NOCACHE): on an iPad,
+   copying a Mac through iPadOS's cache would ask it for a fresh page per 16 KB and push out what other apps (and
+   Henge) keep in memory, as a macOS install did. Lab Mac SSD, 1.5 GB of data: packing ~1 s either way, unpacking
+   1.8 s against 1.1-1.25 s cached. HV_SPARSE_CACHE=1 copies through the cache. Where the file system refuses
+   F_NOCACHE the cache is used. */
+static int uncached(int fd) {
+    const char *c = getenv("HV_SPARSE_CACHE");
+    if (fd >= 0 && !(c && atoi(c))) (void)fcntl(fd, F_NOCACHE, 1);
+    return fd;
+}
+
 /* Check the opened files, since different paths can name the same disk image. */
 static int open_output(const char *path, const struct stat *input) {
-    int fd = open(path, O_WRONLY | O_CREAT, 0644);
+    int fd = uncached(open(path, O_WRONLY | O_CREAT, 0644));
     if (fd < 0) return -1;
     struct stat output;
     if (fstat(fd, &output) != 0 ||
@@ -50,7 +61,7 @@ static int open_output(const char *path, const struct stat *input) {
 }
 
 int hv_sparse_pack_progress(const char *src, const char *dst, void (*progress)(uint64_t, uint64_t, void *), void *opaque) {
-    int in = open(src, O_RDONLY), out = -1;
+    int in = uncached(open(src, O_RDONLY)), out = -1;
     struct stat st;
     uint8_t *buf = malloc(CHUNK);
     int rc = -1;
@@ -92,7 +103,7 @@ done:
 int hv_sparse_pack(const char *src, const char *dst) { return hv_sparse_pack_progress(src, dst, NULL, NULL); }
 
 int hv_sparse_unpack(const char *src, const char *dst, void (*progress)(uint64_t, uint64_t, void *), void *opaque) {
-    int in = open(src, O_RDONLY), out = -1;
+    int in = uncached(open(src, O_RDONLY)), out = -1;
     struct stat st;
     uint8_t *buf = malloc(CHUNK);
     int rc = -1;

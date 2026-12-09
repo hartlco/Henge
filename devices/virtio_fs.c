@@ -179,6 +179,7 @@ struct HvVfsTable {
     Handle **handles;        /* fh = index + 1 */
     uint64_t nhandles;
     int log;
+    int nocache; /* HV_FS_CACHE=0: files' reads and writes skip the host's cache (F_NOCACHE) */
     _Atomic uint64_t reqs, bytes_read, bytes_written, errors;
 };
 
@@ -537,12 +538,21 @@ static void handle_free(Handle *h) {
 }
 
 /* The handle's file, opened again by name if a restore left it closed. -errno on failure. */
+/* A file opened for the Mac's reads and writes. With HV_FS_CACHE=0 they skip the host's cache, as the Mac's own disk
+   does on an iPad (host/disk.c): the Mac keeps its own copy of what it reads and writes, and on an iPad already at its
+   memory limit a big copy through the shared folder would otherwise ask iPadOS for a fresh page per 16 KB. A file
+   system that refuses F_NOCACHE keeps its cache. */
+static int file_fd(struct HvVfsTable *t, int fd) {
+    if (fd >= 0 && t->nocache) (void)fcntl(fd, F_NOCACHE, 1);
+    return fd;
+}
+
 static int handle_fd(struct HvVfsTable *t, Handle *h) {
     if (h->fd >= 0) return h->fd;
     char path[PATH_MAX];
     int base, r = where(t, h->node, &base, path, sizeof path);
     if (r) return r;
-    int fd = openat(base, path, (h->flags & ~(O_CREAT | O_EXCL | O_TRUNC)) | O_NOFOLLOW_ANY | O_CLOEXEC);
+    int fd = file_fd(t, openat(base, path, (h->flags & ~(O_CREAT | O_EXCL | O_TRUNC)) | O_NOFOLLOW_ANY | O_CLOEXEC));
     int e = errno;
     close_base(t, base);
     if (fd < 0) return -e;
@@ -1017,6 +1027,7 @@ static void do_open(struct HvVfsTable *t, Req *r, int dir) {
         }
         if (h->fd < 0) h->fd = openat(base, path, f | O_NOFOLLOW_ANY | O_CLOEXEC);
         e = errno;
+        file_fd(t, h->fd);
         close_base(t, base);
         if (h->fd < 0) {
             free(h);
@@ -1052,6 +1063,7 @@ static void do_create(struct HvVfsTable *t, Req *r) {
         close_dir(t, dfd);
         return (void)(r->error = lerr(e));
     }
+    file_fd(t, fd);
     struct {
         EntryOut e;
         OpenOut o;
@@ -1655,6 +1667,7 @@ HvVirtioFs *hv_virtio_fs_create(HvMachine *m, struct HvPcie *bus, const char *fo
     t->root = root;
     t->root_dev = (uint64_t)st.st_dev;
     t->log = getenv("HV_FS_LOG") && atoi(getenv("HV_FS_LOG"));
+    t->nocache = getenv("HV_FS_CACHE") && !atoi(getenv("HV_FS_CACHE"));
     t->next_id = ROOT_ID;
     n->id = ROOT_ID, n->nlookup = 1, n->dev = (uint64_t)st.st_dev, n->ino = st.st_ino;
     node_put(t, n);
@@ -1678,7 +1691,7 @@ HvVirtioFs *hv_virtio_fs_create(HvMachine *m, struct HvPcie *bus, const char *fo
         return NULL;
     }
     hv_pcie_attach(bus, &v->pci);
-    fprintf(stderr, "virtio-fs: sharing %s as '%s'\n", folder, tagbuf);
+    fprintf(stderr, "virtio-fs: sharing %s as '%s'%s\n", folder, tagbuf, t->nocache ? " (reads and writes skip the host's cache)" : "");
     return f;
 }
 

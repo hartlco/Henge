@@ -22,6 +22,10 @@ enum EngineTuning {
         // iPadOS ran out and killed Henge (2026-12-09 log). Straight writes also make the Mac wait for the storage
         // itself, so it slows down instead of piling its writes up in the iPad's memory. 1 = cached, as before.
         "HV_WRITE_CACHE": "0",
+        // The shared folder's reads and writes skip iPadOS's file cache too (devices/virtio_fs.c): the Mac keeps its own
+        // copy of what it reads there (lab: a second read of 1 GB sent nothing to the host), so a host copy only takes
+        // iPadOS's memory. Lab: 1 GB written in 1.85 s vs 1.59 s cached, read in 2.6 s either way. 1 = cached.
+        "HV_FS_CACHE": "0",
         // An iPad measured 11% more frames with grouped accesses (one TLB check for several on one register, issue #164).
         "HV_GROUPS": "1",
         "HV_STATS": "10",      // seconds between engine stats lines in the log; 0 = off
