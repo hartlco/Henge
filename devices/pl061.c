@@ -1,5 +1,6 @@
 #include "pl061.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 
 /* Register behaviour from QEMU's hw/gpio/pl061.c (Arm PrimeCell PL061). */
@@ -21,9 +22,7 @@ static void update(HvPl061 *g) {
     hv_gicv3_set_irq(g->gic, g->intid, (g->istate & g->im) != 0);
 }
 
-static uint64_t pl061_read(void *opaque, uint64_t off, unsigned size) {
-    (void)size;
-    HvPl061 *g = opaque;
+static uint64_t read_locked(HvPl061 *g, uint64_t off) {
     if (off < 0x400) return g->data & (off >> 2); /* address bits 9..2 mask the data */
     switch (off) {
     case 0x400: return g->dir;
@@ -40,9 +39,16 @@ static uint64_t pl061_read(void *opaque, uint64_t off, unsigned size) {
     }
 }
 
-static void pl061_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
+static uint64_t pl061_read(void *opaque, uint64_t off, unsigned size) {
     (void)size;
     HvPl061 *g = opaque;
+    pthread_mutex_lock(&g->mu);
+    uint64_t v = read_locked(g, off);
+    pthread_mutex_unlock(&g->mu);
+    return v;
+}
+
+static void write_locked(HvPl061 *g, uint64_t off, uint64_t v) {
     if (off < 0x400) {
         uint8_t mask = (uint8_t)((off >> 2) & g->dir);
         g->data = (uint8_t)((g->data & ~mask) | (v & mask));
@@ -62,16 +68,34 @@ static void pl061_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     update(g);
 }
 
+static void pl061_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
+    (void)size;
+    HvPl061 *g = opaque;
+    pthread_mutex_lock(&g->mu);
+    write_locked(g, off, v);
+    pthread_mutex_unlock(&g->mu);
+}
+
 void hv_pl061_set_input(HvPl061 *g, int pin, int level) {
+    pthread_mutex_lock(&g->mu);
     if (level) g->input |= (uint8_t)(1u << pin);
     else g->input &= (uint8_t)~(1u << pin);
     update(g);
+    pthread_mutex_unlock(&g->mu);
+}
+
+void hv_pl061_describe(HvPl061 *g, char *out, size_t n) {
+    pthread_mutex_lock(&g->mu);
+    snprintf(out, n, "direction %02x, level-sensed %02x, both edges %02x, event %02x, interrupt mask %02x, pending %02x, levels %02x",
+             g->dir, g->isense, g->ibe, g->iev, g->im, g->istate, g->data);
+    pthread_mutex_unlock(&g->mu);
 }
 
 HvPl061 *hv_pl061_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid) {
     HvPl061 *g = calloc(1, sizeof *g);
     g->gic = gic;
     g->intid = intid;
+    pthread_mutex_init(&g->mu, NULL);
     hv_machine_add_mmio(m, pa, 0x1000, g, pl061_read, pl061_write, "pl061");
     return g;
 }

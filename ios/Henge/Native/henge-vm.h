@@ -55,6 +55,8 @@ enum HengeVmOutcome {
 };
 int henge_vm_exit_outcome(void);
 void henge_vm_stop(void);
+/* The Mac's power button, pressed briefly: macOS asks whether to shut down, restart or sleep. Blocks 0.1 s. */
+void henge_vm_power_button(void);
 /* Testing: sets a translation knob (core/machine.h) in the running machine; nonzero if it exists. */
 int henge_vm_knob(const char *name, int value);
 /* The memory balloon (only with HV_BALLOON set before boot): asks the guest to hand over target_mb (when >= 0)

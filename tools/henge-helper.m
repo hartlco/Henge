@@ -1,7 +1,7 @@
 // Henge Helper: the menu bar app inside macOS on a Henge virtual Mac. It shows the iPad's temperature (the Mac shows
 // the iPad's battery as its own) and what the emulation is doing, keeps the clipboard in step with the device (text, rich text, links and images), keeps
-// the shared folder mounted, turns Henge's macOS tweaks on and off, and asks Henge to pause the Mac (on request, or
-// offered when the iPad runs hot). It talks to host/share.c at 10.0.2.4, which only exists inside Henge, and updates
+// the shared folder mounted, turns Henge's macOS tweaks on and off, asks Henge to pause the Mac (on request, or
+// offered when the iPad runs hot), and shuts macOS down when the iPad's Shut Down asks. It talks to host/share.c at 10.0.2.4, which only exists inside Henge, and updates
 // itself when the Henge app brings a newer version. Installed by "curl -s http://10.0.2.4/.henge/install | sh".
 #import <AppKit/AppKit.h>
 #include <arpa/inet.h>
@@ -107,6 +107,26 @@ static NSString *sizeText(NSInteger mb) {
     return mb >= 1024 ? [NSString stringWithFormat:@"%.1f GB", mb / 1024.0] : [NSString stringWithFormat:@"%ld MB", (long)mb];
 }
 
+// ---- shutting down ----
+
+/* Shut Down on the iPad: macOS shuts down as from its Apple menu, without asking first. Apps quit as usual, so one with
+   unsaved changes still asks, and one can stop it. loginwindow's own event (Apple QA1134), which takes no permission. */
+static void shutDown(void) {
+    ProcessSerialNumber loginwindow = {0, 1}; /* kSystemProcess */
+    AEAddressDesc target;
+    AppleEvent event, reply = {typeNull, NULL};
+    OSStatus err = AECreateDesc(typeProcessSerialNumber, &loginwindow, sizeof loginwindow, &target);
+    if (!err) {
+        err = AECreateAppleEvent(kCoreEventClass, kAEShutDown, &target, kAutoGenerateReturnID, kAnyTransactionID, &event);
+        AEDisposeDesc(&target);
+    }
+    if (!err) {
+        err = AESendMessage(&event, &reply, kAENoReply, kAEDefaultTimeout);
+        AEDisposeDesc(&event);
+    }
+    NSLog(@"Henge asked to shut down: %d", (int)err);
+}
+
 // ---- the app ----
 
 @interface Helper : NSObject <NSApplicationDelegate, NSMenuDelegate>
@@ -153,6 +173,7 @@ static NSString *const QuietOfferedKey = @"QuietMacOffered";
 
 - (void)followStatus {
     unsigned long seq = 0;
+    NSString *shutDownDone = nil; /* the iPad's request, once acted on */
     for (;;) {
         int status = 0;
         unsigned long now = seq;
@@ -163,6 +184,12 @@ static NSString *const QuietOfferedKey = @"QuietMacOffered";
         }
         seq = now;
         NSDictionary *json = status == 200 ? [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL] : nil;
+        // Here, not on the main queue, which an open alert holds up. Shown while the iPad waits for the Mac to end.
+        NSString *shut = [json isKindOfClass:NSDictionary.class] ? json[@"shutDown"] : nil;
+        if ([shut isKindOfClass:NSString.class] && shut.length && ![shut isEqual:shutDownDone]) {
+            shutDownDone = shut;
+            shutDown();
+        }
         if (![json isKindOfClass:NSDictionary.class]) { // no change in 25 s: Henge is there all the same
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (self.status) self.statusAt = [NSDate date];

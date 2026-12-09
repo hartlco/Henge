@@ -546,7 +546,7 @@ static void both_hook(HvCpu *c) {
 }
 
 /* Debugging: HV_INPUT_FILE=path follows a file of lines, for driving a running guest:
-   "click x y", "move x y", "rel dx dy" (as the iPad), "rawrel dx dy", "vclick", "scroll dx dy", "steps dx dy n", "fingers dx dy n", "abs x y" (1/10000ths), "key code" (Linux), "hidkey usage", "hiddown usage", "hidup usage", "shiftkey code", "type words", "wait seconds". */
+   "click x y", "move x y", "rel dx dy" (as the iPad), "rawrel dx dy", "vclick", "scroll dx dy", "steps dx dy n", "fingers dx dy n", "abs x y" (1/10000ths), "key code" (Linux), "hidkey usage", "hiddown usage", "hidup usage", "shiftkey code", "type words", "wait seconds", "power ms" (the power button, held ms). */
 static void *input_thread(void *unused) {
     (void)unused;
     FILE *f = fopen(getenv("HV_INPUT_FILE"), "a+");
@@ -779,6 +779,7 @@ static void *input_thread(void *unused) {
             key_event(125, 0);
         }
         else if (sscanf(line, "wait %d", &x) == 1) sleep((unsigned)x);
+        else if (sscanf(line, "power %d", &x) == 1) hv_vm_power_button(x); /* the power button, held x ms */
         else if (!strncmp(line, "type ", 5)) type_text(line + 5);
         else if (!strncmp(line, "prof ", 5)) prof_dump(line + 5);
         else if (!strncmp(line, "balloon ", 8)) { /* MB the guest should hand back (HV_BALLOON set at boot) */

@@ -68,6 +68,15 @@ enum Sharing {
     /// battery; any input from here turns it on again.
     static let macDisplayChanged = Notification.Name("henge.sharing.macDisplayChanged")
     @MainActor static var controlsHidden = false /* as the session shows them, for the helper's menu */
+    /// Shut Down asked Henge Helper to shut macOS down: a new value each time, kept while the session waits for the Mac
+    /// to end (the helper acts on each value once).
+    @MainActor static var shutDownRequest: String?
+
+    /// Henge Helper can shut macOS down: it runs, and is this Henge's own version (an older one updates itself first).
+    @MainActor static var helperCanShutDown: Bool {
+        guard let running = helperVersion else { return false }
+        return running == bundledHelperVersion
+    }
 
     @MainActor private static func requestControls(hidden: Bool) {
         NotificationCenter.default.post(name: controlsRequest, object: nil, userInfo: ["hidden": hidden])
@@ -186,6 +195,7 @@ enum Sharing {
         status["busy"] = (busy * 10).rounded() / 10
         status["controls"] = controlsHidden ? "hidden" : "shown"
         status["autoHide"] = UserDefaults.standard.bool(forKey: autoHideKey)
+        if let shutDownRequest { status["shutDown"] = shutDownRequest }
         guard let data = try? JSONSerialization.data(withJSONObject: status, options: [.sortedKeys]) else { return "{}" }
         return String(decoding: data, as: UTF8.self)
     }

@@ -332,6 +332,12 @@ void henge_vm_stop(void) {
     pthread_rwlock_unlock(&api_lock);
 }
 
+void henge_vm_power_button(void) {
+    if (!lock_running()) return;
+    hv_vm_power_button(100); /* the running lock held meanwhile: the Mac is not released under the press */
+    pthread_rwlock_unlock(&api_lock);
+}
+
 long henge_vm_balloon(long target_mb) {
     if (!lock_running()) return -1;
     HvVmapple *b = hv_vm_board();
