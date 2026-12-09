@@ -16,6 +16,12 @@ enum EngineTuning {
         "HV_HZ": "60",         // the refresh rate macOS is told its display has
         "HV_WFI_SPIN": "0",    // microseconds an idle CPU watches for work before sleeping
         "HV_FLUSH": "2",       // disk flush: F_BARRIERFSYNC, ordered but without a full fsync
+        // The Mac's disk writes go straight to storage, not through iPadOS's file cache (host/disk.c). An 8 GB Mac
+        // already keeps iPadOS at its memory limit, and a cached write needs a fresh page of the iPad's memory for
+        // every 16 KB: an unarchive writing ~120 MB/s added ~7,000 page requests a second to the guest's own, until
+        // iPadOS ran out and killed Henge (2026-12-09 log). Straight writes also make the Mac wait for the storage
+        // itself, so it slows down instead of piling its writes up in the iPad's memory. 1 = cached, as before.
+        "HV_WRITE_CACHE": "0",
         // An iPad measured 11% more frames with grouped accesses (one TLB check for several on one register, issue #164).
         "HV_GROUPS": "1",
         "HV_STATS": "10",      // seconds between engine stats lines in the log; 0 = off

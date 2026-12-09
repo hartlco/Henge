@@ -29,9 +29,10 @@ int hv_disk_open(HvDisk *d, const char *path, uint64_t offset, int readonly) {
     d->size = (uint64_t)st.st_size - offset;
     d->readonly = readonly;
     /* HV_WRITE_CACHE=0: writes skip the host's cache (F_NOCACHE), so a long run of them cannot pile up
-       gigabytes of dirty pages; reads stay cached, and the kernel keeps the two coherent. Off by default:
+       gigabytes of dirty pages; reads stay cached, and the kernel keeps the two coherent. Off by default here:
        on the Mac bench big writes took 2-3x as long that way (2 GB + sync 4-6 s -> 9-17 s) and everyday
-       work was no faster. The phone's installer turns it on for the restore, which writes ~15 GB at once. */
+       work was no faster. The phone's installer turns it on for the restore, which writes ~15 GB at once, and
+       the iPad app for every Mac (ios/Henge/EngineTuning.swift): an unarchive there ran iPadOS out of memory. */
     const char *wc = getenv("HV_WRITE_CACHE");
     if (!readonly && wc && !atoi(wc)) {
         d->wfd = open(path, O_RDWR);
