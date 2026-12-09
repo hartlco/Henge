@@ -5,8 +5,8 @@ import UIKit
 /// Screen's Pause Mac action), which saves the Mac and closes it, and Instant Resume (Settings), which saves the running
 /// Mac whenever Henge leaves the foreground and lets it run on if Henge comes straight back. Starting a Mac with a save
 /// picks it up in a few seconds, whichever made it. The engine keeps a saved Mac only for its disk exactly as it was
-/// (host/snapshot.c) and uses a file once; this side decides when to save, and says which build and settings a file
-/// belongs to.
+/// and for the same virtual hardware (host/snapshot.c), so it survives an update of Henge that leaves the hardware as it
+/// was, and uses a file once; this side decides when to save, and says which Mac and settings a file belongs to.
 enum InstantResume {
     static let key = "henge.instantResume"
     static var enabled: Bool { UserDefaults.standard.bool(forKey: key) }
@@ -16,16 +16,22 @@ enum InstantResume {
 
     static func file(for mac: VirtualMac) -> URL { mac.directory.appendingPathComponent("resume.hsnap") }
 
-    /// What a saved Mac is for: this build of Henge (a restored machine must meet the code that saved it), the Mac,
-    /// and what it was started with. The engine adds the disk's own identity.
+    /// What a saved Mac is for: the Mac and what it was started with. Not the build of Henge: the engine checks that
+    /// a later build gives the Mac the same hardware (host/snapshot.c), and adds the disk's own identity.
     private static func ident(for mac: VirtualMac, ramMB: UInt64, cpus: Int, sound: Bool) -> String {
-        let info = Bundle.main.infoDictionary ?? [:]
-        let version = info["CFBundleShortVersionString"] as? String ?? "?"
-        let build = info["CFBundleVersion"] as? String ?? "?"
-        let commit = info["HengeBuildCommit"] as? String ?? "unstamped"
-        let stamp = info["HengeBuildDate"] as? String ?? "?"
-        return "Henge \(version) (\(build)) \(commit) \(stamp) mac \(mac.id.uuidString) ram \(ramMB) cpus \(cpus) "
+        "Henge mac \(mac.id.uuidString) ram \(ramMB) cpus \(cpus) "
             + "screen \(mac.screen.width)x\(mac.screen.height) retina \(mac.isRetina)" + (sound ? "" : " sound off")
+    }
+
+    /// Why a saved Mac that is there does not fit this start: its memory size or other settings, or a build of Henge
+    /// that gives the Mac other hardware.
+    static func misfit(for mac: VirtualMac, ramMB: UInt64, cpus: Int, preferredSound: Bool) -> String {
+        let id = ident(for: mac, ramMB: ramMB, cpus: cpus, sound: preferredSound)
+        switch henge_vm_saved_ok(file(for: mac).path, id, nil, nil) {
+        case -3: return "This version of Henge gives the Mac different hardware."
+        case -2: return "It was saved with another memory size or other settings."
+        default: return "The save is incomplete."
+        }
     }
 
     /// A saved Mac resumes with its original hardware: its CPUs and sound card as they were, even if the next boot

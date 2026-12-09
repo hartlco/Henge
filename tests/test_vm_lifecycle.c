@@ -222,6 +222,48 @@ int main(void) {
         check("a changed disk refuses the saved Mac", rc != 0 && strstr(error, "disk has changed") != NULL);
         check("refused, it can start from cold", henge_vm_state() == 0 && henge_vm_can_start());
         unlink(snap);
+        /* A later build whose device no longer offers what the Mac's driver agreed to (here the network device's send
+           checksums, F_CSUM, turned off) refuses the saved Mac; one that offers the same resumes it. */
+        rc = henge_vm_boot(rom, disk, aux, 1, 0, 64, 2, error, sizeof error);
+        check("feature test boots with a network device", rc == 0 && hv_vm_board()->net != NULL);
+        if (hv_vm_board()->net) hv_vm_board()->net->vio.driver_features |= 1; /* as if the driver took F_CSUM */
+        usleep(30000);
+        rc = henge_vm_suspend(snap, "test", error, sizeof error);
+        henge_vm_stop();
+        check("save with the network device's checksums agreed", rc == 0);
+        check("another ident is told apart", henge_vm_saved_ok(snap, "other", NULL, NULL) == -2);
+        setenv("HV_NET_NO_OFFLOAD", "1", 1);
+        rc = henge_vm_resume(rom, disk, aux, 1, 0, 64, 2, snap, "test", error, sizeof error);
+        unsetenv("HV_NET_NO_OFFLOAD");
+        if (rc) fprintf(stderr, "(expected) resume: %s\n", error);
+        check("a device that dropped a feature the driver uses refuses the saved Mac",
+              rc != 0 && strstr(error, "changed the Mac's network device") != NULL);
+        check("refused for its hardware, it can start from cold", henge_vm_state() == 0 && henge_vm_can_start());
+        rc = henge_vm_boot(rom, disk, aux, 1, 0, 64, 2, error, sizeof error);
+        if (hv_vm_board()->net) hv_vm_board()->net->vio.driver_features |= 1;
+        usleep(30000);
+        rc |= henge_vm_suspend(snap, "test", error, sizeof error);
+        henge_vm_stop();
+        rc |= henge_vm_resume(rom, disk, aux, 1, 0, 64, 2, snap, "test", error, sizeof error);
+        if (rc) fprintf(stderr, "resume: %s\n", error);
+        check("the same features resume", rc == 0 && henge_vm_state() == 1);
+        henge_vm_stop();
+        for (int n = 0; n < 3000 && henge_vm_state() != 2; n++) usleep(1000);
+        unlink(snap);
+        /* A device there now but not when it was saved (the lab's battery): refused, and said so. */
+        rc = henge_vm_boot(rom, disk, aux, 1, 0, 64, 2, error, sizeof error);
+        check("battery test boots without a battery", rc == 0 && hv_vm_board()->power == NULL);
+        usleep(30000);
+        rc = henge_vm_suspend(snap, "test", error, sizeof error);
+        henge_vm_stop();
+        setenv("HV_BATTERY", "80", 1);
+        rc |= henge_vm_resume(rom, disk, aux, 1, 0, 64, 2, snap, "test", error, sizeof error);
+        unsetenv("HV_BATTERY");
+        if (rc) fprintf(stderr, "(expected) resume: %s\n", error);
+        check("a device there only now refuses the saved Mac",
+              rc != 0 && strstr(error, "saved without the battery device it has now") != NULL);
+        check("refused for a device, it can start from cold", henge_vm_state() == 0 && henge_vm_can_start());
+        unlink(snap);
     }
     hv_vm_destroy();
     atomic_store(&reader_done, 1);

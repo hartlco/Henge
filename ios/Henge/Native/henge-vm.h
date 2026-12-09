@@ -26,8 +26,9 @@ int henge_make_aux(const char *path);
    stays paused (state 4) until henge_vm_continue runs it on, or henge_vm_stop ends it. 0 if saved; -1 with a
    reason if not (the Mac then still runs, unless it stopped by itself meanwhile). henge_vm_resume is henge_vm_boot
    from a saved Mac: the same settings, and the disk exactly as it was saved, or it fails and nothing runs. ident is
-   what the file is valid for (the app's build, the Mac, its disk). henge_vm_saved_ok: 0 if path is a whole saved
-   Mac for ident, and its size and save time. */
+   what the file is valid for (the Mac and its settings; the engine adds its disk and its virtual hardware, so a later
+   build with the same hardware resumes it). henge_vm_saved_ok: 0 if path is a whole saved Mac for ident, and its size
+   and save time; -2 if it is for another ident, -3 if it needs other hardware, -1 if there is none whole. */
 int henge_vm_suspend(const char *path, const char *ident, char *err, size_t errlen);
 /* The two halves of henge_vm_suspend. Pausing needs the GPU (what only it holds goes back into the Mac's memory), which
    iOS refuses an app in the background: pause when Henge stops being active, save once it is in the background. */

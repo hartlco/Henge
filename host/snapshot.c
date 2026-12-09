@@ -33,6 +33,12 @@
 
 #define SNAP_MAGIC "HENGESN1"
 #define SNAP_VERSION 1
+/* The Mac's hardware as a running macOS knows it. A saved Mac resumes in any later build of Henge whose hardware is the
+   same: fingerprint() checks the layouts it saves by itself, and load_virtio that each device still does everything
+   its driver agreed to. Bump this when a build changes what saved state means, or what a device does in a way the
+   running Mac would notice, without changing either (a register that now means something else, a reordered field of
+   the same size, a device tree property the Mac read at startup). Saved Macs then start from cold once. */
+#define SNAP_MACHINE 1
 #define PAGE 0x4000ull
 #define CHUNK_PAGES 256u
 #define CHUNK_BYTES ((uint64_t)CHUNK_PAGES * PAGE)
@@ -99,10 +105,11 @@ static int fail(char *err, size_t n, const char *fmt, ...) {
     return -1;
 }
 
-/* The layouts this build saves: a file from a build where any of them differs is refused. */
+/* The hardware and the layouts this build saves: a file from a build where any of them differs is refused. */
 static uint64_t fingerprint(void) {
     uint64_t f = 0xcbf29ce484222325ull ^ SNAP_VERSION;
 #define MIX(v) (f = (f ^ (uint64_t)(v)) * 0x100000001b3ull)
+    MIX(SNAP_MACHINE);
     MIX(sizeof(HvCpu)), MIX(sizeof(CpuState)), MIX(sizeof(HvGic)), MIX(sizeof(HvGicCpu)), MIX(offsetof(HvGic, ctlr));
     MIX(sizeof(HvXhci)), MIX(offsetof(HvXhci, usbcmd)), MIX(offsetof(HvXhci, mu)), MIX(offsetof(HvXhci, reports));
     MIX(sizeof(HvVirtio)), MIX(sizeof(HvVirtq)), MIX(sizeof(HvVirtioSnd)), MIX(sizeof(HvVirtioInput));
@@ -159,6 +166,8 @@ typedef struct R {
     int fd, err;
     uint8_t *buf;
     size_t pos, len, cap;
+    const char *why; /* the Mac's hardware differs: which device, for the message */
+    int there;       /* ... because it is there on one side only: 1 saved with it, 2 saved without it */
 } R;
 
 static int r_raw(R *r, void *d, uint64_t len) {
@@ -514,8 +523,21 @@ static void save_virtio(W *w, uint32_t tag, const HvVirtio *v) {
     w_section(w, tag, RANGE(v, features, config_len));
 }
 
+static const char *device_name(uint32_t tag);
+
+/* The device as the saved Mac left it. Its driver goes on with the features it agreed to, so this build's device has
+   to offer all of them still (a newer Henge that dropped one, or a setting that turns one off, starts from cold). */
 static int load_virtio(R *r, uint32_t tag, HvVirtio *v) {
-    return load_pci(r, tag, &v->pci) || R_RANGE(r, tag, v, features, config_len) ? -1 : 0;
+    uint64_t offered = v->features;
+    if (load_pci(r, tag, &v->pci) || R_RANGE(r, tag, v, features, config_len)) return -1;
+    uint64_t missing = v->driver_features & ~offered;
+    if (missing) {
+        fprintf(stderr, "hengevm: snapshot: the %s device no longer offers features %#llx the Mac's driver uses\n",
+                device_name(tag), (unsigned long long)missing);
+        r->why = device_name(tag);
+        return r->err = EINVAL, -1;
+    }
+    return 0;
 }
 
 #define VBLK TAG('V', 'B', 'L', 'K')
@@ -527,6 +549,20 @@ static int load_virtio(R *r, uint32_t tag, HvVirtio *v) {
 #define VVFS TAG('V', 'V', 'F', 'S')
 #define VPWR TAG('V', 'P', 'W', 'R')
 #define XHCI TAG('X', 'H', 'C', 'I')
+
+static const char *device_name(uint32_t tag) {
+    switch (tag) {
+    case VBLK: return "disk";
+    case VNET: return "network";
+    case VSND: return "sound";
+    case VBAL: return "memory balloon";
+    case VINP: return "keyboard and mouse";
+    case VVTB: return "video";
+    case VVFS: return "shared folder";
+    case VPWR: return "battery";
+    default: return "hardware";
+    }
+}
 
 static void save_devices(W *w, HvVmapple *b) {
     w_section(w, TAG('B', 'O', 'R', 'D'), b->avp_rtc, sizeof b->avp_rtc);
@@ -638,11 +674,11 @@ static int load_devices(R *r, HvVmapple *b, void **display, uint64_t *display_le
     }
     uint8_t vt = 0;
     if (r_section(r, VVTB, &vt, 1)) return -1;
-    if (vt != (b->vt != NULL)) return r->err = EINVAL, -1;
+    if (vt != (b->vt != NULL)) return r->why = device_name(VVTB), r->there = vt ? 1 : 2, r->err = EINVAL, -1;
     if (b->vt && load_virtio(r, VVTB, &b->vt->vio)) return -1;
     uint8_t fs = 0;
     if (r_section(r, VVFS, &fs, 1)) return -1;
-    if (fs != (b->fs != NULL)) return r->err = EINVAL, -1;
+    if (fs != (b->fs != NULL)) return r->why = device_name(VVFS), r->there = fs ? 1 : 2, r->err = EINVAL, -1;
     if (b->fs) {
         void *fb = NULL;
         uint64_t fn;
@@ -654,7 +690,7 @@ static int load_devices(R *r, HvVmapple *b, void **display, uint64_t *display_le
     }
     uint8_t power = 0;
     if (r_section(r, VPWR, &power, 1)) return -1;
-    if (power != (b->power != NULL)) return r->err = EINVAL, -1;
+    if (power != (b->power != NULL)) return r->why = device_name(VPWR), r->there = power ? 1 : 2, r->err = EINVAL, -1;
     if (b->power && load_virtio(r, VPWR, &b->power->vio)) return -1;
     if (b->balloon && (load_virtio(r, VBAL, &b->balloon->vio) || R_RANGE(r, VBAL, b->balloon, target, told_pattern) ||
                        R_RANGE(r, VBAL, &b->balloon->vio, msix_n, msix_pba))) return -1;
@@ -762,9 +798,8 @@ static int read_header(int fd, SnapHeader *h, const char *ident, uint64_t *bytes
     struct stat st;
     Trailer t;
     if (fstat(fd, &st) != 0 || (uint64_t)st.st_size < sizeof *h + sizeof t) return -1;
-    if (pread(fd, h, sizeof *h, 0) != (ssize_t)sizeof *h || memcmp(h->magic, SNAP_MAGIC, 8) || h->version != SNAP_VERSION ||
-        h->header_bytes != sizeof *h || h->fingerprint != fingerprint())
-        return -1;
+    if (pread(fd, h, sizeof *h, 0) != (ssize_t)sizeof *h || memcmp(h->magic, SNAP_MAGIC, 8)) return -1;
+    if (h->version != SNAP_VERSION || h->header_bytes != sizeof *h || h->fingerprint != fingerprint()) return -3;
     h->ident[sizeof h->ident - 1] = 0;
     if (strcmp(h->ident, ident ? ident : "")) return -2;
     if (pread(fd, &t, sizeof t, st.st_size - (off_t)sizeof t) != (ssize_t)sizeof t || t.tag != TAG('E', 'N', 'D', ' ') ||
@@ -798,7 +833,8 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
     int hr = read_header(fd, &h, ident, NULL);
     if (hr) {
         close(fd);
-        return fail(err, errlen, hr == -2 ? "The saved Mac is from another build of Henge or another disk." : "The saved Mac is incomplete or damaged.");
+        return fail(err, errlen, hr == -2 ? "The saved Mac was saved with other settings." :
+                                 hr == -3 ? "This version of Henge gives the Mac different hardware." : "The saved Mac is incomplete or damaged.");
     }
     char disk_now[256];
     h.disk[sizeof h.disk - 1] = 0;
@@ -833,6 +869,9 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
     close(fd);
     if (!bad && b->pvg && display_len) hv_pvg_lite_set_display_state(b->pvg, display, (size_t)display_len);
     free(display);
+    if (bad && r.there == 1) return fail(err, errlen, "The Mac was saved with a %s device it does not have now.", r.why);
+    if (bad && r.there == 2) return fail(err, errlen, "The Mac was saved without the %s device it has now.", r.why);
+    if (bad && r.why) return fail(err, errlen, "This version of Henge changed the Mac's %s device.", r.why);
     if (bad) return fail(err, errlen, "The saved Mac could not be read (%s).", strerror(r.err ? r.err : EINVAL));
     /* The guest's clock goes on as far as the wall clock went since it stopped (see hv_vm_resume_counter). */
     m->cntvoff = hv_counter() - hv_vm_resume_counter(h.guest_counter, h.paused_wall_ns);

@@ -766,8 +766,8 @@ struct SessionView: View {
                     buffer = [CChar](repeating: 0, count: 256)
                 }
             } else {
-                notResumed = "It was saved by another version of Henge, or with another memory size."
-                HengeLog.log("resume", "the saved Mac is not for this build or memory size (\(ram) MB); starting it from cold")
+                notResumed = InstantResume.misfit(for: mac, ramMB: ram, cpus: cpus, preferredSound: preferredSound)
+                HengeLog.log("resume", "the saved Mac does not fit (\(notResumed!) \(ram) MB, \(cpus) CPUs); starting it from cold")
             }
         }
         InstantResume.discard(for: mac) /* used or out of date: the disk moves on from here */
