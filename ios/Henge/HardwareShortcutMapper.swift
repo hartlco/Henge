@@ -1,7 +1,24 @@
 import Foundation
 
-/// Sends Command in place of Control for selected shortcuts on a physical keyboard.
+/// Sends Command in place of Control (or Option, by choice) for selected shortcuts on a physical keyboard.
 struct HardwareShortcutMapper {
+    /// The key held for these shortcuts in place of Command.
+    enum Modifier: String, CaseIterable {
+        case control, option
+
+        static let defaultsKey = "henge.keyboard.shortcutModifier"
+
+        /// The choice in Settings; Control unless Option was picked.
+        static func chosen(in defaults: UserDefaults = .standard) -> Modifier {
+            defaults.string(forKey: defaultsKey).flatMap(Modifier.init(rawValue:)) ?? .control
+        }
+
+        var name: String { self == .control ? "Control" : "Option" }
+
+        /// Its left and right keys.
+        var keys: [UInt8] { self == .control ? [0xe0, 0xe4] : [0xe2, 0xe6] }
+    }
+
     enum Shortcut: UInt8 {
         case appSwitcher = 0x2b
         case quit = 0x14
@@ -31,20 +48,20 @@ struct HardwareShortcutMapper {
         let down: Bool
     }
 
-    private static let leftControl: UInt8 = 0xe0
-    private static let rightControl: UInt8 = 0xe4
     private static let leftCommand: UInt8 = 0xe3
     private static let rightCommand: UInt8 = 0xe7
+    /// Control and Option, left and right.
+    private static let controlAndOption: Set<UInt8> = [0xe0, 0xe4, 0xe2, 0xe6]
 
     private var activeShortcut: Shortcut?
+    /// The key the active shortcut was started with: a change in Settings mid-chord waits for the next one.
+    private var activeModifier = Modifier.control
     private var physical: Set<UInt8> = []
     private var guest: Set<UInt8> = []
 
     var hasHeldKey: Bool { physical.contains { $0 < 0xe0 } }
 
-    private var controlHeld: Bool {
-        physical.contains(Self.leftControl) || physical.contains(Self.rightControl)
-    }
+    private func held(_ modifier: Modifier) -> Bool { modifier.keys.contains { physical.contains($0) } }
 
     private mutating func send(_ usage: UInt8, _ down: Bool, into events: inout [KeyEvent]) {
         let changed = down ? guest.insert(usage).inserted : guest.remove(usage) != nil
@@ -54,37 +71,36 @@ struct HardwareShortcutMapper {
     private mutating func endMapping(into events: inout [KeyEvent]) {
         activeShortcut = nil
         if !physical.contains(Self.leftCommand) { send(Self.leftCommand, false, into: &events) }
-        for control in [Self.leftControl, Self.rightControl] where physical.contains(control) {
-            send(control, true, into: &events)
+        for key in activeModifier.keys where physical.contains(key) {
+            send(key, true, into: &events)
         }
     }
 
-    mutating func event(_ usage: UInt8, down: Bool, enabled: (Shortcut) -> Bool) -> [KeyEvent] {
+    /// `modifier` is the key that stands in for Command (Settings, Keyboard); it is read when a shortcut starts.
+    mutating func event(_ usage: UInt8, down: Bool, modifier: Modifier = .control, enabled: (Shortcut) -> Bool) -> [KeyEvent] {
         var events: [KeyEvent] = []
         let changed = down ? physical.insert(usage).inserted : physical.remove(usage) != nil
         guard changed else { return events }
 
-        if usage == Self.leftControl || usage == Self.rightControl {
-            if activeShortcut != nil {
-                if !controlHeld { endMapping(into: &events) }
-            } else {
-                send(usage, down, into: &events)
-            }
+        if activeShortcut != nil, activeModifier.keys.contains(usage) {
+            if !held(activeModifier) { endMapping(into: &events) }
             return events
         }
 
-        // Let the next key see Control again, even if the shortcut key is still down.
+        // Let the next key see Control (or Option) again, even if the shortcut key is still down.
         if down, let activeShortcut, usage < 0xe0, usage != activeShortcut.rawValue {
             endMapping(into: &events)
         }
 
-        let noCommandOrOption = physical.isDisjoint(with: [Self.leftCommand, Self.rightCommand, 0xe2, 0xe6])
+        // Only the chosen key: not with Command, nor with the other of Control and Option.
+        let noOtherModifier = physical.isDisjoint(with: controlAndOptionAndCommand(besides: modifier))
         let noOtherKey = !physical.contains { $0 < 0xe0 && $0 != usage }
         let noShift = physical.isDisjoint(with: [0xe1, 0xe5])
-        if down, activeShortcut == nil, controlHeld, noCommandOrOption, noOtherKey,
+        if down, activeShortcut == nil, held(modifier), noOtherModifier, noOtherKey,
            let shortcut = Shortcut(rawValue: usage), shortcut == .appSwitcher || noShift, enabled(shortcut) {
-            for control in [Self.leftControl, Self.rightControl] { send(control, false, into: &events) }
+            for key in modifier.keys { send(key, false, into: &events) }
             activeShortcut = shortcut
+            activeModifier = modifier
             send(Self.leftCommand, true, into: &events)
         }
 
@@ -97,6 +113,10 @@ struct HardwareShortcutMapper {
             endMapping(into: &events)
         }
         return events
+    }
+
+    private func controlAndOptionAndCommand(besides modifier: Modifier) -> Set<UInt8> {
+        Self.controlAndOption.subtracting(modifier.keys).union([Self.leftCommand, Self.rightCommand])
     }
 
     mutating func releaseAll() -> [KeyEvent] {

@@ -102,13 +102,14 @@ enum HardwareKeys {
             return aCode < bCode
         }
         let defaults = UserDefaults.standard
+        let modifier = HardwareShortcutMapper.Modifier.chosen(in: defaults)
         for press in ordered {
             guard let raw = press.key?.keyCode.rawValue, raw >= 0x04, raw <= 0xe7 else {
                 rest.insert(press)
                 continue
             }
             let usage = UInt8(raw)
-            let events = mapper.event(usage, down: down) { shortcut in
+            let events = mapper.event(usage, down: down, modifier: modifier) { shortcut in
                 // The keys above the on-screen keyboard can already be holding a modifier in the Mac.
                 StickyKeys.shared.down.isEmpty && defaults.bool(forKey: shortcut.defaultsKey)
             }

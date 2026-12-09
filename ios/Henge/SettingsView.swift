@@ -180,17 +180,23 @@ private struct KeyboardSettingsView: View {
     @AppStorage(HardwareShortcutMapper.Shortcut.appSwitcher.defaultsKey) private var appSwitcher = false
     @AppStorage(HardwareShortcutMapper.Shortcut.quit.defaultsKey) private var quit = false
     @AppStorage(HardwareShortcutMapper.Shortcut.spotlight.defaultsKey) private var spotlight = false
+    @AppStorage(HardwareShortcutMapper.Modifier.defaultsKey) private var modifier = HardwareShortcutMapper.Modifier.control
 
     var body: some View {
         Form {
             Section {
-                Toggle("Control-Tab to switch apps", isOn: $appSwitcher)
-                Toggle("Control-Q to quit the current app", isOn: $quit)
-                Toggle("Control-Space for Spotlight", isOn: $spotlight)
+                Picker("Use in place of Command", selection: $modifier) {
+                    ForEach(HardwareShortcutMapper.Modifier.allCases, id: \.self) { Text($0.name).tag($0) }
+                }
+                Toggle("\(modifier.name)-Tab to switch apps", isOn: $appSwitcher)
+                Toggle("\(modifier.name)-Q to quit the current app", isOn: $quit)
+                Toggle("\(modifier.name)-Space for Spotlight", isOn: $spotlight)
             } header: {
                 Text("Mac Shortcuts")
             } footer: {
-                Text("Use Control in place of Command on a physical keyboard. Hold Control and press Tab again to cycle through apps. Add Shift to cycle backwards. iOS may use Control-Space to switch keyboards.")
+                Text(modifier == .control
+                     ? "Use Control in place of Command on a physical keyboard. Hold Control and press Tab again to cycle through apps. Add Shift to cycle backwards. iOS may use Control-Space to switch keyboards."
+                     : "Use Option in place of Command on a physical keyboard. Hold Option and press Tab again to cycle through apps. Add Shift to cycle backwards. The Mac no longer gets these Option keys themselves: on a U.S. layout Option-Q types œ and Option-Space a non-breaking space.")
             }
             .listRowBackground(Desk.card)
         }

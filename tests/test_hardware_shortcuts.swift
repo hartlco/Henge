@@ -105,7 +105,75 @@ struct HardwareShortcutTests {
         check(keys.event(space, down: true, enabled: spotlightOnly.contains), [key(space, true)], "shift-control-space remains unchanged")
         _ = keys.releaseAll()
 
+        checkOption()
+        checkChosenModifier()
         print("PASS: hardware shortcut mapping and release handling")
+    }
+
+    /// Option in place of Command: the same shortcuts, Control left as it is.
+    static func checkOption() {
+        let option: UInt8 = 0xe2, rightOption: UInt8 = 0xe6
+        var keys = HardwareShortcutMapper()
+        func ev(_ u: UInt8, _ d: Bool, _ on: Set<Shortcut> = allShortcuts) -> [E] { keys.event(u, down: d, modifier: .option, enabled: on.contains) }
+
+        check(ev(option, true), [key(option, true)], "option")
+        check(ev(tab, true), [key(option, false), key(command, true), key(tab, true)], "option-tab starts switcher")
+        check(ev(tab, false), [key(tab, false)], "option-tab keeps switcher open")
+        check(ev(tab, true), [key(tab, true)], "option-tab cycles")
+        check(ev(tab, false), [key(tab, false)], "option-tab release")
+        check(ev(option, false), [key(command, false)], "option release finishes switcher")
+        check(keys.releaseAll(), [], "option switcher cleanup")
+
+        check(ev(rightOption, true), [key(rightOption, true)], "right option")
+        check(ev(q, true), [key(rightOption, false), key(command, true), key(q, true)], "option-q quits")
+        check(ev(q, false), [key(q, false), key(command, false), key(rightOption, true)], "option-q release restores option")
+        check(ev(rightOption, false), [key(rightOption, false)], "right option release")
+
+        check(ev(option, true), [key(option, true)], "option for space")
+        check(ev(space, true), [key(option, false), key(command, true), key(space, true)], "option-space is Spotlight")
+        check(ev(space, false), [key(space, false), key(command, false), key(option, true)], "option-space release")
+        check(ev(option, false), [key(option, false)], "option release after space")
+
+        // Control is left alone when Option is the choice.
+        check(ev(control, true), [key(control, true)], "control with option chosen")
+        check(ev(tab, true), [key(tab, true)], "control-tab passes through with option chosen")
+        check(ev(tab, false), [key(tab, false)], "control-tab release")
+        check(ev(control, false), [key(control, false)], "control release")
+
+        // Not with Control or Command held as well, nor Shift for Q and Space.
+        _ = ev(option, true); _ = ev(control, true)
+        check(ev(q, true), [key(q, true)], "control-option-q unchanged")
+        _ = keys.releaseAll()
+        _ = ev(option, true); _ = ev(shift, true)
+        check(ev(space, true), [key(space, true)], "shift-option-space unchanged")
+        _ = keys.releaseAll()
+        _ = ev(option, true); _ = ev(shift, true)
+        check(ev(tab, true), [key(option, false), key(command, true), key(tab, true)], "shift-option-tab cycles backwards")
+        _ = keys.releaseAll()
+        _ = ev(option, true)
+        check(ev(q, true, []), [key(q, true)], "option-q off when its switch is off")
+        _ = keys.releaseAll()
+
+        // A change of choice mid-chord waits for the next shortcut: the active one ends with the key that started it.
+        var mixed = HardwareShortcutMapper()
+        _ = mixed.event(option, down: true, modifier: .option, enabled: allShortcuts.contains)
+        _ = mixed.event(tab, down: true, modifier: .option, enabled: allShortcuts.contains)
+        _ = mixed.event(tab, down: false, modifier: .control, enabled: allShortcuts.contains)
+        check(mixed.event(option, down: false, modifier: .control, enabled: allShortcuts.contains), [key(command, false)],
+              "switcher started with option ends with option after the choice changed")
+        check(mixed.releaseAll(), [], "mixed cleanup")
+    }
+
+    static func checkChosenModifier() {
+        let suite = "Henge.HardwareShortcutTests.modifier.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else { fatalError("could not open test preferences") }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        typealias M = HardwareShortcutMapper.Modifier
+        precondition(M.chosen(in: defaults) == .control, "Control unless chosen")
+        defaults.set("option", forKey: M.defaultsKey)
+        precondition(M.chosen(in: defaults) == .option, "Option once chosen")
+        defaults.set("bogus", forKey: M.defaultsKey)
+        precondition(M.chosen(in: defaults) == .control, "an unknown value means Control")
     }
 
     static func checkSettingsMigration() {
