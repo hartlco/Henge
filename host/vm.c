@@ -336,6 +336,10 @@ void hv_vm_destroy(void) {
     hv_net_detach();
     net_on = 0;
     hv_audio_detach();
+    /* The identity scan reads and writes guest RAM on its own thread until the GPU draws and vmm-present is cleared
+       (about a minute): a Mac stopped before then still has it running. It must be gone before the RAM is. */
+    hv_dt_fixup_join();
+    dt_fixup_on = 0;
     hv_vmapple_destroy(&board);
     hv_disk_close(&disk);
     hv_disk_close(&aux);

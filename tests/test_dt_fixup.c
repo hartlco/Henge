@@ -4,9 +4,13 @@
    /product/product-name, and neighbours that must not move. */
 #include "dt_fixup.h"
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 static int failures;
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
@@ -326,6 +330,89 @@ static void test_untouched(void) {
     munmap(ram, size);
 }
 
+/* The guest runs while the host walks its tree, so the header can change after it was checked. The walk takes its
+   bounds from the checked snapshot: with every bound in the buffer wrecked afterwards it still patches both strings
+   inside the real tree. The buffer is exactly the tree's size, so a read past it shows under a sanitizer. */
+static void test_header_snapshot(void) {
+    uint32_t len_off = 0;
+    b_vmapple("Apple Virtual Machine 1", &len_off);
+    uint32_t total = get32(blob + 4);
+    uint8_t *t = malloc(total);
+    CHECK(t != NULL);
+    if (!t) return;
+    memcpy(t, blob, total);
+    CHECK(hv_dt_fixup_start(t, total, 0, "iPhone 17 Pro", "iPhone18,1") == 1);
+    HvDtbHeader h;
+    CHECK(hv_dtb_header(t, total, &h) == 1);
+    put32(t + 4, 0xffffffff);  /* totalsize */
+    put32(t + 8, 0xfffffff0);  /* struct offset */
+    put32(t + 12, 0xfffffff0); /* strings offset */
+    put32(t + 32, 0xfffffff0); /* strings size */
+    put32(t + 36, 0xfffffff0); /* struct size */
+    CHECK(hv_dt_fixup_walk(t, &h) == 2);
+    CHECK(memcmp(t + len_off + 8, "iPhone 17 Pro\0", 14) == 0);
+    CHECK(memmem(t, total, "iPhone18,1", 10) != NULL);
+    CHECK(hv_dt_fixup_blob(t, total) == 0); /* the wrecked header itself is refused */
+    free(t);
+    hv_dt_fixup_stop();
+}
+
+/* A name the walk compares must end inside the strings block: "model" as the block's last bytes with no NUL after it
+   is not "model". */
+static void test_name_at_block_end(void) {
+    b_reset();
+    b_begin("");
+    b_prop("model", "VirtualMac2,1");
+    b_end();
+    b_finish();
+    put32(blob + 32, get32(blob + 32) - 1); /* the strings block now ends before the NUL of "model" */
+    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, NULL, "iPhone18,1") == 1);
+    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0);
+    CHECK(memmem(blob, sizeof blob, "VirtualMac2,1", 13) != NULL);
+    hv_dt_fixup_stop();
+}
+
+static double secs(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+/* The scan thread reads and writes guest RAM, so it must be gone before that RAM is, also when no GPU frame came to
+   stop it and while it waits to clear vmm-present. RAM with no tree keeps the scan busy; joining still comes back
+   at once, and a new start waits for the old scan before it reuses the state. */
+static void test_scan_thread_lifetime(void) {
+    uint64_t size = 64ull << 20;
+    uint8_t *ram1 = calloc(1, size), *ram2 = calloc(1, size);
+    CHECK(ram1 && ram2);
+    if (!ram1 || !ram2) { free(ram1); free(ram2); return; }
+    CHECK(hv_dt_fixup_start(ram1, size, 0, "iPhone 17 Pro", "iPhone18,1") == 1);
+    hv_dt_fixup_run();
+    usleep(30000);
+    double t0 = secs();
+    hv_dt_fixup_join();
+    CHECK(secs() - t0 < 0.5);
+    free(ram1); /* nothing reads it now */
+    setenv("HV_HIDE_VMM", "60", 1);
+    CHECK(hv_dt_fixup_start(ram2, size, 0, "iPhone 17 Pro", NULL) == 1);
+    hv_dt_fixup_run();
+    usleep(10000);
+    hv_dt_fixup_stop(); /* the GPU drew: the scan ends, the thread waits on to clear vmm-present */
+    usleep(300000);     /* into a long nap */
+    t0 = secs();
+    hv_dt_fixup_join();
+    CHECK(secs() - t0 < 0.1); /* the nap ends on the signal */
+    CHECK(hv_dt_fixup_start(ram2, size, 0, "iPhone 17 Pro", NULL) == 1);
+    hv_dt_fixup_run();
+    usleep(10000);
+    CHECK(hv_dt_fixup_start(ram2, size, 0, "iPhone 17 Pro", "iPhone18,1") == 1); /* joins the running scan first */
+    hv_dt_fixup_run();
+    hv_dt_fixup_join();
+    hv_dt_fixup_join(); /* twice is harmless */
+    setenv("HV_HIDE_VMM", "0", 1);
+    free(ram2);
+}
+
 int main(void) {
     setenv("HV_HIDE_VMM", "0", 1); /* the identity tests: nothing else to do */
     test_vmm();
@@ -338,6 +425,9 @@ int main(void) {
     test_oversized_slot();
     test_final_tree();
     test_string_fallback();
+    test_header_snapshot();
+    test_name_at_block_end();
+    test_scan_thread_lifetime();
     test_string_tree();
     test_adt();
     test_untouched();

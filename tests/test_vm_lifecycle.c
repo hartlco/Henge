@@ -86,6 +86,9 @@ int main(void) {
     setenv("HV_RAM_FILE", ram, 1);
     setenv("HV_RAM_NO_LEDGER", "1", 1);
     setenv("HV_BALLOON", "0", 1);
+    /* The hardware video device starts CoreMedia's process-wide decoder threads, which stay after the Mac: the
+       system's, not a machine's workers, so they would fail the thread counts below. */
+    setenv("HV_VT", "0", 1);
     write_file(disk, NULL, 1 << 20);
     write_file(aux, NULL, 1 << 20);
     mapping = (HengeDualMapping){.rx_addr = (uint8_t *)jit.base,
@@ -133,9 +136,10 @@ int main(void) {
         check("translation metadata released", hv_vm_machine()->blocks == NULL && hv_vm_machine()->jit.base == NULL);
         check("borrowed JIT mapping retained", mapping.rx_addr == (uint8_t *)jit.base);
         check("no disk or network descriptor leak", fds() == initial_fds);
-        /* The last CPU thread can still be returning from its callback. */
+        /* The last CPU thread can still be returning from its callback. Every boot also starts the device-tree scan
+           (it waits about a minute to clear vmm-present), which reads guest RAM: it must be gone with the machine. */
         for (int n = 0; n < 1000 && threads() > initial_threads; n++) usleep(1000);
-        check("no CPU, disk or network worker leak", threads() == initial_threads);
+        check("no CPU, disk, network or device-tree scan worker leak", threads() == initial_threads);
         check("no leaked CPU thread ports", dead_ports() == initial_dead_ports);
     }
     /* Instant resume: a counter in RAM goes on from where it was saved, in this machine and in a new one. */

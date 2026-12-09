@@ -34,12 +34,23 @@ void hv_dt_fixup_poll(void);
    Returns 1 if it took the address (a valid tree is there). */
 int hv_dt_fixup_tree(uint64_t offset, uint64_t len);
 /* The guest's GPU has drawn: the kernel has the tree in its registry now.
-   Logs what became of the rewrite. */
+   Logs what became of the rewrite. Does not wait for the scan thread (it runs on a guest CPU thread). */
 void hv_dt_fixup_stop(void);
+/* Stops the scan and waits for its thread to end. Before the guest's RAM is freed: the thread reads and writes it,
+   and a Mac stopped before its GPU drew (or within the vmm-present wait) still has it running. hv_dt_fixup_start
+   calls it too, so a new machine never shares state with an old scan. Safe to call any number of times. */
+void hv_dt_fixup_join(void);
 /* Clears /defaults/vmm-present (kern.hv_vmm_present) in the held boot tree now, if HV_HIDE_VMM allows it (on by
    default). The scan thread calls this on its own once the guest has booted; tests call it directly. */
 void hv_dt_fixup_clear_vmm(void);
 /* Rewrites one blob in place; returns how many strings changed. (Also tests.) */
 int hv_dt_fixup_blob(uint8_t *blob, uint64_t avail);
+/* A checked FDT header, read once. hv_dt_fixup_blob = hv_dtb_header, then hv_dt_fixup_walk with that snapshot: the
+   guest runs while the host walks its tree, and a header it changes mid-walk cannot move the walk's bounds. */
+typedef struct {
+    uint32_t total, off_struct, off_strings, size_struct, size_strings;
+} HvDtbHeader;
+int hv_dtb_header(const uint8_t *blob, uint64_t avail, HvDtbHeader *h);
+int hv_dt_fixup_walk(uint8_t *blob, const HvDtbHeader *h);
 
 #endif

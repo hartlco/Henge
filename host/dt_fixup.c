@@ -37,6 +37,14 @@ static uint64_t final_off, final_len; /* the tree boot_args names, once known */
 static int have_final, final_adt; /* final_adt: Apple's magic-less ADT, not an FDT blob */
 static uint64_t passes, magic_seen, magic_valid, string_hits; /* what the scan saw, for the stop summary */
 static int magic_logged, ba_logged;
+/* The scan thread reads and writes guest RAM, so it must be gone before that RAM is: hv_dt_fixup_join (machine
+   teardown, and the next hv_dt_fixup_start) tells it to quit and waits. It checks between steps, and its naps end at
+   once on the signal. */
+static pthread_t scan_tid;
+static int scan_running;
+static _Atomic int quit;
+static pthread_mutex_t nap_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t nap_cv = PTHREAD_COND_INITIALIZER;
 
 /* Pages of anonymous RAM the host has never handed out read as zero, and reading one makes it real memory: scanning
    all of it made every page of the Mac's RAM the host's within two seconds of a boot (lab, 5 GB Mac: 5.3 GB footprint
@@ -80,15 +88,21 @@ static uint32_t le32(const uint8_t *p) {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
-/* A flattened device tree (v17 header), whole within avail. */
-static int is_dtb(const uint8_t *b, uint64_t avail) {
-    if (avail < 40 || be32(b) != 0xd00dfeed) return 0;
-    uint32_t total = be32(b + 4), off_struct = be32(b + 8), off_strings = be32(b + 12);
+/* A flattened device tree (v17 header), whole within avail. The guest keeps running while the host reads its RAM, so
+   the header is read once: h gets the fields as they were checked, and the walk takes every bound from h, never from
+   a second read the guest may have changed meanwhile. */
+int hv_dtb_header(const uint8_t *b, uint64_t avail, HvDtbHeader *h) {
+    if (avail < 40) return 0;
+    uint32_t magic = be32(b), total = be32(b + 4), off_struct = be32(b + 8), off_strings = be32(b + 12);
     uint32_t version = be32(b + 20), size_strings = be32(b + 32), size_struct = be32(b + 36);
-    if (version < 16 || version > 18 || total < 40 || total > (1u << 20) || total > avail) return 0;
-    return off_struct < total && off_strings < total && size_struct <= total - off_struct &&
-           size_strings <= total - off_strings;
+    if (magic != 0xd00dfeed || version < 16 || version > 18 || total < 40 || total > (1u << 20) || total > avail) return 0;
+    if (!(off_struct < total && off_strings < total && size_struct <= total - off_struct &&
+          size_strings <= total - off_strings)) return 0;
+    if (h) *h = (HvDtbHeader){total, off_struct, off_strings, size_struct, size_strings};
+    return 1;
 }
+
+static int is_dtb(const uint8_t *b, uint64_t avail) { return hv_dtb_header(b, avail, NULL); }
 
 /* A shorter string is NUL-padded to the property's length: the tree is edited
    in place, and device-tree strings are read as C strings. The slot may be
@@ -166,12 +180,12 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed) {
     return off;
 }
 
-int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
-    if (!is_dtb(b, avail)) return 0;
-    uint32_t off_struct = be32(b + 8), off_strings = be32(b + 12);
-    uint32_t size_strings = be32(b + 32), size_struct = be32(b + 36);
-    const uint8_t *strings = b + off_strings, *stop = b + off_struct + size_struct;
-    const uint8_t *p = b + off_struct;
+/* Every read and write stays inside h's struct and strings blocks, whatever the guest writes meanwhile. Names are
+   compared with bounded memcmp, not strcmp: a NUL seen a moment ago may be gone at the next read. */
+int hv_dt_fixup_walk(uint8_t *b, const HvDtbHeader *h) {
+    const uint32_t size_strings = h->size_strings;
+    const uint8_t *strings = b + h->off_strings, *stop = b + h->off_struct + h->size_struct;
+    const uint8_t *p = b + h->off_struct;
     int depth = 0, in_product = 0, changed = 0;
     while (p + 4 <= stop) {
         uint32_t tok = be32(p);
@@ -182,11 +196,12 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
             const uint8_t *name = p;
             while (p < stop && *p) p++;
             if (p >= stop) break;
+            size_t nlen = (size_t)(p - name); /* bytes before the NUL this pass saw */
             p++;
             p += (4 - ((uintptr_t)p & 3)) & 3;
             if (p > stop) break;
             depth++;
-            if (depth == 2) in_product = !strcmp((const char *)name, "product");
+            if (depth == 2) in_product = nlen == 7 && !memcmp(name, "product", 7);
             continue;
         }
         if (tok == 2) { /* FDT_END_NODE */
@@ -197,28 +212,37 @@ int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
         if (tok != 3 || p + 8 > stop) break; /* FDT_PROP: {len, nameoff, data} */
         uint32_t len = be32(p), nameoff = be32(p + 4);
         p += 8;
-        if (len > (uint64_t)(stop - p) || nameoff >= size_strings ||
-            !memchr(strings + nameoff, 0, size_strings - nameoff)) break;
+        if (len > (uint64_t)(stop - p) || nameoff >= size_strings) break;
         uint8_t *data = (uint8_t *)p;
         p += (len + 3) & ~3u;
         if (p > stop) break;
-        const char *pname = (const char *)(strings + nameoff);
-        if (depth == 1 && want_model[0] && !strcmp(pname, "model")) {
+        const uint8_t *pname = strings + nameoff;
+        uint32_t room = size_strings - nameoff; /* bytes of the strings block from pname on */
+#define NAMED(lit) (room >= sizeof lit && !memcmp(pname, lit, sizeof lit)) /* the NUL included */
+        if (depth == 1 && want_model[0] && NAMED("model")) {
             int r = replace(data, len, STOCK_MODEL, want_model);
             if (r) changed += r;
             else mismatch("model", data, len, STOCK_MODEL, want_model);
-        } else if (depth == 2 && in_product && want_name[0] && !strcmp(pname, "product-name")) {
+        } else if (depth == 2 && in_product && want_name[0] && NAMED("product-name")) {
             int r = replace(data, len, STOCK_NAME, want_name);
             if (r) changed += r;
             else mismatch("product-name", data, len, STOCK_NAME, want_name);
-        } else if (!strcmp(pname, "vmm-present")) {
+        } else if (NAMED("vmm-present")) {
             changed += vmm(data, len);
         }
+#undef NAMED
     }
     return changed;
 }
 
+int hv_dt_fixup_blob(uint8_t *b, uint64_t avail) {
+    HvDtbHeader h;
+    if (!hv_dtb_header(b, avail, &h)) return 0;
+    return hv_dt_fixup_walk(b, &h);
+}
+
 int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *product_name, const char *model_id) {
+    hv_dt_fixup_join(); /* an earlier machine's scan, if any, is gone before its state is reset */
     ram = r;
     ram_size = size;
     ram_base = base;
@@ -324,7 +348,7 @@ static int looks_like_tree(const uint8_t *b, uint64_t avail) {
 
 static void find_boot_args_tree(void) {
     if (have_final) return;
-    for (uint64_t off = 0; off + 0x1000 <= ram_size; off += 0x4000) {
+    for (uint64_t off = 0; off + 0x1000 <= ram_size && active; off += 0x4000) {
         if (!has_data(off)) continue;
         const uint64_t *q = (const uint64_t *)(ram + off);
         const uint16_t *h = (const uint16_t *)(ram + off);
@@ -375,7 +399,7 @@ static void find_by_string(void) {
     size_t nlen = strlen(STOCK_NAME) + 1; /* the property value, NUL included */
     uint64_t pos = 0;
     int hits = 0;
-    while (pos + nlen <= ram_size) {
+    while (pos + nlen <= ram_size && active) {
         /* The next run of pages that may hold data. */
         while (pos < ram_size && !has_data(pos)) pos = (pos & ~(HPAGE - 1)) + HPAGE;
         uint64_t end = pos;
@@ -437,7 +461,7 @@ static void scan_pass(void) {
         }
     }
     /* Page-aligned trees anywhere in RAM: iBoot may load the tree high. */
-    for (uint64_t off = 0; off + 40 <= ram_size; off += 0x1000) {
+    for (uint64_t off = 0; off + 40 <= ram_size && active; off += 0x1000) {
         if (!has_data(off)) {
             off = (off & ~(HPAGE - 1)) + HPAGE - 0x1000;
             continue;
@@ -459,6 +483,7 @@ static void scan_pass(void) {
     /* Finer: iBoot's heap allocations are 16-byte aligned, not always page-aligned. */
     uint64_t limit = ram_size < SCAN_WINDOW ? ram_size : SCAN_WINDOW;
     for (uint64_t off = 0; off + 40 <= limit; off += 16) {
+        if (!(off & 0xffff) && !active) return;
         if (!(off & (HPAGE - 1)) && !has_data(off)) {
             off += HPAGE - 16;
             continue;
@@ -466,8 +491,8 @@ static void scan_pass(void) {
         const uint8_t *b = ram + off;
         if (b[0] == 0xd0 && b[1] == 0x0d && b[2] == 0xfe && b[3] == 0xed) consider(off, limit - off);
     }
-    find_boot_args_tree();
-    find_by_string();
+    if (active) find_boot_args_tree();
+    if (active) find_by_string();
 }
 
 /* HV_HIDE_VMM: once boot is far enough along (the GPU drew, or the watch gave up), clear vmm-present. */
@@ -504,19 +529,28 @@ void hv_dt_fixup_poll(void) {
     scan_pass();
 }
 
+/* Sleeps us microseconds, or until hv_dt_fixup_join asks the thread to quit. */
+static void nap(unsigned us) {
+    struct timespec rel = {.tv_sec = us / 1000000, .tv_nsec = (long)(us % 1000000) * 1000};
+    pthread_mutex_lock(&nap_mu);
+    if (!quit) pthread_cond_timedwait_relative_np(&nap_cv, &nap_mu, &rel);
+    pthread_mutex_unlock(&nap_mu);
+}
+
 static void *scan_thread(void *arg) {
     (void)arg;
-    while (active || (hide_vmm && !vmm_now)) {
+    while (!quit && (active || (hide_vmm && !vmm_now))) {
         if (active) hv_dt_fixup_poll();
-        if (hide_vmm && !vmm_now && now() - started >= hide_vmm) hv_dt_fixup_clear_vmm();
-        usleep(active ? 1000 : 250000);
+        if (!quit && hide_vmm && !vmm_now && now() - started >= hide_vmm) hv_dt_fixup_clear_vmm();
+        nap(active ? 1000 : 250000);
     }
     return NULL;
 }
 
 void hv_dt_fixup_run(void) {
-    pthread_t t;
-    if (pthread_create(&t, NULL, scan_thread, NULL) == 0) pthread_detach(t);
+    if (scan_running) return;
+    quit = 0;
+    if (pthread_create(&scan_tid, NULL, scan_thread, NULL) == 0) scan_running = 1;
 }
 
 void hv_dt_fixup_stop(void) {
@@ -526,4 +560,15 @@ void hv_dt_fixup_stop(void) {
             (unsigned long long)string_hits, total_changed, total_changed == 1 ? "" : "s",
             total_changed ? "" : ", the guest keeps its own name");
     active = 0;
+}
+
+void hv_dt_fixup_join(void) {
+    active = 0; /* quietly: the scan loops check it, so the thread leaves within a step */
+    pthread_mutex_lock(&nap_mu);
+    quit = 1;
+    pthread_cond_broadcast(&nap_cv);
+    pthread_mutex_unlock(&nap_mu);
+    if (!scan_running) return;
+    if (!pthread_equal(scan_tid, pthread_self())) pthread_join(scan_tid, NULL);
+    scan_running = 0;
 }
