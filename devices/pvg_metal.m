@@ -196,6 +196,10 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     unsigned long long archive_bytes;
     BOOL archive_dirty;
     uint32_t archive_save_seq; /* the save scheduled last: earlier ones see a newer one and leave it to that */
+    dispatch_queue_t archiver; /* writes full archives out, beside the worker (saveArchive:) */
+    NSMutableArray<dispatch_block_t> *archive_joins; /* each save given to the archiver, in order, until it joins (worker) */
+    _Atomic uint32_t archives_written;              /* saves the archiver has finished (each one's last step) */
+    uint32_t archives_joined;                       /* of them, joined to the saved ones (worker) */
     uint64_t pipes_hit, pipes_compiled, pipes_unsaved, pipes_unsaveable;
     double compile_ms, hit_ms;
     id<MTLTexture> cursor_tex;
@@ -222,6 +226,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     dispatch_source_t shot_timer;
 }
 - (void)complain:(NSString *)what;
+- (void)joinArchives;
 - (HvObject *)object:(uint32_t)ref task:(uint32_t)task;
 - (void)drawCursor;
 - (BOOL)hasDisplayLayer;
@@ -750,7 +755,10 @@ static unsigned long long archive_cap(void) {
     id state = [self newState:tag descriptor:descriptor options:MTLPipelineOptionNone error:err];
     if (state) {
         pipes_compiled++;
-        compile_ms += (now_seconds() - t0) * 1e3;
+        double took = now_seconds() - t0;
+        compile_ms += took * 1e3;
+        hv_scroll_trace_add(HV_ST_COMPILES, 1);
+        hv_scroll_trace_add(HV_ST_COMPILE_NS, (uint64_t)(took * 1e9));
         if (archive_old && !pipes_hit && pipes_compiled == HV_PVG_ARCHIVE_STALE) {
             fprintf(stderr, "hengevm: pvg-metal: saved pipelines: the %lu files earlier sessions saved served none of %d pipelines: "
                             "removed (made for another macOS)\n", (unsigned long)archive_old, HV_PVG_ARCHIVE_STALE);
@@ -771,7 +779,7 @@ static unsigned long long archive_cap(void) {
 #define HV_PVG_ARCHIVE_BATCH 64
 - (void)scheduleArchiveSave {
     if (pipes_unsaved >= 400) {
-        [self saveArchive];
+        [self saveArchive:NO];
         return;
     }
     uint32_t seq = ++archive_save_seq;
@@ -779,13 +787,97 @@ static unsigned long long archive_cap(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * (int64_t)NSEC_PER_SEC), worker, ^{
         HvReplay *r = weak;
         if (r && r->archive_save_seq == seq && !atomic_load(&r->stopping) && r->pipes_unsaved >= HV_PVG_ARCHIVE_BATCH)
-            [r saveArchive];
+            [r saveArchive:NO];
     });
 }
 
-/* The archive being filled goes to a new file of its own, then joins the saved ones and an empty one takes its place. */
-- (void)saveArchive {
-    if (!archive || !archive_dirty) return;
+/* The archive being filled goes to a new file of its own, then joins the saved ones and an empty one takes its place.
+   Writing it out held the worker, and so every frame the Mac draws, for 250-790 ms on an iPad (2026-12-09 logs: 299
+   and 320 ms a few seconds after an app's first launch, 788 ms after a boot): a stutter on the iPad's screen. So the
+   full archive is written on a queue of its own (archiver) and an empty one takes its place at once. The full one is
+   not looked in while it is written (a pipeline asked for again meanwhile is compiled again); once it is on disk it
+   joins the saved ones back on the worker, in the order saves were made. wait (the stop, a suspend, tests): it, and
+   every save before it, is on disk and has joined when this returns. If no empty archive can be made, the one being
+   filled is written here as before and keeps being filled. On the worker. */
+- (void)saveArchive:(BOOL)wait {
+    if (archive && archive_dirty) {
+        id<MTLBinaryArchive> next = [self emptyArchive];
+        if (!next) {
+            [self saveArchiveHere];
+        } else {
+            if (!archiver) {
+                archiver = dispatch_queue_create("hengevm.pvg.archive", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+                archive_joins = [NSMutableArray array];
+            }
+            id<MTLBinaryArchive> full = archive;
+            archive = next;
+            archive_dirty = NO;
+            uint64_t added = pipes_unsaved;
+            pipes_unsaved = 0;
+            NSURL *to = [archive_dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@%d.bin", archive_prefix, archive_next++]];
+            HvReplay *r = self;
+            __block NSString *problem = nil;
+            __block unsigned long long bytes = 0;
+            __block double ms = 0;
+            dispatch_block_t join = ^{ /* on the worker */
+                if (problem) {
+                    [r complain:[NSString stringWithFormat:@"saved pipelines: not written: %@", problem]];
+                    return;
+                }
+                unsigned dropped = 0;
+                while (r->archives.count && (r->archives.count + 1 > HV_PVG_ARCHIVE_FILES || r->archive_bytes + bytes > archive_cap())) {
+                    [r dropOldestArchive];
+                    dropped++;
+                }
+                r->archive_bytes += bytes;
+                [r->archives addObject:full];
+                [r->archive_urls addObject:to];
+                [r->archive_sizes addObject:@(bytes)];
+                fprintf(stderr, "hengevm: pvg-metal: saved pipelines: %llu added in %s (%.1f MB, %.1f MB in %lu files%s), written in %.0f ms beside the "
+                                "GPU worker; this session %llu from the archives (%.1f ms each), %llu compiled (%.0f ms each), %llu not saveable\n",
+                        added, to.lastPathComponent.UTF8String, bytes / 1048576.0, r->archive_bytes / 1048576.0, (unsigned long)r->archives.count,
+                        dropped ? [NSString stringWithFormat:@", the oldest %u dropped", dropped].UTF8String : "", ms,
+                        r->pipes_hit, r->pipes_hit ? r->hit_ms / r->pipes_hit : 0.0, r->pipes_compiled,
+                        r->pipes_compiled ? r->compile_ms / r->pipes_compiled : 0.0, r->pipes_unsaveable);
+            };
+            dispatch_block_t write = ^{
+                double t0 = now_seconds();
+                NSFileManager *fm = NSFileManager.defaultManager;
+                NSURL *tmp = [to URLByAppendingPathExtension:@"new"];
+                [fm removeItemAtURL:tmp error:nil];
+                NSError *err = nil;
+                if (![full serializeToURL:tmp error:&err]) problem = err.localizedDescription ?: @"?";
+                else if (rename(tmp.fileSystemRepresentation, to.fileSystemRepresentation) != 0) problem = @(strerror(errno));
+                if (problem) [fm removeItemAtURL:tmp error:nil];
+                else bytes = [[fm attributesOfItemAtPath:to.path error:nil] fileSize];
+                ms = (now_seconds() - t0) * 1e3;
+                atomic_fetch_add(&r->archives_written, 1);
+                if (!wait) dispatch_async(r->worker, ^{ [r joinArchives]; });
+            };
+            [archive_joins addObject:join];
+            if (wait) dispatch_sync(archiver, write);
+            else dispatch_async(archiver, write);
+        }
+    }
+    if (wait && archiver) {
+        dispatch_sync(archiver, ^{});
+        [self joinArchives];
+    }
+}
+
+/* Saves the archiver has finished join the saved ones, oldest first. On the worker. */
+- (void)joinArchives {
+    while (archive_joins.count && archives_joined < atomic_load(&archives_written)) {
+        dispatch_block_t join = archive_joins[0];
+        [archive_joins removeObjectAtIndex:0];
+        archives_joined++;
+        join();
+    }
+}
+
+/* The old way, on the worker: when no empty archive can be made, the one being filled is written out under its number and
+   kept, and a later save writes it again in full. */
+- (void)saveArchiveHere {
     double t0 = now_seconds();
     NSFileManager *fm = NSFileManager.defaultManager;
     NSURL *to = [archive_dir URLByAppendingPathComponent:[NSString stringWithFormat:@"%@%d.bin", archive_prefix, archive_next]];
@@ -797,33 +889,13 @@ static unsigned long long archive_cap(void) {
         [fm removeItemAtURL:tmp error:nil];
         return;
     }
-    unsigned long long bytes = [[fm attributesOfItemAtPath:tmp.path error:nil] fileSize];
-    unsigned dropped = 0;
-    while (archives.count && (archives.count + 1 > HV_PVG_ARCHIVE_FILES || archive_bytes + bytes > archive_cap())) {
-        [self dropOldestArchive];
-        dropped++;
-    }
     if (rename(tmp.fileSystemRepresentation, to.fileSystemRepresentation) != 0) {
         [self complain:[NSString stringWithFormat:@"saved pipelines: not written: %s", strerror(errno)]];
         [fm removeItemAtURL:tmp error:nil];
         return;
     }
-    id<MTLBinaryArchive> next = [self emptyArchive];
-    if (!next) return; /* keeps filling the same one, and a later save writes it again in full under the same number */
-    archive_next++;
-    archive_bytes += bytes;
-    [archives addObject:archive];
-    [archive_urls addObject:to];
-    [archive_sizes addObject:@(bytes)];
-    archive = next;
-    archive_dirty = NO;
-    fprintf(stderr, "hengevm: pvg-metal: saved pipelines: %llu added in file %d (%.1f MB, %.1f MB in %lu files%s) in %.0f ms; this session %llu "
-                    "from the archives (%.1f ms each), %llu compiled (%.0f ms each), %llu not saveable\n",
-            pipes_unsaved, archive_next - 1, bytes / 1048576.0, archive_bytes / 1048576.0, (unsigned long)archives.count,
-            dropped ? [NSString stringWithFormat:@", the oldest %u dropped", dropped].UTF8String : "", (now_seconds() - t0) * 1e3,
-            pipes_hit, pipes_hit ? hit_ms / pipes_hit : 0.0, pipes_compiled, pipes_compiled ? compile_ms / pipes_compiled : 0.0,
-            pipes_unsaveable);
-    pipes_unsaved = 0;
+    fprintf(stderr, "hengevm: pvg-metal: saved pipelines: %llu written to file %d on the GPU worker in %.0f ms (no new archive to fill)\n",
+            pipes_unsaved, archive_next, (now_seconds() - t0) * 1e3);
 }
 
 - (id)makeSerialized:(uint64_t)at length:(uint32_t)size task:(uint32_t)task {
@@ -2457,6 +2529,8 @@ typedef struct {
             fprintf(stderr, "hengevm: pvg-metal: command buffer: %s\n", done.error.localizedDescription.UTF8String);
         }
         if (complete) hv_pvg_lite_complete(l, ch, stamp);
+        if (hv_scroll_trace_active() && done.GPUEndTime > done.GPUStartTime)
+            hv_scroll_trace_add(HV_ST_GPU_NS, (uint64_t)((done.GPUEndTime - done.GPUStartTime) * 1e9));
         atomic_fetch_sub(&self->inflight, 1);
         dispatch_group_leave(self->completions);
     }];
@@ -2604,6 +2678,7 @@ typedef struct {
     [self commit:cb channel:ch stamp:stamp complete:YES];
     double t2 = now_seconds();
     encode_time += t1 - t_begin, gpu_wait_time += t2 - t1;
+    hv_scroll_trace_add(HV_ST_EXEC_NS, (uint64_t)((t2 - t_begin) * 1e9));
     if (++execs % 2000 == 0) {
         static double t0;
         if (!t0) t0 = now_seconds();
@@ -2916,6 +2991,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
     BOOL resized = !screen_tex || surface->surface_w != screen_w || surface->surface_h != screen_h;
     screen_tex = surface->scanout, screen_half = half, screen_w = surface->surface_w, screen_h = surface->surface_h;
     screen_dirty = YES;
+    hv_scroll_trace_add(HV_ST_SWAPS, 1);
     [self queueCursorLocked:resized];
     [self kickPresenter:YES];
     os_unfair_lock_unlock(&screen_lock);
@@ -2963,7 +3039,9 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
             target.drawableSize = want;
             [CATransaction commit];
         }
+        uint64_t wait_from = hv_scroll_trace_active() ? hv_scroll_trace_now() : 0;
         id<CAMetalDrawable> drawable = [target nextDrawable]; /* the wait is here */
+        uint64_t waited = wait_from ? hv_scroll_trace_now() - wait_from : 0;
         if (!drawable) {
             os_unfair_lock_lock(&screen_lock);
             screen_dirty = YES;
@@ -3077,9 +3155,10 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         os_unfair_lock_lock(&screen_lock);
         if (layer_generation == generation && layer == target) {
             uint64_t capture = hv_scroll_trace_active();
-            if (capture) {
-                [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
-                    if (shown.presentedTime > 0) hv_scroll_trace_frame(capture, (uint64_t)(shown.presentedTime * 1e9));
+            int slot = hv_scroll_trace_commit(capture, waited);
+            if (slot >= 0) {
+                [drawable addPresentedHandler:^(id<MTLDrawable> done) {
+                    if (done.presentedTime > 0) hv_scroll_trace_shown(capture, slot, (uint64_t)(done.presentedTime * 1e9));
                 }];
             }
             [cb presentDrawable:drawable];
@@ -3246,7 +3325,7 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
         dispatch_group_wait(r->completions, DISPATCH_TIME_FOREVER);
         /* GPU completions may have enqueued a final readback on the worker. */
         dispatch_sync(r->worker, ^{
-            [r saveArchive];
+            [r saveArchive:YES];
             r->lite = NULL;
             r->tasks = nil;
             r->surfaces = nil;
@@ -3495,7 +3574,7 @@ void hv_pvg_metal_quiesce(HvPvgMetal *m) {
         dispatch_sync(r->worker, ^{});
         dispatch_group_wait(r->completions, DISPATCH_TIME_FOREVER);
         dispatch_sync(r->worker, ^{
-            [r saveArchive]; /* a suspended app may not come back */
+            [r saveArchive:YES]; /* a suspended app may not come back */
             id<MTLCommandBuffer> cb = nil;
             id<MTLBlitCommandEncoder> blit = nil;
             unsigned copied = 0;

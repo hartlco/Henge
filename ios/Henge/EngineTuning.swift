@@ -30,7 +30,9 @@ enum EngineTuning {
         "HV_GROUPS": "1",
         "HV_STATS": "10",      // seconds between engine stats lines in the log; 0 = off
         "HV_STATS_HASH": "0",  // 1 also walks the full translated-block table on the guest CPU thread
-        "HV_SCROLL_TRACE": "0", // 1 records displayed frame gaps and kernel scan time during hardware scrolling
+        // While scrolling: frames shown more than 25 ms apart, and what Henge did in that gap (core/scroll_trace.c). On by
+        // default to find the stutters users still see (2026-12-10); a few lines per scroll, no cost while not scrolling.
+        "HV_SCROLL_TRACE": "1",
     ]
 
     static func apply() {

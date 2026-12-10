@@ -24,6 +24,7 @@
 #include "dt_fixup.h"
 #include "net_slirp.h"
 #include "sysreg.h"
+#include "scroll_trace.h"
 
 static HvMachine m;
 static HvCpu cpus[HV_MAX_CPUS]; /* the board takes them as an array */
@@ -282,6 +283,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     int r = c->jit_rx ? hv_machine_init_jit(&m, c->jit_rx, c->jit_rw, jit) : hv_machine_init(&m, jit);
     if (r != 0) return fail(err, errlen, "Cannot set up the JIT region.");
     m.log = c->log;
+    hv_scroll_trace_setup(&m);
     m.gen_checks = getenv("HV_JIT_POISON") != NULL;
     if (getenv("HV_SLOW_MEM")) m.slow_mem = 1; /* debugging: every load and store through the helper */
     ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
@@ -846,6 +848,7 @@ void hv_vm_mouse_wheel(int dy) { wheel_async(HV_REL_WHEEL, dy); }
 void hv_vm_mouse_hwheel(int dx) { wheel_async(HV_REL_HWHEEL, dx); }
 
 void hv_vm_scroll_step(int dx, int dy) {
+    hv_scroll_trace_input();
     hv_qos_input(&m);
     wake_display();
     /* The pointer queue orders wheel steps with clicks. A delayed click can hold
@@ -870,6 +873,7 @@ void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms) {
 void hv_vm_touch_frame(uint32_t ts_ms) { hv_xhci_touch_frame(board.usb, ts_ms); }
 
 void hv_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms) {
+    if (phase != 2) hv_scroll_trace_input(); /* 2: the fingers lift */
     hv_qos_input(&m);
     wake_display();
     hv_xhci_scroll_pair(board.usb, id, phase, left, right, y, ts_ms);

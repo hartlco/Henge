@@ -731,3 +731,10 @@ void hv_pvg_window_run(void) {
         [app run];
     }
 }
+
+void *hv_pvg_offscreen_layer(int w, int h) {
+    CAMetalLayer *l = [CAMetalLayer layer];
+    l.bounds = CGRectMake(0, 0, w, h);
+    l.drawableSize = CGSizeMake(w, h);
+    return (__bridge_retained void *)l;
+}

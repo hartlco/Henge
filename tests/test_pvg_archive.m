@@ -7,14 +7,14 @@
 #include <unistd.h>
 
 /* Saved pipelines across sessions, with real Metal: compute pipelines made from source go through the replay's own
-   lookup, add and save (pipelineState:descriptor:error:, saveArchive), a session being one replay from create to
+   lookup, add and save (pipelineState:descriptor:error:, saveArchive:), a session being one replay from create to
    destroy. Checks that a full set of files makes room by dropping its oldest instead of saving nothing more, that what
    a dropped file held is compiled and saved again, and that files which serve none of a session's first 1000
    pipelines (another macOS's) all go. In a folder of its own (HV_PVG_ARCHIVE_DIR). */
 
 @interface NSObject (HvReplayArchive)
 - (id)pipelineState:(uint32_t)tag descriptor:(id)descriptor error:(NSError **)err;
-- (void)saveArchive;
+- (void)saveArchive:(BOOL)wait;
 @end
 
 enum { KERNELS = 1600, FILES = 48, STALE = 1000 };
@@ -71,7 +71,7 @@ static void ask(id r, int k) {
 static void ask_range(id r, int lo, int hi, int per) {
     for (int k = lo; k < hi; k++) {
         ask(r, k);
-        if (per && (k - lo + 1) % per == 0) [r saveArchive];
+        if (per && (k - lo + 1) % per == 0) [r saveArchive:YES];
     }
 }
 

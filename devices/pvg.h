@@ -22,5 +22,7 @@ void hv_pvg_poll(void);
 /* Mac: the screen now, as the --screenshot PNG, even when the guest has not drawn since (testing). */
 void hv_pvg_shot_now(void);
 int hv_pvg_cursor(int *x, int *y);
+/* Lab (--layer WxH): a Metal layer of that size in no window, for the iPad's presenter to draw into (retained). */
+void *hv_pvg_offscreen_layer(int w, int h);
 
 #endif

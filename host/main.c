@@ -1147,6 +1147,15 @@ int main(int argc, char **argv) {
             window = 1;
             continue;
         }
+        int lw, lh;
+        if (!strcmp(argv[i], "--layer") && i + 1 < argc && sscanf(argv[i + 1], "%dx%d", &lw, &lh) == 2) {
+            /* With --phone: the iPad's presenter draws every frame into a layer in no window, as on the iPad (the
+               scroll trace times them). */
+            hv_vm_set_display_layer(hv_pvg_offscreen_layer(lw, lh));
+            memmove(&argv[i], &argv[i + 2], (size_t)(argc - i - 2) * sizeof *argv);
+            argc -= 2, i--;
+            continue;
+        }
         if (!strcmp(argv[i], "--phone")) {
             /* Test iOS's setup on the Mac: no graphics framework, split JIT mapping. */
             use_pvg = 0;
