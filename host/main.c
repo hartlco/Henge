@@ -650,24 +650,13 @@ static void *input_thread(void *unused) {
             fprintf(stderr, "\n");
         }
         else if (sscanf(line, "setcsr %llx", &csr_poke) == 1) { /* lab: the kernel's live csr_config, through its own tables */
-            HvCpu *c0 = hv_vm_cpu(0);
-            if (!c0->vbar_el1) {
-                fprintf(stderr, "hengevm: setcsr: no kernel vectors yet\n");
+            uint32_t was = 0;
+            uint64_t va = 0;
+            if (hv_vm_sip_poke((uint32_t)csr_poke, &was, &va) != 0) {
+                fprintf(stderr, "hengevm: setcsr: no csr_config yet (csr_check not found in the kernel's text)\n");
             } else {
-                /* csr_config, from VBAR_EL1: the runtime vectors are the table at unslid 0xfffffe0007d7f000, and
-                    csr_config at 0xfffffe00077b4350 in the VMAPPLE kernelcache (docs/sip-off.md). */
-                uint64_t va = c0->vbar_el1 - 0x5CACB0ull;
-                HvWalk wv;
-                hv_mmu_walk(c0, va, HV_ACC_READ, 1, &wv);
-                uint32_t *p = !wv.fsc ? hv_phys_ptr(hv_vm_machine(), wv.pa, 4) : NULL;
-                if (!p) {
-                    fprintf(stderr, "hengevm: setcsr: %#llx does not translate (fsc %u)\n", (unsigned long long)va, (unsigned)wv.fsc);
-                } else {
-                    uint32_t was = *p;
-                    *p = (uint32_t)csr_poke;
-                    fprintf(stderr, "hengevm: setcsr: csr_config %#x -> %#x at VA %#llx (PA %#llx)\n",
-                            was, (uint32_t)csr_poke, (unsigned long long)va, (unsigned long long)wv.pa);
-                }
+                fprintf(stderr, "hengevm: setcsr: csr_config %#x -> %#x at VA %#llx\n", was, (uint32_t)csr_poke,
+                        (unsigned long long)va);
             }
         }
         else if (!strncmp(line, "devstate", 8)) { /* debugging: what each device has been asked and not answered */

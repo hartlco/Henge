@@ -11,8 +11,8 @@ enum EngineTuning {
     static let groupsKey = "henge.perf.groups"
     static let sipKey = "henge.perf.sip"
 
-    /// System Integrity Protection as the next Mac boots (docs/sip-off.md): the device-tree fixup writes
-    /// /chosen/asmb lp-sip0 for that boot — nothing on disk changes. Standard leaves the tree's SIP part alone.
+    /// System Integrity Protection as the next Mac boots (docs/sip-off.md): the engine holds the kernel's live
+    /// csr_config for that boot — nothing on disk changes. Standard leaves it at the installer's policy.
     enum SIPMode: Int, CaseIterable, Identifiable {
         case standard = 0
         case filesystemOnly = 1
@@ -28,8 +28,8 @@ enum EngineTuning {
             }
         }
 
-        /// The engine setting (HV_SIP) that writes it: CSR_ALLOW_UNRESTRICTED_FS (0x2), or what a real
-        /// `csrutil disable` leaves in the LocalPolicy (0x7f; the kernel strips the AppleInternal bit).
+        /// The engine setting (HV_SIP) that holds it: CSR_ALLOW_UNRESTRICTED_FS (0x2), or what a real
+        /// `csrutil disable` leaves (0x7f; the kernel strips the AppleInternal bit).
         var engineValue: String? {
             switch self {
             case .standard: return nil

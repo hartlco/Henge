@@ -578,6 +578,7 @@ static void test_scan_thread_lifetime(void) {
 
 int main(void) {
     setenv("HV_HIDE_VMM", "0", 1); /* the identity tests: nothing else to do */
+    setenv("HV_SIP_DT", "1", 1); /* the SIP tests cover the lab device-tree write; the app uses the live variable */
     test_vmm();
     test_both();
     test_name_only();

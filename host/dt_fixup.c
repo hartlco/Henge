@@ -145,15 +145,15 @@ static void mismatch(const char *prop, const uint8_t *data, uint32_t len, const 
             prop, len, (int)(len < 60 ? len : 60), (const char *)data, stock, want);
 }
 
-/* HV_SIP=0xNN (lab): the Mac boots with that System Integrity Protection configuration. XNU's csr_bootstrap, one of
-   the first things the kernel does, reads it from /chosen/asmb "lp-sip0" — a u64 whose low 32 bits are the
-   csr_config bitfield (csr.h's CSR_ALLOW_*; 0 is as restrictive as the property being absent, which is what the
-   firmware does when SIP is on). iBoot copies the lp-* properties from the booted volume's LocalPolicy, so on the
-   virtual Mac lp-sip0 is absent, and iBoot's own last pass over the tree re-emits asmb with each property's name
-   and value from the live tree but its size from iBoot's model (lab, 2026-12-10): a slot whose size we change
-   comes back at its model size, and a 48-byte lp-sip0 is not the u64 the kernel takes. So the write takes over
-   lp-stng, a u64 in the model: the name changes, the size does not, and the re-emission keeps it. An lp-sip0
-   already present is updated in place. */
+/* HV_SIP_DT=1 (lab, on top of HV_SIP=0xNN): the Mac boots with that System Integrity Protection configuration.
+   XNU's csr_bootstrap, one of the first things the kernel does, reads it from /chosen/asmb "lp-sip0" — a u64 whose
+   low 32 bits are the csr_config bitfield (csr.h's CSR_ALLOW_*; 0 is as restrictive as the property being absent,
+   which is what the firmware does when SIP is on). iBoot copies the lp-* properties from the booted volume's
+   LocalPolicy, so on the virtual Mac lp-sip0 is absent, and iBoot's own last pass over the tree re-emits asmb with
+   each property's name and value from the live tree but its size from iBoot's model (lab, 2026-12-10): a slot whose
+   size we change comes back at its model size, and a 48-byte lp-sip0 is not the u64 the kernel takes. So the write
+   takes over lp-stng, a u64 in the model: the name changes, the size does not, and the re-emission keeps it. An
+   lp-sip0 already present is updated in place. */
 static int sip_want, sip_logged;
 static uint64_t sip_value;
 static const char sip0name[32] = "lp-sip0"; /* the 32-byte name field, NUL-padded */
@@ -454,7 +454,10 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     hide_vmm = !hv ? 60 : atoi(hv) <= 0 ? 0 : atoi(hv) < 30 ? 60 : atoi(hv);
     vmm_now = 0;
     const char *sv = getenv("HV_SIP");
-    sip_want = sv && *sv;
+    /* The live variable (host/vm.c) is what the app uses. The device-tree write is a lab-only attempt at a
+       boot-time route: HV_SIP_DT makes it run too, because taking over lp-stng is not something to do on a
+       kernel whose local-policy handling has not been checked (docs/sip-off.md). */
+    sip_want = sv && *sv && getenv("HV_SIP_DT") != NULL;
     sip_value = sip_want ? strtoull(sv, NULL, 0) : 0;
     sip_logged = 0;
     sip_slot_off = 0;

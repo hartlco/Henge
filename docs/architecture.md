@@ -6,8 +6,8 @@ apps have no hypervisor access. The engine is built and tested on the Mac
 (`build/hengevm`) and linked into the iPhone app (`make ios-lib`).
 
 The guest's terminal power requests and iOS session cleanup are described in
-[Guest shutdown](guest-shutdown.md). The lab's SIP-off boots, which the same
-device-tree fixup that names the Mac can arrange, are described in
+[Guest shutdown](guest-shutdown.md). The lab's SIP-off boots, where the engine
+finds and holds the kernel's live `csr_config`, are described in
 [Boots with SIP disabled](sip-off.md).
 
 ## Layout

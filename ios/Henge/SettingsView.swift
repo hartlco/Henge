@@ -57,7 +57,7 @@ struct SettingsView: View {
         case .filesystemOnly: what = "The Mac boots with filesystem protections off (0x2); SIP's other protections stay on."
         case .off: what = "The Mac boots with SIP off (0x7f), the configuration a Mac disabled from Recovery has."
         }
-        return what + " SIP protects system files and Apple's own services; with it off, things running as root can change them. The configuration is written into the Mac's boot tree for that boot only — nothing on disk changes, and On restores the installer's policy at the next boot. Applies the next time a Mac starts; Henge Helper in the Mac's menu bar shows the state."
+        return what + " SIP protects system files and Apple's own services; with it off, things running as root can change them. The configuration is held in the Mac's memory for that boot only — nothing on disk changes, and On restores the installer's policy at the next boot. Applies the next time a Mac starts; Henge Helper in the Mac's menu bar shows the state."
     }
 
     var body: some View {

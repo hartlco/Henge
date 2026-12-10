@@ -61,6 +61,11 @@ int hv_vm_boot_display(HvBootDisplay *d);
 /* Extra device work on CPU 0 each tick (Mac graphics). Set before hv_vm_start. */
 void hv_vm_set_poll(void (*poll)(void));
 
+/* The lab's setcsr: write the guest kernel's live SIP configuration (HV_SIP's variable) by hand. The locator reads
+   the kernel's own csr_check, so it works on every macOS version Henge runs. 0 on success, -1 if the kernel's text
+   or the variable cannot be reached; *was gets the value before the write and *va its address. */
+int hv_vm_sip_poke(uint32_t value, uint32_t *was, uint64_t *va);
+
 /* Runs CPU 0 on a new thread (unless the caller runs it: cpu0 = 0), the other
    CPUs and the 1 ms kicker. on_exit is called on CPU 0's thread when the
    machine stops (powered off, a fatal error, or hv_vm_stop), after the disks

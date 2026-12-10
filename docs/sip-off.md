@@ -22,20 +22,46 @@ from), `0x2` for **Filesystem protections off** (`launchctl`'s bit). No reboot
 side effects: it is only the RAM the boot built, and a Mac started with On (or
 without `HV_SIP`) is untouched.
 
-Where the variable is: the VMAPPLE kernelcache (Sequoia 24G90) holds the real
-exception vectors at unslid `0xfffffe0007d7f000` and `csr_config` at
-`0xfffffe00077b4350`; at runtime the vectors are what the guest wrote to
-`VBAR_EL1` (which Henge already tracks for its kernel log), so
-`csr_config = VBAR_EL1 - 0x5CACB0`. The engine walks CPU 0's own page tables for
-that address (`hv_mmu_walk`, the `dis` lab command uses it too) and writes the
-physical page under its mapping; the page is read-only to the guest after
-lockdown, which a physical write does not care about. It ignores the low
-`VBAR_EL1` iBoot itself runs with and re-translates when the kernel's vectors
-come up, then re-applies the write on every poll (`host/vm.c`): in the lab
-`csr_bootstrap` set 0 a few milliseconds after the engine's first write, and
-the next poll put the chosen value back — two `the kernel's csr_config 0 ->
-0x6f` lines in the log. By the time launchd and `csrutil` run, the
-configuration is the chosen one.
+Where the variable is differs from build to build, and a fixed distance is how
+the first version broke other macOS releases: `VBAR - 0x5CACB0` is 24G90's, and
+on 25G83/26B123 it lands in `__TEXT_EXEC`, so writing `0x6f` there stopped the
+boot. The engine now finds it the way the kernel itself uses it: `csr_check`
+loads `csr_config` at its start, and that function has the same shape from
+Darwin 22 through 27:
+
+```
+adrp x8, page          ; 22G120/23G93 start with bti c before this
+ldr  w8, [x8, #off]    ; csr_config
+and  w9, w8, #imm
+orr  w10, w9, #8
+mov  w11, #0x11
+tst  w8, w11
+csel w8, w9, w10, eq
+bics wzr, w0, w8
+cset w0, ne
+ret
+```
+
+The engine copies the kernel's text a megabyte at a time, starting at
+`VBAR_EL1` (16 MB is enough: every shipped kernel puts `csr_check` 4.6–5.8 MB
+after the vectors), through CPU 0's own page tables. `host/csr.c` finds that
+sequence and reads the `adrp`/`ldr` pair's target. It accepts it only when it
+is below the vectors and in kernel space, then walks the tables for it and
+writes the physical page (read-only to the guest after lockdown, which a
+physical write does not care about). The write is re-applied every poll, so
+`csr_bootstrap` setting 0 a few milliseconds later cannot win. If the function
+cannot be found, the engine writes nothing and leaves SIP on: a Mac that does
+not boot is worse than a Mac with SIP on.
+
+The distances the shipped kernels have (for reading a `setcsr`/trace by hand):
+
+| release | Darwin | `VBAR - csr_config` |
+| --- | --- | --- |
+| 22G120 | 22.6.0 | `0x5042B0` |
+| 23G93 | 23.6.0 | `0x54B5C8` |
+| 24G90 | 24.6.0 | `0x5CACB0` |
+| 25G83 | 25.6.0 | `0x2370EA0` |
+| 26B123 | 27.2.0 | `0x257DC08` |
 
 The device-tree fixup is *not* relied on for this. Its route is documented
 below because it is what a proper boot-time configuration would need.
@@ -46,7 +72,10 @@ XNU's `csr_bootstrap` (`bsd/kern/kern_csr.c`) runs at startup rank first and
 takes a configuration from `/chosen/asmb "lp-sip0"` when firmware put one
 there: a u64 whose low 32 bits are the `csr_config` bitfield. (The VMAPPLE
 kernel does contain this path; its kernelcache names `lp-sip0`/`lp-sip1`.)
-Henge's device-tree fixup can write such a property into the boot tree:
+Henge's device-tree fixup can write such a property into the boot tree. This is
+lab-only and off by default (`HV_SIP_DT=1` on top of `HV_SIP`): the live
+variable above is what the app uses, and taking over `lp-stng` is not something
+to do on a kernel whose local-policy handling has not been checked.
 
 - The ADT is packed, so nothing can be resized: iBoot's own last pass over the
   tree re-emits `asmb` with each property's name from the live tree but its
@@ -75,13 +104,16 @@ uses meanwhile.
   Settings toggle.
 - Autopilot: `env HV_SIP 0x6f` before the `mac` line.
 - Native lab: `env HV_SIP=0x6f build/hengevm --rom … --disk … --aux … --ecid …`.
-  The `setcsr 0xNN` input line writes the live value by hand (it prints what it
-  saw and what it wrote), and `sipdump` logs the boot tree's `/chosen/asmb`.
+  The `setcsr 0xNN` input line writes the live value by hand (it finds the
+  variable through the kernel's text and prints what it saw and what it wrote);
+  `HV_SIP_DT=1` also runs the device-tree write, and `sipdump` logs the boot
+  tree's `/chosen/asmb`.
 
-Expected engine log line, once the kernel's vectors are up:
+Expected engine log lines, once the kernel's vectors are up:
 
 ```
-hengevm: SIP: the kernel's csr_config 0 -> 0x6f
+hengevm: SIP: csr_config at VA 0xfffffe0017240350 (csr_check found in the kernel's text)
+hengevm: SIP: the kernel's csr_config 0 -> 0x6f (VA 0xfffffe0017240350, PA 0x75240350)
 ```
 
 ## Validation (lab, 2026-12-10, native lab guest, Sequoia 24G90)
@@ -99,15 +131,24 @@ hengevm: SIP: the kernel's csr_config 0 -> 0x6f
 - The device-tree write was verified to place `lp-sip0 = 0x7f` in the boot
   tree, and the kernel's own tree (I/O Registry) showed it in one boot; the
   live mechanism is what is used because the boot-time read proved unreliable.
+  It is now behind `HV_SIP_DT=1` for the lab.
 - Henge Helper in the guest's menu bar reads `csr_get_active_config` and shows
   "System Integrity Protection: on / filesystem protections off / off /
   custom (0x…)" with a mark on the iPad glyph.
 - The automatic path (the one the Settings toggle uses) logs, with no lab
-  input at all: `SIP: csr_config at PA 0x75240350 (VBAR 0xfffffe001780b000)`,
-  then `SIP: the kernel's csr_config 0 -> 0x6f` — and again a few milliseconds
-  later, because `csr_bootstrap` had set the variable back to 0 in between.
-  (`setcsr 0xNN` remains as a manual lab command that prints what it sees and
-  writes.)
+  input at all: `SIP: csr_config at VA … (csr_check found in the kernel's
+  text)`, then `SIP: the kernel's csr_config 0 -> 0x6f (VA …, PA …)` — and
+  again a few milliseconds later, because `csr_bootstrap` had set the variable
+  back to 0 in between. (`setcsr 0xNN` remains as a manual lab command that
+  prints what it sees and writes.)
+- The locator was checked against the kernelcaches of all five releases Henge
+  installs (22G120, 23G93, 24G90, 25G83, 26B123): `build/test_csr` names each
+  build's `csr_config` from its own `csr_check`.
+- The first version's fixed `VBAR - 0x5CACB0` was 24G90's distance only. On
+  the others it lands in `__TEXT_EXEC` — for 26B123 at `0x9E6B350`, an
+  instruction in kernel text — and the engine's write stopped the Mac booting.
+  That is the failure this locator replaces; an unknown kernel now leaves SIP
+  on instead of being written to.
 
 ## What it unblocks
 
@@ -142,8 +183,12 @@ as such.
 ## Regression checks
 
 ```sh
+make build/test_csr && build/test_csr
 make build/test_dt_fixup && build/test_dt_fixup
 ```
+
+`test_csr` holds the five kernels' `csr_check` bodies and checks that each names
+its own `csr_config`, and that a damaged function or a low target is refused.
 
 The device-tree cases cover the `lp-stng` takeover (the name changes, the value
 changes, the count and neighbours do not), the in-place update of an existing
