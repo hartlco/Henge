@@ -30,6 +30,7 @@ struct SettingsView: View {
     @AppStorage(EngineTuning.superblocksKey) private var superblocks = true
     @AppStorage(EngineTuning.groupsKey) private var groups = true
     @AppStorage(JITBootstrap.codeCacheKey) private var codeCacheMB = JITBootstrap.defaultCodeCacheMB
+    @AppStorage(EngineTuning.sipKey) private var sip = EngineTuning.SIPMode.standard
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @AppStorage(InstantResume.key) private var instantResume = false
 
@@ -46,6 +47,17 @@ struct SettingsView: View {
         case .intercept:
             return "Activates the camera in order to intercept volume keys properly. This causes the volume keys to behave in the same way a mouse's buttons do, but it causes higher temperatures, as the camera is always on."
         }
+    }
+
+    /// The SIP footer: what the chosen configuration is, that it is per boot, and what it costs.
+    private var sipDescription: String {
+        let what: String
+        switch sip {
+        case .standard: what = "The Mac keeps the SIP configuration its installer made."
+        case .filesystemOnly: what = "The Mac boots with filesystem protections off (0x2); SIP's other protections stay on."
+        case .off: what = "The Mac boots with SIP off (0x7f), the configuration a Mac disabled from Recovery has."
+        }
+        return what + " SIP protects system files and Apple's own services; with it off, things running as root can change them. The configuration is written into the Mac's boot tree for that boot only — nothing on disk changes, and On restores the installer's policy at the next boot. Applies the next time a Mac starts; Henge Helper in the Mac's menu bar shows the state."
     }
 
     var body: some View {
@@ -141,6 +153,15 @@ struct SettingsView: View {
                     Text("A bigger code cache empties less often, but takes more memory (about 1.75 times its size) and leaves less for the Mac. 512 MB is the default: emptying it takes a few milliseconds. To apply a change, close Henge in the app switcher and open it again. If JIT stops turning on with a bigger one, go back to 512 MB.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Text("macOS draws a frame for every refresh: 30 Hz leaves the most of the emulated CPU to apps, at the cost of choppier animation; 60 Hz is smoother. Faster disk writes order them without waiting for a full sync; a sudden power loss could lose the last ones. Quicker wake keeps an idle CPU watching for work for 50 µs, at some battery cost. Grouped memory accesses check a page once for several accesses next to each other, at the cost of a little more code. Superblocks let translated code run past conditional branches. Changes apply the next time a Mac starts.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .listRowBackground(Desk.card)
+                Section("System Integrity Protection") {
+                    Picker("SIP", selection: $sip) {
+                        ForEach(EngineTuning.SIPMode.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.menu)
+                    Text(sipDescription)
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)

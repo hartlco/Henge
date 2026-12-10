@@ -18,6 +18,7 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include "dispatch.h"
+#include "dt_fixup.h"
 #include "exception.h"
 #include "mmu.h"
 #include "pvg.h"
@@ -626,6 +627,7 @@ static void *input_thread(void *unused) {
             }
         }
         else if (!strcmp(line, "shot")) hv_pvg_shot_now(); /* the --screenshot PNG now, though the screen is static */
+        else if (!strcmp(line, "sipdump")) hv_dt_fixup_sip_dump(); /* lab: the SIP slot and where boot_args points */
         else if (!strncmp(line, "save ", 5)) save_now(line + 5, 0);
         else if (!strncmp(line, "saveexit ", 9)) save_now(line + 9, 1);
         else if (!strncmp(line, "linkflap", 8)) hv_vm_link_flap();

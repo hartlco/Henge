@@ -277,13 +277,11 @@ static void test_adt(void) {
     (void)again;
 }
 
-/* /chosen/asmb, as the boot's LocalPolicy leaves it: u32 bools around the 48-byte lp-rpnh the SIP write takes
-   over (or an lp-sip0 already there, updated in place). The product child after chosen is only reachable when the
-   whole modified asmb still parses, so a walk that reaches it proves the packed rewrite left the tree walkable. */
+/* /chosen/asmb as the boot's LocalPolicy leaves it: u32 bools and the 8-byte lp-stng the SIP write takes over
+   (or an lp-sip0 already there, updated in place). The product child after chosen is only reachable when the whole
+   modified asmb still parses, so a walk that reaches it proves the rewrite left the tree walkable. */
 static uint32_t asmb_off; /* asmb's {prop_count, child_count}, for the count check */
-static void build_adt_asmb(uint32_t rpnh_size, uint32_t sip0_size) {
-    uint8_t rpnh[52];
-    for (uint32_t i = 0; i < sizeof rpnh; i++) rpnh[i] = (uint8_t)(0x40 + i);
+static void build_adt_asmb(uint32_t stng_size, uint32_t sip0_size) {
     apos = 0;
     memset(adt, 0, sizeof adt);
     a_u32(1); /* root: model; two children */
@@ -293,12 +291,12 @@ static void build_adt_asmb(uint32_t rpnh_size, uint32_t sip0_size) {
     a_u32(1);
     a_prop("name", "chosen\0", 7);
     asmb_off = apos;
-    a_u32(4); /* asmb: name, lp-smb0, lp-rpnh|lp-sip0, lp-sip1 */
+    a_u32(3 + (stng_size ? 1 : 0) + (sip0_size ? 1 : 0)); /* asmb: name, lp-smb0, [lp-stng], [lp-sip0], lp-sip1 */
     a_u32(0);
     a_prop("name", "asmb\0", 5);
     a_prop("lp-smb0", "\1\0\0\0", 4); /* Reduced security: must stay as it is */
+    if (stng_size) a_prop("lp-stng", "\1\0\0\0\0\0\0\0", stng_size);
     if (sip0_size) a_prop("lp-sip0", "\x77\0\0\0\0\0\0\0", sip0_size);
-    else a_prop("lp-rpnh", (const char *)rpnh, rpnh_size);
     a_prop("lp-sip1", "\0\0\0\0", 4); /* must stay where it is */
     a_u32(1); /* product: product-name only */
     a_u32(0);
@@ -313,29 +311,27 @@ static uint64_t get64le(const uint8_t *p) {
     return v;
 }
 
-/* HV_SIP: the value goes into /chosen/asmb lp-sip0, out of the packed lp-rpnh slot; a second and a restored pass
-   change nothing new. */
+/* HV_SIP: the value goes into /chosen/asmb lp-sip0, taking over the 8-byte lp-stng slot (the size iBoot's own
+   re-emission of the tree keeps); a second and a restored pass change nothing new. */
 static void test_sip(void) {
     setenv("HV_HIDE_VMM", "0", 1);
-    build_adt_asmb(48, 0);
+    build_adt_asmb(8, 0);
     uint8_t original[sizeof adt];
     memcpy(original, adt, apos);
+    uint8_t *stng = memmem(adt, apos, "lp-stng", 7);
     uint8_t *sip1 = memmem(adt, apos, "lp-sip1", 7);
-    uint8_t *rpnh = memmem(adt, apos, "lp-rpnh", 7);
-    CHECK(sip1 && rpnh);
+    CHECK(stng && sip1);
     setenv("HV_SIP", "0x2", 1); /* CSR_ALLOW_UNRESTRICTED_FS (csr.h): the bits the kernel takes as-is */
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, "iPhone 17 Pro", NULL) == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
-    CHECK(get32le(adt + asmb_off) == 5);              /* one property more */
-    CHECK(memmem(adt, apos, "lp-rpnh", 7) == NULL);   /* its slot became */
-    uint8_t *sip0 = memmem(adt, apos, "lp-sip0", 7);  /* ...the new property */
-    CHECK(sip0 && sip0[32] == 8 && sip0[33] == 0 && sip0[34] == 0 && sip0[35] == 0);
+    CHECK(get32le(adt + asmb_off) == 4);              /* the rename adds nothing */
+    CHECK(memmem(adt, apos, "lp-stng", 7) == NULL);   /* the slot carries */
+    uint8_t *sip0 = memmem(adt, apos, "lp-sip0", 7);  /* ...the property */
+    CHECK(sip0 == stng);                              /* in place: the same header */
     if (!sip0) return;
+    CHECK(sip0[32] == 8 && sip0[33] == 0 && sip0[34] == 0 && sip0[35] == 0);
     CHECK(get64le(sip0 + 36) == 2);
-    uint8_t *pad = memmem(adt, apos, "henge-pad", 9); /* ...and the filler that keeps the 84 bytes */
-    CHECK(pad == sip0 + 44);
-    CHECK(pad && pad[32] == 4 && pad[33] == 0 && pad[34] == 0 && pad[35] == 0 && get32le(pad + 36) == 0);
-    CHECK(memmem(adt, apos, "lp-sip1", 7) == sip1);   /* nothing after the slot moved */
+    CHECK(memmem(adt, apos, "lp-sip1", 7) == sip1);   /* nothing moved */
     CHECK(sip1[32] == 4 && get32le(sip1 + 36) == 0);
     CHECK(memmem(adt, apos, "iPhone 17 Pro", 13));    /* the walk did reach the product child after asmb */
     /* The final tree is re-patched every poll: a second pass changes nothing, and a restored tree is written again. */
@@ -343,11 +339,11 @@ static void test_sip(void) {
     memcpy(done, adt, apos);
     hv_dt_fixup_poll();
     CHECK(memcmp(done, adt, apos) == 0);
-    memcpy(adt, original, apos); /* iBoot (or the guest) puts the original slot back */
+    memcpy(adt, original, apos); /* iBoot (or the guest) puts the original property back */
     hv_dt_fixup_poll();
     uint8_t *again = memmem(adt, apos, "lp-sip0", 7);
-    CHECK(get32le(adt + asmb_off) == 5 && again && get64le(again + 36) == 2);
-    CHECK(memmem(adt, apos, "lp-rpnh", 7) == NULL);
+    CHECK(get32le(adt + asmb_off) == 4 && again && get64le(again + 36) == 2);
+    CHECK(memmem(adt, apos, "lp-stng", 7) == NULL);
     /* A fresh start walks the modified tree whole (hv_dt_fixup_tree refuses a tree the walk does not consume): the
        model rewrite below only happens if the tree, asmb included, still parses. */
     hv_dt_fixup_stop();
@@ -358,19 +354,21 @@ static void test_sip(void) {
     unsetenv("HV_SIP");
 }
 
-/* An lp-sip0 already in asmb (a configured Mac): updated in place, no property added, nothing else touched. */
+/* An lp-sip0 already in asmb (a configured Mac): updated in place, the lp-stng slot left as it is. */
 static void test_sip_existing(void) {
     setenv("HV_HIDE_VMM", "0", 1);
-    build_adt_asmb(48, 8);
+    build_adt_asmb(8, 8);
     uint8_t *sip0 = memmem(adt, apos, "lp-sip0", 7);
-    CHECK(sip0 && get64le(sip0 + 36) == 0x77);
+    uint8_t *stng = memmem(adt, apos, "lp-stng", 7);
+    CHECK(sip0 && stng && get64le(sip0 + 36) == 0x77 && get64le(stng + 36) == 1);
     setenv("HV_SIP", "0x800", 1);
     CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL) == 1);
     CHECK(hv_dt_fixup_tree(0, apos) == 1);
-    CHECK(get32le(adt + asmb_off) == 4);
-    CHECK(memmem(adt, apos, "lp-sip0", 7) == sip0);
+    CHECK(get32le(adt + asmb_off) == 5);
+    CHECK(memmem(adt, apos, "lp-sip0", 7) == sip0);   /* in place */
     CHECK(get64le(sip0 + 36) == 0x800);
-    CHECK(memmem(adt, apos, "henge-pad", 9) == NULL);
+    CHECK(memmem(adt, apos, "lp-stng", 7) == stng);   /* untouched */
+    CHECK(get64le(stng + 36) == 1);
     uint8_t done[sizeof adt];
     memcpy(done, adt, apos);
     hv_dt_fixup_poll();
@@ -379,13 +377,14 @@ static void test_sip_existing(void) {
     unsetenv("HV_SIP");
 }
 
-/* No room (wrong lp-rpnh size), nothing to replace, or the value is not the u64 the kernel reads: leave the tree. */
+/* No 8-byte slot to carry it, or an lp-sip0 of the wrong size: leave the tree. */
 static void test_sip_refused(void) {
     setenv("HV_HIDE_VMM", "0", 1);
     setenv("HV_SIP", "0x2", 1);
-    for (int k = 0; k < 3; k++) {
-        if (k == 0) build_adt_asmb(52, 0);      /* lp-rpnh of another size */
-        else if (k == 1) build_adt_asmb(48, 4); /* an lp-sip0 the kernel would panic on (it needs 8 bytes) */
+    for (int k = 0; k < 4; k++) {
+        if (k == 0) build_adt_asmb(4, 0);       /* an lp-stng of another size */
+        else if (k == 1) build_adt_asmb(0, 0);  /* no slot at all */
+        else if (k == 2) build_adt_asmb(8, 4);  /* an lp-sip0 the kernel would panic on (it needs 8 bytes) */
         else { /* no /chosen/asmb at all */
             apos = 0;
             memset(adt, 0, sizeof adt);
@@ -418,7 +417,7 @@ static void test_sip_scan(void) {
     CHECK(ram != NULL);
     if (!ram) return;
     setenv("HV_HIDE_VMM", "0", 1);
-    build_adt_asmb(48, 0);
+    build_adt_asmb(8, 0);
     uint64_t adt_off = 0x10000;
     memcpy(ram + adt_off, adt, apos);
     uint64_t ba = 0x8000; /* 0x4000-aligned: where find_boot_args_tree looks */
@@ -435,8 +434,8 @@ static void test_sip_scan(void) {
     CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL) == 1);
     hv_dt_fixup_poll(); /* one pass finds boot_args and writes the SIP value */
     uint8_t *sip0 = memmem(ram + adt_off, apos, "lp-sip0", 7);
-    CHECK(get32le(ram + adt_off + asmb_off) == 5 && sip0 && get64le(sip0 + 36) == 2);
-    CHECK(memmem(ram + adt_off, apos, "lp-rpnh", 7) == NULL);
+    CHECK(get32le(ram + adt_off + asmb_off) == 4 && sip0 && get64le(sip0 + 36) == 2);
+    CHECK(memmem(ram + adt_off, apos, "lp-stng", 7) == NULL);
     hv_dt_fixup_stop();
     unsetenv("HV_SIP");
     free(ram);

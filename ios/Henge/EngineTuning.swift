@@ -9,6 +9,35 @@ enum EngineTuning {
     static let wfiSpinKey = "henge.perf.wfiSpin"
     static let fastFlushKey = "henge.perf.fastFlush"
     static let groupsKey = "henge.perf.groups"
+    static let sipKey = "henge.perf.sip"
+
+    /// System Integrity Protection as the next Mac boots (docs/sip-off.md): the device-tree fixup writes
+    /// /chosen/asmb lp-sip0 for that boot — nothing on disk changes. Standard leaves the tree's SIP part alone.
+    enum SIPMode: Int, CaseIterable, Identifiable {
+        case standard = 0
+        case filesystemOnly = 1
+        case off = 2
+
+        var id: Int { rawValue }
+
+        var title: String {
+            switch self {
+            case .standard: return "On (default)"
+            case .filesystemOnly: return "Filesystem protections off"
+            case .off: return "Off"
+            }
+        }
+
+        /// The engine setting (HV_SIP) that writes it: CSR_ALLOW_UNRESTRICTED_FS (0x2), or what a real
+        /// `csrutil disable` leaves in the LocalPolicy (0x7f; the kernel strips the AppleInternal bit).
+        var engineValue: String? {
+            switch self {
+            case .standard: return nil
+            case .filesystemOnly: return "0x2"
+            case .off: return "0x7f"
+            }
+        }
+    }
 
     static let defaults: [String: String] = [
         // 60, not 120: every frame macOS draws is emulated and replayed, so 120 Hz
@@ -44,6 +73,8 @@ enum EngineTuning {
         if d.object(forKey: groupsKey) as? Bool == false { env["HV_GROUPS"] = "0" }
         if d.bool(forKey: wfiSpinKey) { env["HV_WFI_SPIN"] = "50" }
         if d.object(forKey: fastFlushKey) as? Bool == false { env["HV_FLUSH"] = "0" }
+        // SIP: off by default, so the tree's own configuration stays; henge-env.txt can still override it below.
+        if let v = (SIPMode(rawValue: d.integer(forKey: sipKey)) ?? .standard).engineValue { env["HV_SIP"] = v } else { unsetenv("HV_SIP") }
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         // GPU command trace: on while Documents/trace-on exists (it is checked every frame, so it can be toggled live).
         env["HV_PVG_TRACE_FILE"] = docs.appendingPathComponent("trace-on").path

@@ -1,5 +1,6 @@
 // Henge Helper: the menu bar app inside macOS on a Henge virtual Mac. It shows the iPad's temperature (the Mac shows
-// the iPad's battery as its own) and what the emulation is doing, keeps the clipboard in step with the device (text, rich text, links and images), keeps
+// the iPad's battery as its own) and what the emulation is doing, the Mac's System Integrity Protection state (on,
+// filesystem protections off, or off — a mark on the iPad glyph and a line in the menu), keeps the clipboard in step with the device (text, rich text, links and images), keeps
 // the shared folder mounted, turns Henge's macOS tweaks on and off, asks Henge to pause the Mac (on request, or
 // offered when the iPad runs hot), and shuts macOS down when the iPad's Shut Down asks. It talks to host/share.c at 10.0.2.4, which only exists inside Henge, and updates
 // itself when the Henge app brings a newer version. Installed by "curl -s http://10.0.2.4/.henge/install | sh".
@@ -11,6 +12,9 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
+
+// The kernel's active SIP configuration (bsd/sys/csr.h's csr_config_t), the same call csrutil reads it with.
+extern int csr_get_active_config(uint32_t *config);
 
 #ifndef HENGE_HELPER_VERSION
 #define HENGE_HELPER_VERSION "1"
@@ -135,6 +139,8 @@ static void shutDown(void) {
 @property(strong) NSDate *statusAt, *syncedAt;
 @property NSInteger lastChange;
 @property BOOL audioSaving, audioKnown, quietOn, quietKnown, busy;
+@property BOOL sipKnown;      /* csr_get_active_config answered */
+@property uint32_t sipConfig; /* ...with this (0: SIP fully on) */
 @property NSInteger downloadedMB; /* macOS updates downloaded and kept, -1 unknown */
 @property BOOL mlGPU; /* the CoreML MLE5Engine feature flag is off (see toggleMLGPU:) */
 @property(weak) NSMenuItem *quietItem, *removeItem; /* in the open menu, updated when their state comes in */
@@ -150,6 +156,7 @@ static NSString *const QuietOfferedKey = @"QuietMacOffered";
     (void)note;
     [NSUserDefaults.standardUserDefaults registerDefaults:@{SyncKey : @YES}];
     self.downloadedMB = -1;
+    [self refreshSIP];
     self.lastChange = NSPasteboard.generalPasteboard.changeCount;
     self.item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     self.item.menu = [NSMenu new];
@@ -207,6 +214,47 @@ static NSString *const QuietOfferedKey = @"QuietMacOffered";
 
 - (BOOL)connected { return self.statusAt && -self.statusAt.timeIntervalSinceNow < 90; }
 
+// ---- System Integrity Protection (docs/sip-off.md) ----
+
+- (void)refreshSIP {
+    uint32_t config = 0;
+    self.sipKnown = csr_get_active_config(&config) == 0;
+    self.sipConfig = config;
+}
+
+// nil when SIP is in its standard configuration; yellow when only filesystem protections are off; red otherwise.
+- (NSColor *)sipMarkColor {
+    if (!self.sipKnown || self.sipConfig == 0) return nil;
+    return (self.sipConfig & ~(uint32_t)0x10) == 0x2 ? NSColor.systemYellowColor : NSColor.systemRedColor;
+}
+
+// The menu's line. The kernel strips the AppleInternal bit, so a full `csrutil disable` reads 0x6f here.
+- (NSString *)sipLabel {
+    if (!self.sipKnown) return nil;
+    uint32_t c = self.sipConfig & ~(uint32_t)0x10;
+    if (c == 0) return @"System Integrity Protection: on";
+    if (c == 0x6f) return @"System Integrity Protection: off";
+    if (c == 0x2) return @"System Integrity Protection: filesystem protections off";
+    return [NSString stringWithFormat:@"System Integrity Protection: custom (0x%x)", c];
+}
+
+// What the tooltip adds when SIP is not plain on.
+- (NSString *)sipTrailer {
+    if (!self.sipKnown || self.sipConfig == 0) return @"";
+    return (self.sipConfig & ~(uint32_t)0x10) == 0x2 ? @", SIP: filesystem protections off" : @", SIP: off";
+}
+
+// The iPad glyph with a state dot in its corner: the menu bar shows SIP at a glance.
+- (NSImage *)badged:(NSImage *)image dot:(NSColor *)color {
+    return [NSImage imageWithSize:image.size flipped:NO drawingHandler:^BOOL(NSRect rect) {
+        [image drawInRect:rect];
+        NSRect dot = NSMakeRect(rect.size.width - 6.0, 1.0, 5.5, 5.5);
+        [color setFill];
+        [[NSBezierPath bezierPathWithOvalInRect:dot] fill];
+        return YES;
+    }];
+}
+
 - (NSString *)heat { return [self.status[@"thermal"] isKindOfClass:NSString.class] ? self.status[@"thermal"] : @"nominal"; }
 
 - (NSString *)heatLabel {
@@ -222,12 +270,20 @@ static NSString *const QuietOfferedKey = @"QuietMacOffered";
     // Hot: orange, very hot: red. The menu bar draws a template image in its own color, so the colored one is not one.
     // Hierarchical, not palette: one palette color fills the screen too, and the iPad becomes a solid block.
     NSColor *tint = [h isEqual:@"critical"] ? NSColor.systemRedColor : [h isEqual:@"serious"] ? NSColor.systemOrangeColor : nil;
-    if (tint && image) image = [image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:tint]];
-    image.template = tint == nil;
+    NSColor *sipMark = [self sipMarkColor]; // yellow: filesystem protections off, red: off or custom
+    if (image && (tint || sipMark)) { // with a dot the image shows its own colors: the glyph takes the menu bar's
+        image = [image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:tint ?: NSColor.labelColor]];
+        image.template = NO;
+        if (sipMark) image = [self badged:image dot:sipMark];
+    } else {
+        image.template = YES;
+    }
     button.image = image;
     button.imagePosition = image ? NSImageOnly : NSNoImage;
     button.title = image ? @"" : @"Henge";
-    button.toolTip = self.connected ? [NSString stringWithFormat:@"Henge: iPad temperature %@", self.heatLabel.lowercaseString] : @"Henge";
+    NSString *sip = [self sipTrailer];
+    button.toolTip = self.connected ? [NSString stringWithFormat:@"Henge: iPad temperature %@%@", self.heatLabel.lowercaseString, sip]
+                                   : [@"Henge" stringByAppendingString:sip];
 }
 
 // ---- the menu, built each time it opens ----
@@ -247,6 +303,7 @@ static NSMenuItem *info(NSString *title) {
 
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     [menu removeAllItems];
+    [self refreshSIP];
     if (self.connected) {
         [menu addItem:info([NSString stringWithFormat:@"iPad temperature: %@", self.heatLabel])];
         [menu addItem:NSMenuItem.separatorItem];
@@ -264,6 +321,8 @@ static NSMenuItem *info(NSString *title) {
     } else {
         [menu addItem:info(@"Henge is not answering")];
     }
+    NSString *sipLine = [self sipLabel];
+    if (sipLine) [menu addItem:info(sipLine)];
     [menu addItem:NSMenuItem.separatorItem];
     BOOL sync = [NSUserDefaults.standardUserDefaults boolForKey:SyncKey];
     [menu addItem:[self action:@"Sync Clipboard with iPad" selector:@selector(toggleSync:) on:sync]];

@@ -149,12 +149,23 @@ static void mismatch(const char *prop, const uint8_t *data, uint32_t len, const 
    the first things the kernel does, reads it from /chosen/asmb "lp-sip0" — a u64 whose low 32 bits are the
    csr_config bitfield (csr.h's CSR_ALLOW_*; 0 is as restrictive as the property being absent, which is what the
    firmware does when SIP is on). iBoot copies the lp-* properties from the booted volume's LocalPolicy, so on the
-   virtual Mac lp-sip0 is absent and cannot simply be appended: the ADT is packed. lp-rpnh (the 48-byte
-   remote-policy nonce hash, an anti-replay value the firmware checks and the kernel does not read) is the room:
-   {"lp-sip0", 8, value} then {"henge-pad", 4, 0} fill its 84 bytes exactly, the node's property count goes up by
-   one, and nothing after it moves. A property already there is updated in place. */
+   virtual Mac lp-sip0 is absent, and iBoot's own last pass over the tree re-emits asmb with each property's name
+   and value from the live tree but its size from iBoot's model (lab, 2026-12-10): a slot whose size we change
+   comes back at its model size, and a 48-byte lp-sip0 is not the u64 the kernel takes. So the write takes over
+   lp-stng, a u64 in the model: the name changes, the size does not, and the re-emission keeps it. An lp-sip0
+   already present is updated in place. */
 static int sip_want, sip_logged;
 static uint64_t sip_value;
+static const char sip0name[32] = "lp-sip0"; /* the 32-byte name field, NUL-padded */
+static uint64_t sip_slot_off; /* where lp-rpnh's header was, for the lab dump (absolute RAM offset) */
+static uint64_t ba_off;       /* where boot_args was found: its DeviceTreeP is re-read every poll */
+static int ba_known;
+/* Slots (lp-rpnh/lp-sip0 property headers) found in RAM by their names. The kernel may read its tree before
+   boot_args can be seen (the handoff precedes the scan by more than XNU's startup takes), so the write cannot
+   wait for that: the slot is enforced in place, in every copy, from the first scan pass on. */
+static uint64_t sip_slots[8];
+static int nsip_slots;
+static void sip_slot_remember(uint64_t off);
 
 static uint64_t adt_skip(const uint8_t *p, uint64_t avail, int depth) {
     if (depth > 64 || avail < 8) return 0;
@@ -218,38 +229,105 @@ static int adt_sip(uint8_t *root, uint64_t avail) {
     }
     uint8_t *node = root + c + a;
     uint64_t navail = avail - c - a;
+    /* The property the kernel reads has to survive iBoot's own last pass over the tree. That pass re-emits
+       asmb with each property's name and value from the live tree but its size from iBoot's model (lab,
+       2026-12-10): a slot we resize comes back at its model size, and a 48-byte lp-sip0 is not the u64
+       csr_bootstrap takes. So the write takes over lp-stng — a u64 in the model — instead: the name changes,
+       the size does not, and the re-emission keeps it. An lp-sip0 already present is updated in place. */
     uint32_t sz;
-    uint64_t have = adt_prop(node, navail, "lp-sip0", &sz);
-    if (have && sz != 8) {
+    uint64_t take = adt_prop(node, navail, "lp-sip0", &sz);
+    if (take && sz != 8) {
         if (!sip_logged++) fprintf(stderr, "hengevm: device tree: SIP: lp-sip0 is %u bytes, not the u64 the kernel takes; leaving it\n", sz);
         return 0;
     }
-    if (have) {
-        uint64_t cur;
-        memcpy(&cur, node + have + 36, 8);
-        if (cur == sip_value) return 0;
-        memcpy(node + have + 36, &sip_value, 8);
-    } else {
-        uint64_t slot = adt_prop(node, navail, "lp-rpnh", &sz);
-        if (!slot || sz != 48) {
-            if (!sip_logged++) fprintf(stderr, "hengevm: device tree: SIP: no 48-byte lp-rpnh in /chosen/asmb to take the place of; leaving SIP on\n");
+    if (!take) {
+        take = adt_prop(node, navail, "lp-stng", &sz);
+        if (!take || sz != 8) {
+            if (!sip_logged++) fprintf(stderr, "hengevm: device tree: SIP: no 8-byte lp-stng in /chosen/asmb to carry an lp-sip0; leaving SIP on\n");
             return 0;
         }
-        uint8_t *s = node + slot;
-        uint8_t pad[40] = {0}, sip[44] = {0};
-        strcpy((char *)pad, "henge-pad");
-        pad[32] = 4;
-        strcpy((char *)sip, "lp-sip0");
-        sip[32] = 8;
-        memcpy(sip + 36, &sip_value, 8);
-        memcpy(s + 44, pad, sizeof pad); /* the tail first: until the count goes up, nothing reads past lp-sip0's 8 bytes */
-        memcpy(s, sip, sizeof sip);
-        uint32_t n = le32(node) + 1;
-        memcpy(node, &n, 4);
     }
+    uint8_t *s = node + take;
+    uint64_t cur = 0;
+    memcpy(&cur, s + 36, 8);
+    if (!strncmp((const char *)s, "lp-sip0", 32) && cur == sip_value) return 0;
+    memcpy(s, sip0name, sizeof sip0name);
+    memcpy(s + 36, &sip_value, 8);
+    sip_slot_off = (uint64_t)(s - ram);
+    sip_slot_remember(sip_slot_off);
     fprintf(stderr, "hengevm: device tree: SIP configuration %#llx written to /chosen/asmb lp-sip0 after %.2f s\n",
             (unsigned long long)sip_value, now() - started);
     return 1;
+}
+
+/* ---- the slot itself, before there is a tree to walk ----
+
+   The property the kernel reads has to exist before csr_bootstrap does: it anchors on the slot, so a slot once
+   found is re-checked on every poll (1 ms) and made to carry lp-sip0 again if anything re-emits it. The slot is
+   an existing u64 property — lp-sip0 itself, or lp-stng taken over (the name changes, the size does not, so
+   iBoot's own re-emission of asmb keeps it: see adt_sip). */
+
+static void sip_slot_fix(uint8_t *s) {
+    uint32_t sz;
+    memcpy(&sz, s + 32, 4);
+    if (sz != 8) return; /* only an 8-byte slot: lp-sip0, or the lp-stng it takes over */
+    int have = !strncmp((const char *)s, "lp-sip0", 32);
+    if (!have && strncmp((const char *)s, "lp-stng", 32)) return;
+    uint64_t cur = 0;
+    memcpy(&cur, s + 36, 8);
+    if (have && cur == sip_value) return;
+    memcpy(s, sip0name, sizeof sip0name);
+    memcpy(s + 36, &sip_value, 8);
+    sip_slot_off = (uint64_t)(s - ram);
+    fprintf(stderr, "hengevm: device tree: SIP configuration %#llx written to the slot at +%llx\n",
+            (unsigned long long)sip_value, (unsigned long long)(s - ram));
+}
+
+static void sip_slot_remember(uint64_t off) {
+    for (int i = 0; i < nsip_slots; i++)
+        if (sip_slots[i] == off) return;
+    if (nsip_slots < (int)(sizeof sip_slots / sizeof sip_slots[0])) sip_slots[nsip_slots++] = off;
+}
+
+/* Every slot once found, every poll: cheap reads, a write only when iBoot (or anything) changed it. */
+static void sip_enforce_slots(void) {
+    if (!sip_want) return;
+    for (int i = 0; i < nsip_slots; i++)
+        if (sip_slots[i] + 44 <= ram_size) sip_slot_fix(ram + sip_slots[i]);
+}
+
+/* Find lp-sip0/lp-stng property headers by name in the pages that hold data. Run while the scan is still looking
+   for the tree (before boot_args): the slot's place is the only anchor that exists that early. */
+static void sip_find_slots(void) {
+    if (!sip_want) return;
+    static const char *needles[] = {"lp-sip0", "lp-stng"};
+    uint64_t pos = 0;
+    while (pos + 8 <= ram_size) {
+        while (pos < ram_size && !has_data(pos)) pos = (pos & ~(HPAGE - 1)) + HPAGE;
+        uint64_t end = pos;
+        while (end < ram_size && has_data(end)) end = (end & ~(HPAGE - 1)) + HPAGE;
+        if (end > ram_size) end = ram_size;
+        if (pos + 8 > end) { pos = end; continue; }
+        for (int k = 0; k < 2; k++) {
+            const uint8_t *p = ram + pos, *stop = ram + end;
+            while (p < stop) {
+                p = memmem(p, (size_t)(stop - p), needles[k], 7);
+                if (!p) break;
+                uint64_t off = (uint64_t)(p - ram);
+                p += 7;
+                if (off % 4 || off + 44 > ram_size) continue;
+                uint8_t *s = ram + off;
+                if (strncmp((const char *)s, needles[k], 32) || s[7]) continue; /* must be the whole 7-char name */
+                uint32_t sz;
+                memcpy(&sz, s + 32, 4);
+                if (sz == 8) {
+                    sip_slot_remember(off);
+                    sip_slot_fix(s);
+                }
+            }
+        }
+        pos = end;
+    }
 }
 
 /* Apple's ADT (m1n1 proxyclient/m1n1/adt.py): no magic. A node is {u32 prop_count,
@@ -356,6 +434,8 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     want_name[0] = want_model[0] = 0;
     active = total_changed = ntracked = have_final = final_adt = diag = 0;
     final_off = final_len = 0;
+    ba_known = ba_off = 0;
+    nsip_slots = 0;
     passes = magic_seen = magic_valid = string_hits = 0;
     magic_logged = ba_logged = 0;
     started = last_pass = 0;
@@ -377,6 +457,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     sip_want = sv && *sv;
     sip_value = sip_want ? strtoull(sv, NULL, 0) : 0;
     sip_logged = 0;
+    sip_slot_off = 0;
     active = want_name[0] || want_model[0] || hide_vmm || sip_want;
     if (active) {
         started = now();
@@ -459,9 +540,9 @@ static int looks_like_tree(const uint8_t *b, uint64_t avail) {
     return nprop > 0 && nprop <= 4096 && nchild <= 4096;
 }
 
-static void find_boot_args_tree(void) {
+static void find_boot_args_tree_limit(uint64_t limit) {
     if (have_final) return;
-    for (uint64_t off = 0; off + 0x1000 <= ram_size && active; off += 0x4000) {
+    for (uint64_t off = 0; off + 0x1000 <= limit && active; off += 0x4000) {
         if (!has_data(off)) continue;
         const uint64_t *q = (const uint64_t *)(ram + off);
         const uint16_t *h = (const uint16_t *)(ram + off);
@@ -488,8 +569,55 @@ static void find_boot_args_tree(void) {
             if (dt_pa < ram_base || dt_pa - ram_base + 40 > ram_size || dt_len < 40 || dt_len > (1u << 20) ||
                 dt_pa - ram_base + dt_len > ram_size) continue;
             uint64_t dt_off = dt_pa - ram_base;
-            if (looks_like_tree(ram + dt_off, dt_len) && hv_dt_fixup_tree(dt_off, dt_len)) return;
+            if (looks_like_tree(ram + dt_off, dt_len) && hv_dt_fixup_tree(dt_off, dt_len)) {
+                ba_off = off, ba_known = 1;
+                return;
+            }
         }
+    }
+}
+
+/* The whole RAM: the scan pass's look, and the fallback when the fast window below misses. */
+static void find_boot_args_tree(void) { find_boot_args_tree_limit(ram_size); }
+
+/* iBoot's own allocations (boot_args, the ADT) land in the first few hundred MB in every lab run (127-154 MB up);
+   this look is cheap enough for every poll, so the SIP write can go in within a millisecond of the handoff — XNU
+   reaches csr_bootstrap within about ten of it (lab, 2026-12-10). */
+static void find_boot_args_tree_soon(void) { find_boot_args_tree_limit(768ull << 20); }
+
+/* iBoot can finalise the kernel's tree in a copy of its own and move boot_args' DeviceTreeP to it (the reason the
+   identity rewrite also anchors on the strings themselves). Follow that pointer every poll, so the SIP write goes
+   into whatever tree the kernel reads, and a slot iBoot re-emitted on the way is split again. Only the SIP lab. */
+static void follow_boot_args(void) {
+    if (!ba_known) return;
+    const uint64_t *q = (const uint64_t *)(ram + ba_off);
+    const uint16_t *h = (const uint16_t *)(ram + ba_off);
+    if (h[0] < 2 || h[0] > 3 || h[1] < 1 || h[1] > 3) return;
+    if (q[1] >> 40 != 0xfffffe || q[2] < ram_base || q[2] >= ram_base + ram_size || q[3] == 0 || q[3] > ram_size) return;
+    uint64_t dt_pa = dt_phys(q[12], q[1], q[2]);
+    uint32_t dt_len = (uint32_t)q[13];
+    if (dt_pa < ram_base || dt_pa - ram_base + 40 > ram_size || dt_len < 40 || dt_len > (1u << 20) ||
+        dt_pa - ram_base + dt_len > ram_size) return;
+    uint64_t dt_off = dt_pa - ram_base;
+    if (dt_off == final_off && dt_len == final_len) return;
+    uint8_t *b = ram + dt_off;
+    int adt = 0, n = 0;
+    if (is_dtb(b, dt_len)) {
+        n = hv_dt_fixup_blob(b, dt_len);
+    } else {
+        int ch = 0;
+        if (!adt_walk(b, dt_len, 0, &ch)) return; /* not a whole tree yet; the next poll retries */
+        adt = 1;
+        adt_sip(b, dt_len);
+        n = ch;
+    }
+    fprintf(stderr, "hengevm: device tree: boot_args' tree moved to RAM +%llx (%u bytes, %s); following\n",
+            (unsigned long long)dt_off, dt_len, adt ? "Apple ADT" : "FDT");
+    final_off = dt_off, final_len = dt_len, final_adt = adt;
+    if (n) {
+        fprintf(stderr, "hengevm: device tree (final) at RAM +%llx: rewrote %d string%s\n",
+                (unsigned long long)dt_off, n, n == 1 ? "" : "s");
+        total_changed += n;
     }
 }
 
@@ -604,8 +732,102 @@ static void scan_pass(void) {
         const uint8_t *b = ram + off;
         if (b[0] == 0xd0 && b[1] == 0x0d && b[2] == 0xfe && b[3] == 0xed) consider(off, limit - off);
     }
+    if (active) sip_find_slots();
     if (active) find_boot_args_tree();
     if (active) find_by_string();
+}
+
+/* HV_SIP=0xNN (lab): what the held tree's /chosen/asmb and the slot hold right now, and where boot_args points —
+   to see whether iBoot rebuilds the final tree somewhere else after the fixup took its copy. Driven by the input
+   file's "sipdump" line. */
+void hv_dt_fixup_sip_dump(void) {
+    fprintf(stderr, "hengevm: sipdump: want %d, slot +%llx, final %d\n", sip_want, (unsigned long long)sip_slot_off,
+            have_final && active);
+    if (have_final && final_adt) {
+        uint8_t *tree = ram + final_off;
+        uint64_t c = adt_child(tree, final_len, "chosen");
+        uint64_t a = c ? adt_child(tree + c, final_len - c, "asmb") : 0;
+        if (!a) {
+            fprintf(stderr, "  final tree +%llx: no /chosen/asmb\n", (unsigned long long)final_off);
+        } else {
+            uint8_t *node = tree + c + a;
+            uint64_t avail = final_len - c - a;
+            uint32_t np = le32(node);
+            fprintf(stderr, "  final tree +%llx (%llu bytes): asmb nprop %u child %u\n",
+                    (unsigned long long)final_off, (unsigned long long)final_len, np, le32(node + 4));
+            uint64_t off = 8;
+            for (uint32_t i = 0; i < np && off + 36 <= avail; i++) {
+                uint32_t sz = le32(node + off + 32) & 0x7fffffff;
+                uint64_t v = 0;
+                if (sz >= 8) memcpy(&v, node + off + 36, 8);
+                fprintf(stderr, "    [%u] \"%.31s\" size %u value0 %016llx at +%llx\n", i, node + off, sz,
+                        (unsigned long long)v, (unsigned long long)(final_off + c + a + off));
+                off += 36 + ((sz + 3) & ~3u);
+            }
+        }
+    }
+    if (sip_slot_off) {
+        fprintf(stderr, "  slot:");
+        for (int k = 0; k < 84; k++) fprintf(stderr, "%s%02x", k % 16 ? "" : " ", ram[sip_slot_off + k]);
+        fprintf(stderr, "\n");
+    }
+    int n = 0;
+    for (uint64_t off = 0; off + 0x1000 <= ram_size && n < 4; off += 0x4000) {
+        const uint64_t *q = (const uint64_t *)(ram + off);
+        const uint16_t *h = (const uint16_t *)(ram + off);
+        if (h[0] < 2 || h[0] > 3 || h[1] < 1 || h[1] > 3) continue;
+        if (q[1] >> 40 != 0xfffffe || q[2] < ram_base || q[2] >= ram_base + ram_size || q[3] == 0 || q[3] > ram_size) continue;
+        for (int c = 0; c < 2; c++) { /* both DeviceTreeP candidates, q[12] and q[11]: whichever XNU uses */
+            uint64_t v = c ? q[11] : q[12], pa = dt_phys(v, q[1], q[2]);
+            uint32_t len = c ? (uint32_t)q[12] : (uint32_t)q[13];
+            fprintf(stderr, "  boot_args +%llx: cand%d %llx -> phys %llx (final +%llx), len %u%s\n", (unsigned long long)off,
+                    c ? 11 : 12, (unsigned long long)v, (unsigned long long)pa, (unsigned long long)(ram_base + final_off), len,
+                    c ? " [q11]" : " [q12]");
+            if (pa >= ram_base && pa - ram_base + 40 <= ram_size && len >= 40 && len <= (1u << 20) && pa - ram_base + len <= ram_size) {
+                uint8_t *t = ram + (pa - ram_base);
+                if (looks_like_tree(t, len)) {
+                    uint64_t cb = adt_child(t, len, "chosen");
+                    uint64_t ab = cb ? adt_child(t + cb, len - cb, "asmb") : 0;
+                    uint8_t *node = ab ? t + cb + ab : NULL;
+                    uint32_t sz = 0;
+                    uint64_t sip = node ? adt_prop(node, len - cb - ab, "lp-sip0", &sz) : 0;
+                    uint64_t rp = node ? adt_prop(node, len - cb - ab, "lp-rpnh", &sz) : 0;
+                    fprintf(stderr, "    %s tree: %s asmb, %s\n", c ? "q11" : "q12",
+                            node ? "has" : "no",
+                            sip ? "lp-sip0" : rp ? "lp-rpnh" : "neither");
+                } else fprintf(stderr, "    not a tree\n");
+            }
+        }
+        n++;
+    }
+    if (!n) fprintf(stderr, "  no boot_args in RAM now\n");
+    /* every raw copy of the slot in RAM: lp-sip0 itself (and every copy of it there is now) */
+    uint64_t pos = 0;
+    int hits = 0;
+    while (pos + 16 <= ram_size && hits < 8) {
+        while (pos < ram_size && !has_data(pos)) pos = (pos & ~(HPAGE - 1)) + HPAGE;
+        uint64_t end = pos;
+        while (end < ram_size && has_data(end)) end = (end & ~(HPAGE - 1)) + HPAGE;
+        if (end > ram_size) end = ram_size;
+        if (pos + 12 > end) { pos = end; continue; }
+        const uint8_t *p = ram + pos, *stop = ram + end;
+        while (p < stop) {
+            p = memmem(p, (size_t)(stop - p), "lp-sip0", 7);
+            if (!p) break;
+            uint64_t off = (uint64_t)(p - ram);
+            p += 7;
+            if (off % 4 || off + 44 > ram_size) continue;
+            uint8_t *s = ram + off;
+            if (strncmp((const char *)s, "lp-sip0", 32) || s[7]) continue;
+            uint32_t sz = le32(s + 32);
+            uint64_t v = 0;
+            if (sz >= 8) memcpy(&v, s + 36, 8);
+            fprintf(stderr, "  slot at +%llx: size %u value0 %016llx\n", (unsigned long long)off, sz, (unsigned long long)v);
+            hits++;
+        }
+        pos = end;
+    }
+    if (!hits) fprintf(stderr, "  no lp-sip0 in RAM\n");
 }
 
 /* HV_HIDE_VMM: once boot is far enough along (the GPU drew, or the watch gave up), clear vmm-present. */
@@ -627,8 +849,13 @@ void hv_dt_fixup_poll(void) {
         active = 0;
         return;
     }
+    sip_enforce_slots(); /* before the tree is found the slot is the anchor; after, it repairs a re-emitted one */
+    /* The scan pass may be tens of milliseconds away, and XNU reaches csr_bootstrap within that of the handoff
+       (lab, 2026-12-10): look for boot_args on every poll while the SIP write is waiting for it. */
+    if (sip_want && !have_final) find_boot_args_tree_soon();
     /* The final tree, once boot_args has named it: re-patch at once, no throttle. */
     if (have_final) {
+        if (sip_want) follow_boot_args(); /* iBoot may move the tree it hands the kernel; write where it reads */
         int n = patch_final();
         if (n) {
             fprintf(stderr, "hengevm: device tree (final) at RAM +%llx: rewrote %d string%s\n",
