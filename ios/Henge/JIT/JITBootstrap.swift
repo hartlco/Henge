@@ -60,13 +60,14 @@ enum JITBootstrap {
     /// The one region HengeVM's translator gets for the whole session (it flushes and starts over when full,
     /// never asks for more). 1 GB takes about 1.5 s to prepare, and a first boot through Setup makes that much code; a full flush drops all of it.
     static let codeCacheKey = "henge.perf.codeCacheMB"
-    /// 512 MB, 1 GB or 1.5 GB (Settings > Performance > Code cache; without a choice there, by the memory limit: 1.5 GB
-    /// with about 6 GB, as on 12 GB iPhones; 512 MB under 3.5 GB, as on 6 GB devices without the increased memory limit,
-    /// where 1 GB and its records left a 2 GB Mac too little room in Setup, #70). A bigger cache fills and empties less
-    /// often (macOS 27 filled 1 GB about once a minute) and costs more memory (its blocks' records come to about 0.75 of
-    /// its size). Fixed for the launch: the region is claimed once.
-    static let defaultCodeCacheMB: Int = Entitlements.memoryLimitAtLaunch >= 5_500 << 20 ? 1536
-        : Entitlements.memoryLimitAtLaunch >= 3_500 << 20 ? 1024 : 512
+    /// 512 MB, 1 GB or 1.5 GB (Settings > Performance > Code cache; 512 MB without a choice there). A bigger cache fills
+    /// and empties less often (macOS 27 filled 1 GB about once a minute) and costs more memory (its blocks' records come
+    /// to about 0.75 of its size), which iPadOS takes from the Mac: on a 12 GB iPad Pro with an 8 GB Mac, 512 MB instead
+    /// of 1 GB left Henge 1.3 GB smaller, kept 0.5 GB less of the Mac compressed and read back 30% less, while emptying
+    /// it twice as often cost about the same (some 3 ms each). Before, the default went by the memory limit (1.5 GB with
+    /// about 6 GB; 512 MB under 3.5 GB, where 1 GB and its records left a 2 GB Mac too little room in Setup, #70). Fixed
+    /// for the launch: the region is claimed once.
+    static let defaultCodeCacheMB = 512
     static let jitBytes: Int = {
         switch (UserDefaults.standard.object(forKey: codeCacheKey) as? Int) ?? defaultCodeCacheMB {
         case 1536: return 1536 << 20
