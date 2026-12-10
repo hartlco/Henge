@@ -255,6 +255,128 @@ static NSString *const QuietOfferedKey = @"QuietMacOffered";
     }];
 }
 
+// ---- background services (the debloat that the SIP switch makes possible) ----
+// Launchd jobs a Henge Mac spends background CPU on (labels straight from the guest's own
+// /System/Library/Launch*): the accessory updates that start most of a cold boot's CPU burst, photo/video
+// analysis, Siri's indexing, the widgets' chronod, the update checks, and analytics. "Off" is launchctl
+// disable + bootout; the disable persists across restarts while SIP is off (Henge's System Integrity
+// Protection setting), and bootstrap loads it again when turned back on. Most are the user's own agents,
+// two are system daemons.
+
+static NSArray<NSDictionary *> *serviceGroups(void) {
+    static NSArray *groups;
+    if (!groups) {
+        groups = @[
+            @{ @"key": @"accessory", @"title": @"Accessory Updates", @"domain": @"system",
+               @"labels": @[ @"com.apple.accessoryupdaterd" ],
+               @"note": @"Firmware update checks for accessories. On a cold boot this starts most of the CPU the Mac spends in its first minutes." },
+            @{ @"key": @"media", @"title": @"Media Analysis", @"domain": @"gui",
+               @"labels": @[ @"com.apple.photoanalysisd", @"com.apple.mediaanalysisd" ],
+               @"note": @"Photo and video analysis for Memories, People and search suggestions." },
+            @{ @"key": @"siri", @"title": @"Siri", @"domain": @"gui",
+               @"labels": @[ @"com.apple.siriknowledged", @"com.apple.sirittsd", @"com.apple.siriinferenced" ],
+               @"note": @"Siri's background indexing and model training." },
+            @{ @"key": @"chronod", @"title": @"Widgets (chronod)", @"domain": @"gui",
+               @"labels": @[ @"com.apple.chronod" ],
+               @"note": @"The widget and clock daemon that keeps widgets refreshed." },
+            @{ @"key": @"update", @"title": @"Update Checks", @"domain": @"system",
+               @"labels": @[ @"com.apple.softwareupdated" ],
+               @"note": @"macOS update checks. Quiet Mac already stops the downloads; this stops the checks themselves. macOS may look again when System Settings is opened." },
+            @{ @"key": @"analytics", @"title": @"Analytics", @"domain": @"system",
+               @"labels": @[ @"com.apple.analyticsd", @"com.apple.rtcreportingd" ],
+               @"note": @"Apple's usage and telemetry reporting." },
+        ];
+    }
+    return groups;
+}
+
+static NSString *serviceDefaultsKey(NSString *key) { return [@"HengeServiceOff_" stringByAppendingString:key]; }
+
+// The launchctl calls work once SIP lets go: anything non-zero (Off, or Filesystem protections off).
+- (BOOL)serviceAllowed { return self.sipKnown && self.sipConfig != 0; }
+
+// enable/bootstrap or disable/bootout for each of the group's jobs, as one shell command for asAdmin.
+- (NSString *)serviceCommand:(NSDictionary *)group on:(BOOL)on {
+    BOOL system = [group[@"domain"] isEqual:@"system"];
+    NSString *domain = system ? @"system" : [NSString stringWithFormat:@"gui/%u", getuid()];
+    NSString *dir = system ? @"/System/Library/LaunchDaemons" : @"/System/Library/LaunchAgents";
+    NSMutableArray *parts = [NSMutableArray array];
+    for (NSString *label in group[@"labels"]) {
+        if (on)
+            [parts addObject:[NSString stringWithFormat:@"/bin/launchctl enable %@/%@ && { /bin/launchctl bootstrap %@ %@/%@.plist 2>/dev/null || true; }",
+                                                        domain, label, domain, dir, label]];
+        else
+            [parts addObject:[NSString stringWithFormat:@"/bin/launchctl disable %@/%@ && { /bin/launchctl bootout %@/%@ 2>/dev/null || true; }",
+                                                        domain, label, domain, label]];
+    }
+    return [parts componentsJoinedByString:@"; "];
+}
+
+- (void)toggleService:(NSMenuItem *)sender {
+    NSDictionary *group = sender.representedObject;
+    BOOL running = sender.state == NSControlStateValueOn; /* it is running: the click turns it off */
+    BOOL turnOff = running;
+    NSString *title = [NSString stringWithFormat:@"Turn %@ %@?", group[@"title"], turnOff ? @"Off" : @"Back On"];
+    NSString *text = turnOff ? [NSString stringWithFormat:@"%@\n\nThe job is disabled and stopped now, and stays off across restarts while SIP is off "
+                                                          @"(Henge's System Integrity Protection setting). Henge Helper asks for your password.",
+                                                          group[@"note"]]
+                             : [NSString stringWithFormat:@"%@\n\nThe job is enabled and loaded again. Henge Helper asks for your password.",
+                                                          group[@"note"]];
+    if ([self alert:title text:text buttons:@[ turnOff ? @"Turn Off" : @"Turn On", @"Cancel" ]] != NSAlertFirstButtonReturn) return;
+    NSString *command = [self serviceCommand:group on:!turnOff];
+    [self asAdmin:command prompt:[NSString stringWithFormat:@"Henge Helper wants to turn %@ %@.", turnOff ? @"off" : @"on", group[@"title"]]
+             done:^(BOOL ok, BOOL cancelled) {
+                 if (ok) {
+                     [NSUserDefaults.standardUserDefaults setBool:turnOff forKey:serviceDefaultsKey(group[@"key"])];
+                 } else if (!cancelled) {
+                     [self alert:@"The service was not changed"
+                            text:@"launchctl refused it. If System Integrity Protection is still on for this Mac, set it to Off in Henge's settings and start the Mac again."
+                         buttons:@[ @"OK" ]];
+                 }
+             }];
+}
+
+// All of them off in one password prompt.
+- (void)applyAllServices:(id)sender {
+    (void)sender;
+    if ([self alert:@"Reduce Background Work?" text:@"Turns off the accessory update checks, photo and video analysis, Siri's indexing, the "
+                                                      @"widgets' chronod, the update checks and analytics — the same as each item in this menu. "
+                                                      @"Henge Helper asks for your password."
+             buttons:@[ @"Turn All Off", @"Cancel" ]] != NSAlertFirstButtonReturn) return;
+    NSMutableArray *parts = [NSMutableArray array];
+    for (NSDictionary *g in serviceGroups()) [parts addObject:[self serviceCommand:g on:NO]];
+    [self asAdmin:[parts componentsJoinedByString:@"; "] prompt:@"Henge Helper wants to reduce the Mac's background work."
+             done:^(BOOL ok, BOOL cancelled) {
+                 if (ok) {
+                     for (NSDictionary *g in serviceGroups()) [NSUserDefaults.standardUserDefaults setBool:YES forKey:serviceDefaultsKey(g[@"key"])];
+                 } else if (!cancelled) {
+                     [self alert:@"Nothing was changed" text:@"launchctl refused it. If System Integrity Protection is still on for this Mac, set it to Off in Henge's settings and start the Mac again." buttons:@[ @"OK" ]];
+                 }
+             }];
+}
+
+// Everything this helper turned off, back on.
+- (void)restoreServices:(id)sender {
+    (void)sender;
+    if ([self alert:@"Restore Background Services?" text:@"Enables and loads every service this menu turned off. Henge Helper asks for your password."
+             buttons:@[ @"Turn Back On", @"Cancel" ]] != NSAlertFirstButtonReturn) return;
+    NSMutableArray *parts = [NSMutableArray array];
+    NSMutableArray *keys = [NSMutableArray array];
+    for (NSDictionary *g in serviceGroups()) {
+        if (![NSUserDefaults.standardUserDefaults boolForKey:serviceDefaultsKey(g[@"key"])]) continue;
+        [parts addObject:[self serviceCommand:g on:YES]];
+        [keys addObject:g[@"key"]];
+    }
+    [self asAdmin:[parts componentsJoinedByString:@"; "] prompt:@"Henge Helper wants to restore the Mac's background services."
+             done:^(BOOL ok, BOOL cancelled) {
+                 if (ok) {
+                     for (NSString *key in keys) [NSUserDefaults.standardUserDefaults setBool:NO forKey:serviceDefaultsKey(key)];
+                 } else if (!cancelled) {
+                     [self alert:@"Nothing was changed" text:@"launchctl refused it. Try again in a moment." buttons:@[ @"OK" ]];
+                 }
+             }];
+}
+
 - (NSString *)heat { return [self.status[@"thermal"] isKindOfClass:NSString.class] ? self.status[@"thermal"] : @"nominal"; }
 
 - (NSString *)heatLabel {
@@ -352,6 +474,34 @@ static NSMenuItem *info(NSString *title) {
     NSMenuItem *ml = [self action:@"Machine Learning on the GPU" selector:@selector(toggleMLGPU:) on:self.mlGPU];
     ml.enabled = !self.busy;
     [menu addItem:ml];
+    NSMenuItem *services = [[NSMenuItem alloc] initWithTitle:@"Background Services" action:nil keyEquivalent:@""];
+    NSMenu *svc = [NSMenu new];
+    svc.autoenablesItems = NO;
+    if (![self serviceAllowed]) {
+        [svc addItem:info(@"Set Henge's System Integrity Protection to Off for this Mac, then start it again.")];
+        [svc addItem:NSMenuItem.separatorItem];
+    }
+    BOOL anyOff = NO;
+    for (NSDictionary *g in serviceGroups()) {
+        BOOL off = [NSUserDefaults.standardUserDefaults boolForKey:serviceDefaultsKey(g[@"key"])];
+        anyOff |= off;
+        NSMenuItem *it = [self action:g[@"title"] selector:@selector(toggleService:) on:!off]; /* a check: the service is running */
+        it.representedObject = g;
+        it.enabled = [self serviceAllowed] && !self.busy;
+        [svc addItem:it];
+    }
+    [svc addItem:NSMenuItem.separatorItem];
+    NSMenuItem *all = [self action:@"Reduce Background Work" selector:@selector(applyAllServices:) on:NO];
+    all.enabled = [self serviceAllowed] && !self.busy && !anyOff;
+    [svc addItem:all];
+    if (anyOff) {
+        NSMenuItem *restore = [self action:@"Restore Background Services" selector:@selector(restoreServices:) on:NO];
+        restore.enabled = !self.busy;
+        [svc addItem:restore];
+    }
+    services.submenu = svc;
+    services.enabled = YES;
+    [menu addItem:services];
     [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *pause = [self action:@"Pause Mac…" selector:@selector(pauseMac:) on:NO];
     pause.enabled = self.connected;

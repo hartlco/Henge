@@ -111,16 +111,22 @@ hengevm: SIP: the kernel's csr_config 0 -> 0x6f
 
 ## What it unblocks
 
-Now that the gate lets go, the debloat work can proceed:
+Now that the gate lets go, the debloat work can proceed. Henge Helper's menu
+grows a **Background Services** submenu (the same `launchctl disable + bootout`
+per job, one password prompt, remembered across restarts while SIP is off):
 
-- `launchctl bootout` of the cold boot's CPU burst owners (mostly
-  `accessoryupdaterd`, which starts most of the first three minutes' trustd
-  activity) and `launchctl disable` of the services that keep coming back:
-  Photos and media analysis, the Siri services, chronod and the widget
-  extensions, softwareupdated, analytics. Persistence of `disable` across a
-  restart still has to be confirmed with the live configuration applied each
-  boot.
-- Settings that Quiet Mac could not write before, like Reduce Transparency.
+- Accessory Updates (`accessoryupdaterd`), the cold boot's CPU burst owner;
+- Media Analysis (`photoanalysisd`, `mediaanalysisd`);
+- Siri (`siriknowledged`, `sirittsd`, `siriinferenced`);
+- Widgets (`chronod`);
+- Update Checks (`softwareupdated`) — Quiet Mac already stops the downloads,
+  this stops the checks themselves;
+- Analytics (`analyticsd`, `rtcreportingd`).
+
+`Reduce Background Work` turns them all off with one prompt; `Restore
+Background Services` enables and loads back what it turned off. The items are
+shown disabled until the Mac runs with SIP off (the Henge setting). Settings
+that Quiet Mac could not write before, like Reduce Transparency, come next.
 
 Earlier lab logs put the background services at roughly 15–20% of the Mac's
 work, so the win is a cooler, longer-running idle Mac more than a faster one;
