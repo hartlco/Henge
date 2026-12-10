@@ -22,6 +22,7 @@
 #include "audio_mac.h"
 #include "dispatch.h"
 #include "dt_fixup.h"
+#include "mmu.h"
 #include "net_slirp.h"
 #include "sysreg.h"
 #include "scroll_trace.h"
@@ -43,6 +44,44 @@ static uint64_t boot_args_offset;
 static double boot_last_scan;
 static int net_on;
 static int dt_fixup_on;
+
+/* HV_SIP (docs/sip-off.md): the kernel's live csr_config — what csr_check consults, and so what csrutil, launchd
+   and everything else go by — is the u32 at a fixed distance from VBAR_EL1 in this kernel (found in the VMAPPLE
+   kernelcache: vectors at 0xfffffe0007d7f000, csr_config at 0xfffffe00077b4350). It is enforced on every poll, so
+   the boot-time read in csr_bootstrap, which a device-tree write has been seen to lose to, is not depended on. */
+static int csr_want;
+static uint32_t csr_value;
+static uint64_t csr_pa;      /* where the kernel maps it, found through CPU 0's own tables */
+static uint64_t csr_pa_vbar; /* the vectors that translation was made for */
+static int csr_dbg;
+
+static void csr_lab_poll(void) {
+    if (!csr_want) return;
+    HvCpu *c0 = hv_vm_cpu(0);
+    uint64_t vbar = c0->vbar_el1;
+    if (vbar >> 40 != 0xfffffe || vbar <= 0x5CACB0ull) return; /* iBoot's own low tables, not the kernel's vectors */
+    if (csr_pa_vbar != vbar) { /* the vectors move once, from iBoot's to the kernel's: translate again */
+        csr_pa = 0;
+        csr_pa_vbar = vbar;
+    }
+    if (!csr_pa) {
+        HvWalk wv;
+        hv_mmu_walk(c0, vbar - 0x5CACB0ull, HV_ACC_READ, 1, &wv);
+        if (wv.fsc) {
+            if (csr_dbg < 3) fprintf(stderr, "hengevm: SIP: csr_config walk fsc %u (VBAR %#llx)\n", (unsigned)wv.fsc,
+                                     (unsigned long long)vbar), csr_dbg++;
+            return;
+        }
+        csr_pa = wv.pa;
+        fprintf(stderr, "hengevm: SIP: csr_config at PA %#llx (VBAR %#llx)\n", (unsigned long long)csr_pa,
+                (unsigned long long)vbar);
+    }
+    uint32_t *p = hv_phys_ptr(hv_vm_machine(), csr_pa, 4);
+    if (!p || *p == csr_value) return;
+    uint32_t was = *p;
+    *p = csr_value;
+    fprintf(stderr, "hengevm: SIP: the kernel's csr_config %#x -> %#x\n", was, csr_value);
+}
 static void (*extra_poll)(void);
 static void (*exit_cb)(int);
 static pthread_t secondary_threads[HV_MAX_CPUS], kicker;
@@ -133,6 +172,7 @@ const char *hv_vm_reason_name(int r) {
 /* Host-side device work on CPU 0's thread each tick. */
 static void board_poll(void) {
     if (extra_poll) extra_poll();
+    csr_lab_poll();
     if (dt_fixup_on) {
         /* The identity scan runs on its own thread (dt_fixup.c). Once the guest's
            GPU has drawn, the kernel has the tree in its registry: stop. */
@@ -304,6 +344,10 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     hv_dt_fixup_untouched_zero(board.ram_fd < 0);
     dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, c->product_name, c->model_id);
     if (dt_fixup_on) hv_dt_fixup_run();
+    const char *sv = getenv("HV_SIP");
+    csr_want = sv && *sv;
+    csr_value = csr_want ? ((uint32_t)strtoull(sv, NULL, 0) & ~0x10u) : 0; /* the kernel strips AppleInternal */
+    csr_pa = csr_pa_vbar = 0;
     if (board.net && !c->no_net) {
         if (hv_net_attach(&m, board.net) != 0) fprintf(stderr, "hengevm: user-mode network unavailable\n");
         else net_on = 1;

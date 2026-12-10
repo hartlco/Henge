@@ -3,107 +3,123 @@
 Turning off System Integrity Protection is what unblocks the debloat work of
 issue #15. With SIP on, `launchctl disable` of an Apple background daemon does
 not survive a restart (launchd silently drops the override at boot) and
-`launchctl bootout` of one is refused ("Operation not permitted while System
-Integrity Protection is engaged"). On a real Mac, SIP is turned off from
-recoveryOS with `csrutil`, which rewrites the booted volume group's LocalPolicy.
-Henge cannot change the LocalPolicy — it edits the device tree in RAM instead.
+`launchctl bootout` of one is refused (error 150, "Operation not permitted while
+System Integrity Protection is engaged").
 
-## What the kernel reads
+The kernel's whole SIP state is one live variable, `csr_config`: every
+`csr_check` — `csrutil`, launchd, everything — reads it on each call, with the
+configuration bits (`CSR_ALLOW_*` in `bsd/sys/csr.h`) added on top of the
+default. Henge already writes the guest's RAM directly (the identity fixup, the
+`vmm-present` clear), and the lab's SIP switch uses the same power on the
+configuration itself, per boot.
 
-XNU's `csr_bootstrap` (`bsd/kern/kern_csr.c`) runs at startup rank first, before
-almost anything else, and takes its configuration from `/chosen/asmb`:
+## The working mechanism: the live configuration
 
-- `lp-sip0` — a u64 whose low 32 bits are the `csr_config` bitfield
-  (`CSR_ALLOW_*` in `bsd/sys/csr.h`). Apple's `csrutil disable` leaves `0x7f`
-  in the LocalPolicy on Apple Silicon (`bputil -d` shows
-  `SIP Status: Customized (sip0): 7f`; the kernel then strips the AppleInternal
-  bit `0x10` on production units, so the active config reads `0x6f`). The
-  firmware leaves `lp-sip0` out entirely when SIP is on, which the kernel
-  treats as "fully restrictive" — that is the state Henge boots with today.
-  (The VMAPPLE kernelcache contains this path: its strings include `lp-sip0`,
-  `lp-sip1` and the "unexpected size" panic, and no
-  `csrActiveConfig`-style boot-args path.)
-- `lp-sip1` — a u32 bool that the kernel turns into
-  `CSR_ALLOW_UNAUTHENTICATED_ROOT` (not needed for the debloat work; the fixup
-  does not touch it, also because a wrong size would panic the kernel).
+With `HV_SIP=0xNN` (off by default) the engine keeps the kernel's `csr_config`
+at `0xNN & ~CSR_ALLOW_APPLE_INTERNAL`: `0x6f` for **Off** (the reading a real
+Mac has after `csrutil disable`, which the kernel strips the AppleInternal bit
+from), `0x2` for **Filesystem protections off** (`launchctl`'s bit). No reboot
+side effects: it is only the RAM the boot built, and a Mac started with On (or
+without `HV_SIP`) is untouched.
 
-iBoot builds the `lp-*` properties of `/chosen/asmb` from the booted volume's
-LocalPolicy just before it hands the tree over.
+Where the variable is: the VMAPPLE kernelcache (Sequoia 24G90) holds the real
+exception vectors at unslid `0xfffffe0007d7f000` and `csr_config` at
+`0xfffffe00077b4350`; at runtime the vectors are what the guest wrote to
+`VBAR_EL1` (which Henge already tracks for its kernel log), so
+`csr_config = VBAR_EL1 - 0x5CACB0`. The engine walks CPU 0's own page tables for
+that address (`hv_mmu_walk`, the `dis` lab command uses it too) and writes the
+physical page under its mapping; the page is read-only to the guest after
+lockdown, which a physical write does not care about. It ignores the low
+`VBAR_EL1` iBoot itself runs with and re-translates when the kernel's vectors
+come up, then re-applies the write on every poll (`host/vm.c`): in the lab
+`csr_bootstrap` set 0 a few milliseconds after the engine's first write, and
+the next poll put the chosen value back — two `the kernel's csr_config 0 ->
+0x6f` lines in the log. By the time launchd and `csrutil` run, the
+configuration is the chosen one.
 
-## The write, and how it survives iBoot
+The device-tree fixup is *not* relied on for this. Its route is documented
+below because it is what a proper boot-time configuration would need.
 
-The ADT is packed, so the write cannot resize or append a property: **iBoot's
-own last pass over the tree re-emits asmb with each property's name and value
-from the live tree but its size from iBoot's model** (lab, 2026-12-10: a slot
-resized to `{lp-sip0, 8}` inside `lp-rpnh`'s 84 bytes came back as one 48-byte
-`lp-sip0` holding the value and the filler, which the kernel ignores). What
-survives is a property whose model size already fits: **`lp-stng`, a u64**. The
-fixup takes its slot over — the name changes to `lp-sip0` and the value becomes
-the configuration, nothing else about the node changes — and checks it every
-poll, so anything that re-emits or restores the slot is written again within a
-millisecond. An `lp-sip0` already present is updated in place. The slot is also
-enforced by a raw scan for its name, so it can be written as soon as it exists.
-The measured result, with `HV_SIP=0x7f` in the lab: the boot tree and the
-kernel's own tree hold
+## The device-tree route (background, not working yet)
 
-```
-/chosen/asmb "lp-sip0" = <7f00000000000000>
-```
+XNU's `csr_bootstrap` (`bsd/kern/kern_csr.c`) runs at startup rank first and
+takes a configuration from `/chosen/asmb "lp-sip0"` when firmware put one
+there: a u64 whose low 32 bits are the `csr_config` bitfield. (The VMAPPLE
+kernel does contain this path; its kernelcache names `lp-sip0`/`lp-sip1`.)
+Henge's device-tree fixup can write such a property into the boot tree:
 
-`HV_SIP=0xNN` turns it on for the next boot (off by default):
+- The ADT is packed, so nothing can be resized: iBoot's own last pass over the
+  tree re-emits `asmb` with each property's name from the live tree but its
+  size from iBoot's model (lab, 2026-12-10), so a slot we resize comes back at
+  its model size. The write takes over **`lp-stng`**, a u64 in the model — the
+  name changes to `lp-sip0`, the size does not — and re-checks the slot every
+  poll (including a raw name scan), so anything that restores it is rewritten
+  within a millisecond. An `lp-sip0` already there is updated in place.
+- With `HV_SIP=0x7f`, the boot tree and (in some boots) the kernel's own tree
+  showed `/chosen/asmb "lp-sip0" = <7f00000000000000>`, and once the kernel read
+  it as `1` (the stale `lp-stng` value), which is what `csr_config` held before
+  the live mechanism above was found.
 
-- `Documents/henge-env.txt`: `HV_SIP=0x7f` — the configuration a real
-  `csrutil disable` leaves. A smaller set works too, e.g. `HV_SIP=0x2`
-  (`CSR_ALLOW_UNRESTRICTED_FS`).
-- Autopilot: `env HV_SIP 0x7f` before the `mac` line.
-- Settings, System Integrity Protection: On (default) / Filesystem
+The open question there: `csr_bootstrap` has twice been seen to read the tree
+before a device-tree write could land (the handoff, the re-emission and XNU's
+startup are all inside a few milliseconds), and once with the *old* value of a
+slot whose name we had changed. A reliable boot-time route would need the value
+in place before iBoot emits the tree — the live configuration is what the lab
+uses meanwhile.
+
+## How to turn it on
+
+- Settings, **System Integrity Protection**: On (default) / Filesystem
   protections off (`0x2`) / Off (`0x7f`), applied the next time a Mac starts.
-- Native lab: `env HV_SIP=0x7f build/hengevm --rom … --disk … --aux … --ecid …`.
+- `Documents/henge-env.txt`: `HV_SIP=0x6f` (or `0x2`); the file wins over the
+  Settings toggle.
+- Autopilot: `env HV_SIP 0x6f` before the `mac` line.
+- Native lab: `env HV_SIP=0x6f build/hengevm --rom … --disk … --aux … --ecid …`.
+  The `setcsr 0xNN` input line writes the live value by hand (it prints what it
+  saw and what it wrote), and `sipdump` logs the boot tree's `/chosen/asmb`.
 
-Nothing on disk changes: this is a boot-time edit of the tree in RAM. Removing
-`HV_SIP` (and booting again) restores the machine's own policy, which is still
-the one the installer created.
-
-Expected log line (engine stderr, `henge.log` on the iPad):
-
-```
-hengevm: device tree: SIP configuration 0x7f written to /chosen/asmb lp-sip0 after 8.91 s
-```
-
-or, when it cannot be done:
+Expected engine log line, once the kernel's vectors are up:
 
 ```
-hengevm: device tree: SIP: no /chosen/asmb to take an lp-sip0; leaving SIP as it is
-hengevm: device tree: SIP: no 8-byte lp-stng in /chosen/asmb to carry an lp-sip0; leaving SIP on
-hengevm: device tree: SIP: lp-sip0 is N bytes, not the u64 the kernel takes; leaving it
+hengevm: SIP: the kernel's csr_config 0 -> 0x6f
 ```
 
-The `sipdump` input line logs the held tree's `/chosen/asmb` properties, both
-`boot_args` DeviceTreeP candidates and every raw `lp-sip0` in RAM, for the lab.
+## Validation (lab, 2026-12-10, native lab guest, Sequoia 24G90)
 
-## The open question (lab, 2026-12-10)
-
-**The tree carries it; the kernel does not take it yet.** With the guest's own
-device tree showing `lp-sip0 = <7f00000000000000>`, `csrutil status` still reads
-enabled and `launchctl bootout` still fails with error 150. That rules out the
-original worry (the write landing too late): the write happens at the handoff,
-the kernel's vectors come up seconds later, the value is re-verified every poll
-for 120 s, and the same tree's `/defaults/vmm-present` patch has long been
-proven to reach the kernel's reads. The kernel's `csr_bootstrap` sees something
-else, or looks somewhere else, and the next step is to instrument the guest
-kernel's view of `/chosen/asmb` at `csr_bootstrap` time (or find the VMAPPLE
-boot-policy input it actually reads). The engine-side mechanism above is what
-was proven out along the way; `HV_SIP` should stay off until this is settled.
+- With the live configuration at `0x6f`, `sudo launchctl bootout
+  system/com.apple.accessoryupdaterd` no longer failed with error 150 (it
+  returned 3, "No such process", the ordinary not-loaded answer), and
+  `sudo launchctl kickstart -k system/com.apple.fseventsd` — a call that is
+  refused with error 150 under SIP — returned success (`KICK 0`). The same two
+  calls under SIP returned 150 before the write (measured in the same lab
+  guest).
+- `csrutil status` keeps saying "enabled" (its wording tracks something other
+  than the gate; `csrutil status` said "enabled (Apple Internal)" while the
+  live value was `0x7f`). The functional checks above are the evidence.
+- The device-tree write was verified to place `lp-sip0 = 0x7f` in the boot
+  tree, and the kernel's own tree (I/O Registry) showed it in one boot; the
+  live mechanism is what is used because the boot-time read proved unreliable.
+- Henge Helper in the guest's menu bar reads `csr_get_active_config` and shows
+  "System Integrity Protection: on / filesystem protections off / off /
+  custom (0x…)" with a mark on the iPad glyph.
+- The automatic path (the one the Settings toggle uses) logs, with no lab
+  input at all: `SIP: csr_config at PA 0x75240350 (VBAR 0xfffffe001780b000)`,
+  then `SIP: the kernel's csr_config 0 -> 0x6f` — and again a few milliseconds
+  later, because `csr_bootstrap` had set the variable back to 0 in between.
+  (`setcsr 0xNN` remains as a manual lab command that prints what it sees and
+  writes.)
 
 ## What it unblocks
 
-Planned, once a lab boot shows `csrutil status: disabled`:
+Now that the gate lets go, the debloat work can proceed:
 
 - `launchctl bootout` of the cold boot's CPU burst owners (mostly
   `accessoryupdaterd`, which starts most of the first three minutes' trustd
   activity) and `launchctl disable` of the services that keep coming back:
   Photos and media analysis, the Siri services, chronod and the widget
-  extensions, softwareupdated, analytics.
+  extensions, softwareupdated, analytics. Persistence of `disable` across a
+  restart still has to be confirmed with the live configuration applied each
+  boot.
 - Settings that Quiet Mac could not write before, like Reduce Transparency.
 
 Earlier lab logs put the background services at roughly 15–20% of the Mac's
@@ -117,35 +133,13 @@ disposable, but on an iPad that holds real data this is a real downgrade. If it
 becomes a user-facing option it should be opt-in, off by default, and explained
 as such.
 
-## Validation
-
-Lab, 2026-12-10, native lab guest (Sequoia 24G90) on the Mac, `HV_SIP=0x7f`:
-
-- The engine wrote and kept `lp-sip0` in the boot tree
-  (`SIP configuration 0x7f written to /chosen/asmb lp-sip0 after 8.91 s`), and
-  `boot_args`' DeviceTreeP pointed at exactly that tree.
-- The kernel's own device tree (`ioreg -l -p IODeviceTree`) showed
-  `/chosen/asmb "lp-sip0" = <7f00000000000000>` — size 8, the value the kernel
-  takes.
-- `csrutil status` still read enabled; `sudo launchctl bootout
-  system/com.apple.accessoryupdaterd` still failed with error 150. So the
-  kernel's active configuration stayed 0.
-- With the old resized-`lp-rpnh` scheme the kernel's tree showed the merged
-  48-byte `lp-sip0` instead (which the kernel ignores; `lp-stng` is what
-  survives iBoot's re-emission).
-- Henge Helper's menu (the app inside the guest) carries the reading of
-  `csr_get_active_config` — "System Integrity Protection: on / filesystem
-  protections off / off / custom (0x…)" with a mark on the menu bar glyph —
-  so the state can be watched in the guest while this is worked on.
-
 ## Regression checks
 
 ```sh
 make build/test_dt_fixup && build/test_dt_fixup
 ```
 
-The SIP cases cover the `lp-stng` takeover (the name changes, the value
+The device-tree cases cover the `lp-stng` takeover (the name changes, the value
 changes, the count and neighbours do not), the in-place update of an existing
 `lp-sip0`, the refusals (no slot, wrong sizes, no `asmb`), the per-poll
-enforcement after a restored slot, and the `boot_args` scan path the boot
-takes.
+enforcement after a restored slot, and the `boot_args` scan path.

@@ -568,6 +568,7 @@ static void *input_thread(void *unused) {
         at = ftell(f);
         line[strcspn(line, "\n")] = 0;
         int x, y, n;
+        unsigned long long csr_poke = 0;
         /* Input reaches the efficiency cores' policy (HvQos) as the app's does: moves as the pointer, the rest as input. */
         if (sscanf(line, "click %d %d", &x, &y) == 2) hv_qos_input(hv_vm_machine()), pointer_to(x, y), click_here();
         else if (sscanf(line, "move %d %d", &x, &y) == 2) hv_qos_pointer(hv_vm_machine()), pointer_to(x, y);
@@ -647,6 +648,27 @@ static void *input_thread(void *unused) {
             fprintf(stderr, "dis %llx pa %llx fsc %u:", (unsigned long long)va, (unsigned long long)wv.pa, (unsigned)wv.fsc);
             for (int k = 0; w && k < 64; k++) fprintf(stderr, " %08x", w[k]);
             fprintf(stderr, "\n");
+        }
+        else if (sscanf(line, "setcsr %llx", &csr_poke) == 1) { /* lab: the kernel's live csr_config, through its own tables */
+            HvCpu *c0 = hv_vm_cpu(0);
+            if (!c0->vbar_el1) {
+                fprintf(stderr, "hengevm: setcsr: no kernel vectors yet\n");
+            } else {
+                /* csr_config, from VBAR_EL1: the runtime vectors are the table at unslid 0xfffffe0007d7f000, and
+                    csr_config at 0xfffffe00077b4350 in the VMAPPLE kernelcache (docs/sip-off.md). */
+                uint64_t va = c0->vbar_el1 - 0x5CACB0ull;
+                HvWalk wv;
+                hv_mmu_walk(c0, va, HV_ACC_READ, 1, &wv);
+                uint32_t *p = !wv.fsc ? hv_phys_ptr(hv_vm_machine(), wv.pa, 4) : NULL;
+                if (!p) {
+                    fprintf(stderr, "hengevm: setcsr: %#llx does not translate (fsc %u)\n", (unsigned long long)va, (unsigned)wv.fsc);
+                } else {
+                    uint32_t was = *p;
+                    *p = (uint32_t)csr_poke;
+                    fprintf(stderr, "hengevm: setcsr: csr_config %#x -> %#x at VA %#llx (PA %#llx)\n",
+                            was, (uint32_t)csr_poke, (unsigned long long)va, (unsigned long long)wv.pa);
+                }
+            }
         }
         else if (!strncmp(line, "devstate", 8)) { /* debugging: what each device has been asked and not answered */
             HvVmapple *bd = hv_vm_board();
