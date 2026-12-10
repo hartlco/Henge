@@ -145,6 +145,113 @@ static void mismatch(const char *prop, const uint8_t *data, uint32_t len, const 
             prop, len, (int)(len < 60 ? len : 60), (const char *)data, stock, want);
 }
 
+/* HV_SIP=0xNN (lab): the Mac boots with that System Integrity Protection configuration. XNU's csr_bootstrap, one of
+   the first things the kernel does, reads it from /chosen/asmb "lp-sip0" — a u64 whose low 32 bits are the
+   csr_config bitfield (csr.h's CSR_ALLOW_*; 0 is as restrictive as the property being absent, which is what the
+   firmware does when SIP is on). iBoot copies the lp-* properties from the booted volume's LocalPolicy, so on the
+   virtual Mac lp-sip0 is absent and cannot simply be appended: the ADT is packed. lp-rpnh (the 48-byte
+   remote-policy nonce hash, an anti-replay value the firmware checks and the kernel does not read) is the room:
+   {"lp-sip0", 8, value} then {"henge-pad", 4, 0} fill its 84 bytes exactly, the node's property count goes up by
+   one, and nothing after it moves. A property already there is updated in place. */
+static int sip_want, sip_logged;
+static uint64_t sip_value;
+
+static uint64_t adt_skip(const uint8_t *p, uint64_t avail, int depth) {
+    if (depth > 64 || avail < 8) return 0;
+    uint32_t nprop = le32(p), nchild = le32(p + 4);
+    if (nprop > 4096 || nchild > 4096) return 0;
+    uint64_t off = 8;
+    for (uint32_t i = 0; i < nprop; i++) {
+        if (off + 36 > avail) return 0;
+        uint32_t size = le32(p + off + 32) & 0x7fffffff;
+        off += 36;
+        if (size > avail - off) return 0;
+        off += (size + 3) & ~3u;
+    }
+    for (uint32_t i = 0; i < nchild; i++) {
+        if (off >= avail) return 0;
+        uint64_t used = adt_skip(p + off, avail - off, depth + 1);
+        if (!used) return 0;
+        off += used;
+    }
+    return off;
+}
+
+/* The property named `name` in the node at p: offset of its header from p, or 0. */
+static uint64_t adt_prop(const uint8_t *p, uint64_t avail, const char *name, uint32_t *size_out) {
+    uint32_t nprop = le32(p);
+    uint64_t off = 8;
+    for (uint32_t i = 0; i < nprop && off + 36 <= avail; i++) {
+        uint32_t size = le32(p + off + 32) & 0x7fffffff;
+        if (!strncmp((const char *)(p + off), name, 32)) {
+            if (size_out) *size_out = size;
+            return off;
+        }
+        off += 36 + ((size + 3) & ~3u);
+    }
+    return 0;
+}
+
+/* The child of the node at p whose "name" property is `name`: offset from p, or 0. */
+static uint64_t adt_child(const uint8_t *p, uint64_t avail, const char *name) {
+    uint32_t nprop = le32(p), nchild = le32(p + 4);
+    uint64_t off = 8;
+    for (uint32_t i = 0; i < nprop && off + 36 <= avail; i++) off += 36 + (((le32(p + off + 32) & 0x7fffffff) + 3) & ~3u);
+    for (uint32_t i = 0; i < nchild && off < avail; i++) {
+        uint32_t sz;
+        uint64_t np = adt_prop(p + off, avail - off, "name", &sz);
+        if (np && sz == strlen(name) + 1 && !memcmp(p + off + np + 36, name, sz)) return off;
+        uint64_t used = adt_skip(p + off, avail - off, 1);
+        if (!used) return 0;
+        off += used;
+    }
+    return 0;
+}
+
+static int adt_sip(uint8_t *root, uint64_t avail) {
+    if (!sip_want) return 0;
+    uint64_t c = adt_child(root, avail, "chosen");
+    uint64_t a = c ? adt_child(root + c, avail - c, "asmb") : 0;
+    if (!a) {
+        if (!sip_logged++) fprintf(stderr, "hengevm: device tree: SIP: no /chosen/asmb to take an lp-sip0; leaving SIP as it is\n");
+        return 0;
+    }
+    uint8_t *node = root + c + a;
+    uint64_t navail = avail - c - a;
+    uint32_t sz;
+    uint64_t have = adt_prop(node, navail, "lp-sip0", &sz);
+    if (have && sz != 8) {
+        if (!sip_logged++) fprintf(stderr, "hengevm: device tree: SIP: lp-sip0 is %u bytes, not the u64 the kernel takes; leaving it\n", sz);
+        return 0;
+    }
+    if (have) {
+        uint64_t cur;
+        memcpy(&cur, node + have + 36, 8);
+        if (cur == sip_value) return 0;
+        memcpy(node + have + 36, &sip_value, 8);
+    } else {
+        uint64_t slot = adt_prop(node, navail, "lp-rpnh", &sz);
+        if (!slot || sz != 48) {
+            if (!sip_logged++) fprintf(stderr, "hengevm: device tree: SIP: no 48-byte lp-rpnh in /chosen/asmb to take the place of; leaving SIP on\n");
+            return 0;
+        }
+        uint8_t *s = node + slot;
+        uint8_t pad[40] = {0}, sip[44] = {0};
+        strcpy((char *)pad, "henge-pad");
+        pad[32] = 4;
+        strcpy((char *)sip, "lp-sip0");
+        sip[32] = 8;
+        memcpy(sip + 36, &sip_value, 8);
+        memcpy(s + 44, pad, sizeof pad); /* the tail first: until the count goes up, nothing reads past lp-sip0's 8 bytes */
+        memcpy(s, sip, sizeof sip);
+        uint32_t n = le32(node) + 1;
+        memcpy(node, &n, 4);
+    }
+    fprintf(stderr, "hengevm: device tree: SIP configuration %#llx written to /chosen/asmb lp-sip0 after %.2f s\n",
+            (unsigned long long)sip_value, now() - started);
+    return 1;
+}
+
 /* Apple's ADT (m1n1 proxyclient/m1n1/adt.py): no magic. A node is {u32 prop_count,
    u32 child_count, prop_count properties, child_count child nodes}; a property is
    {char name[32], u32 size, u8 value[size & 0x7fffffff]}, each property 4-aligned.
@@ -266,7 +373,11 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     const char *hv = getenv("HV_HIDE_VMM");
     hide_vmm = !hv ? 60 : atoi(hv) <= 0 ? 0 : atoi(hv) < 30 ? 60 : atoi(hv);
     vmm_now = 0;
-    active = want_name[0] || want_model[0] || hide_vmm;
+    const char *sv = getenv("HV_SIP");
+    sip_want = sv && *sv;
+    sip_value = sip_want ? strtoull(sv, NULL, 0) : 0;
+    sip_logged = 0;
+    active = want_name[0] || want_model[0] || hide_vmm || sip_want;
     if (active) {
         started = now();
         fprintf(stderr, "hengevm: device tree: watching for the guest's tree (name \"%s\", model \"%s\"%s)\n",
@@ -279,7 +390,8 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
 static int patch_final(void) {
     if (final_adt) {
         int ch = 0;
-        adt_walk(ram + final_off, final_len, 0, &ch);
+        if (!adt_walk(ram + final_off, final_len, 0, &ch)) return 0; /* the guest left it malformed just now; the next poll retries */
+        adt_sip(ram + final_off, final_len); /* logs its own write; SIP is not one of the string counts */
         return ch;
     }
     return hv_dt_fixup_blob(ram + final_off, final_len);
@@ -296,6 +408,7 @@ int hv_dt_fixup_tree(uint64_t offset, uint64_t len) {
         int ch = 0;
         if (!adt_walk(b, len, 0, &ch)) return 0; /* neither an FDT blob nor an ADT */
         adt = 1;
+        adt_sip(b, len); /* logs its own write; SIP is not one of the string counts */
         n = ch;
     }
     have_final = 1;

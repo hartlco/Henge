@@ -16,7 +16,12 @@
    IORegistry, editing the blob no longer reaches userspace. Two ways in: a
    magic scan of guest RAM early on, and — precise — the exact tree boot_args
    names (hv_dt_fixup_tree), re-patched every tick until the GPU draws, which
-   catches a tree iBoot only finalises at the handoff. */
+   catches a tree iBoot only finalises at the handoff.
+
+   HV_SIP=0xNN (lab, off without it) additionally writes /chosen/asmb
+   "lp-sip0", the SIP configuration XNU's csr_bootstrap reads before anything
+   else (see dt_fixup.c for the room the packed ADT leaves for it). Nothing of
+   the tree's SIP part is touched without the environment setting. */
 
 /* Copies the strings (NULL or empty: leave that one alone). Returns 1 if there
    is anything to do. ram is the guest's RAM (ram_base its physical base, for
