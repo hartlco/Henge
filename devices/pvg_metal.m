@@ -615,11 +615,14 @@ static MTLTextureDescriptor *descriptor_v2(const uint8_t *d) {
    made it, and archives from another build are removed rather than loaded.
    Each save writes a new file holding only the pipelines added since the last save, and every file is loaded at start:
    on the Duo, serializing an archive that was loaded from a file wrote only what had been added to it, so one file
-   rewritten in place kept losing the earlier boots' pipelines. Past HV_PVG_ARCHIVE_FILES files or the size cap the
-   oldest files go to make room. (They used to stop all saving instead: after a macOS update in the Mac, the 32 full
-   files held only the old macOS's pipelines, and Capture One compiled its 5,300 at every launch.) What a dropped file
-   held is compiled and saved again when next asked for, so pipelines in use move to newer files; and if the files
-   earlier sessions saved serve none of a session's first 1000 pipelines, they were made for another macOS and all go.
+   rewritten in place kept losing the earlier boots' pipelines. Past HV_PVG_ARCHIVE_FILES files the smallest file goes
+   to make room, the new one included (oldest first among equals); past the size cap the oldest go. (They used to stop
+   all saving instead: after a macOS update in the Mac, the 32 full files held only the old macOS's pipelines, and
+   Capture One compiled its 5,300 at every launch. Then the oldest went: most saves are a session's last few pipelines,
+   2 to 40 of them, and each pushed out a file of up to 400 of Capture One's, which it compiled again the next
+   session, 100 to 600 at 13 to 22 ms each on the GPU worker, every frame waiting: iPad logs 2026-12-04 to 12-10.)
+   What a dropped file held is compiled and saved again when next asked for; and if the files earlier sessions saved
+   serve none of a session's first 1000 pipelines, they were made for another macOS and all go.
    HV_PVG_ARCHIVE=0: none (for A/B); HV_PVG_ARCHIVE=reset: start again. HV_PVG_ARCHIVE_MB: the cap (default 768);
    HV_PVG_ARCHIVE_DIR: another folder (tests). */
 #define HV_PVG_ARCHIVE_FILES 48 /* every file is searched for each pipeline: about 0.1 ms in all with 32 */
@@ -704,15 +707,27 @@ static unsigned long long archive_cap(void) {
             unreadable ? " (some unreadable, removed)" : "");
 }
 
-/* The oldest saved file goes: from disk, and from the lookups of this session too. */
+/* A saved file goes: from disk, and from the lookups of this session too. */
+- (void)dropArchiveAt:(NSUInteger)i {
+    if (i >= archives.count) return;
+    [NSFileManager.defaultManager removeItemAtURL:archive_urls[i] error:nil];
+    archive_bytes -= archive_sizes[i].unsignedLongLongValue;
+    [archives removeObjectAtIndex:i];
+    [archive_urls removeObjectAtIndex:i];
+    [archive_sizes removeObjectAtIndex:i];
+    if (i < archive_old) archive_old--;
+}
+
 - (void)dropOldestArchive {
-    if (!archives.count) return;
-    [NSFileManager.defaultManager removeItemAtURL:archive_urls[0] error:nil];
-    archive_bytes -= archive_sizes[0].unsignedLongLongValue;
-    [archives removeObjectAtIndex:0];
-    [archive_urls removeObjectAtIndex:0];
-    [archive_sizes removeObjectAtIndex:0];
-    if (archive_old) archive_old--;
+    [self dropArchiveAt:0];
+}
+
+/* The smallest saved file (the oldest of equals): it holds the fewest pipelines to compile again. */
+- (NSUInteger)smallestArchive {
+    NSUInteger small = 0;
+    for (NSUInteger i = 1; i < archive_sizes.count; i++)
+        if (archive_sizes[i].unsignedLongLongValue < archive_sizes[small].unsignedLongLongValue) small = i;
+    return small;
 }
 
 - (id)newState:(uint32_t)tag descriptor:(id)descriptor options:(MTLPipelineOption)options error:(NSError **)err {
@@ -824,19 +839,38 @@ static unsigned long long archive_cap(void) {
                     [r complain:[NSString stringWithFormat:@"saved pipelines: not written: %@", problem]];
                     return;
                 }
-                unsigned dropped = 0;
-                while (r->archives.count && (r->archives.count + 1 > HV_PVG_ARCHIVE_FILES || r->archive_bytes + bytes > archive_cap())) {
+                unsigned dropped = 0, smallest = 0;
+                unsigned long long smallest_bytes = 0;
+                BOOL kept = YES;
+                while (r->archives.count && r->archive_bytes + bytes > archive_cap()) {
                     [r dropOldestArchive];
                     dropped++;
                 }
-                r->archive_bytes += bytes;
-                [r->archives addObject:full];
-                [r->archive_urls addObject:to];
-                [r->archive_sizes addObject:@(bytes)];
-                fprintf(stderr, "hengevm: pvg-metal: saved pipelines: %llu added in %s (%.1f MB, %.1f MB in %lu files%s), written in %.0f ms beside the "
+                while (kept && r->archives.count && r->archives.count + 1 > HV_PVG_ARCHIVE_FILES) {
+                    NSUInteger small = [r smallestArchive];
+                    unsigned long long small_bytes = r->archive_sizes[small].unsignedLongLongValue;
+                    if (small_bytes > bytes) { /* the new file is the smallest: it is the one that goes */
+                        [NSFileManager.defaultManager removeItemAtURL:to error:nil];
+                        kept = NO;
+                    } else {
+                        [r dropArchiveAt:small];
+                        smallest++;
+                        smallest_bytes += small_bytes;
+                    }
+                }
+                if (kept) {
+                    r->archive_bytes += bytes;
+                    [r->archives addObject:full];
+                    [r->archive_urls addObject:to];
+                    [r->archive_sizes addObject:@(bytes)];
+                }
+                NSString *made_room = dropped ? [NSString stringWithFormat:@", the oldest %u dropped", dropped] : @"";
+                if (smallest)
+                    made_room = [made_room stringByAppendingFormat:@", the smallest %u (%.1f MB) dropped", smallest, smallest_bytes / 1048576.0];
+                fprintf(stderr, "hengevm: pvg-metal: saved pipelines: %llu %s %s (%.1f MB, %.1f MB in %lu files%s), written in %.0f ms beside the "
                                 "GPU worker; this session %llu from the archives (%.1f ms each), %llu compiled (%.0f ms each), %llu not saveable\n",
-                        added, to.lastPathComponent.UTF8String, bytes / 1048576.0, r->archive_bytes / 1048576.0, (unsigned long)r->archives.count,
-                        dropped ? [NSString stringWithFormat:@", the oldest %u dropped", dropped].UTF8String : "", ms,
+                        added, kept ? "added in" : "not kept, smaller than every saved file:", to.lastPathComponent.UTF8String, bytes / 1048576.0,
+                        r->archive_bytes / 1048576.0, (unsigned long)r->archives.count, made_room.UTF8String, ms,
                         r->pipes_hit, r->pipes_hit ? r->hit_ms / r->pipes_hit : 0.0, r->pipes_compiled,
                         r->pipes_compiled ? r->compile_ms / r->pipes_compiled : 0.0, r->pipes_unsaveable);
             };
