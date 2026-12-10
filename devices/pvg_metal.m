@@ -1073,11 +1073,17 @@ static unsigned long long archive_cap(void) {
     if (!o->object) [self complain:@"buffer failed"];
 }
 
-- (void)makeTexture:(HvObject *)o at:(uint64_t)at size:(uint32_t)size task:(uint32_t)task {
-    NSMutableData *all = [NSMutableData dataWithLength:size];
+/* planes 2: object type 12, a depth and stencil texture (Depth32Float_Stencil8: WebGL in Chromium browsers, through
+   ANGLE, and Skia's clipping). The guest keeps depth and stencil as two planes in its memory, so its entry has a
+   second layout before the record; Apple's host (createNormalTexture, then PGDualPlaneBlitTextureResource) copies
+   each plane with a blit option of its own. Here the GPU alone keeps its contents: nothing reads a depth or stencil
+   buffer back on the CPU. Before this, these textures were never made, and every pass drawing with one was skipped:
+   a WebGL canvas in Helium stayed empty ("pass skipped: 2 of its 3 attachments were never made"). */
+- (void)makeTexture:(HvObject *)o at:(uint64_t)at size:(uint32_t)size task:(uint32_t)task planes:(uint32_t)planes {
+    NSMutableData *all = [NSMutableData dataWithLength:size + 64]; /* zeros past the entry: the description is read whole */
     if (hv_pvg_lite_task_read(lite, task, at, all.mutableBytes, size)) return;
     const uint8_t *d = all.bytes;
-    /* {length, page}, a layout table, {tag, size, ref}, the description. */
+    /* {length, page}, a layout table per plane, {tag, size, ref}, the description. */
     memcpy(&o->length, d, 8);
     memcpy(&o->vpage, d + 8, 4);
     const uint8_t *layout = d + 12;
@@ -1088,16 +1094,23 @@ static unsigned long long archive_cap(void) {
     o->tex_block_h = layout[0x15];
     uint32_t table = o->tex_mips * 36;
     if (12 + 0x18 + table + 12 > size) { [self complain:@"texture entry too small"]; return; }
-    o->tex_layout = malloc(table);
-    memcpy(o->tex_layout, layout + 0x18, table);
     const uint8_t *rec = layout + 0x18 + table;
+    if (planes == 2) { /* the stencil plane's layout: {mips, slices, base, stride, ...} and its table */
+        uint32_t second = (*(const uint16_t *)rec & 0x3fff) * 36;
+        rec += 0x18 + second;
+        if ((uint64_t)(rec - d) + 12 > size) { [self complain:@"depth and stencil texture entry too small"]; return; }
+    } else {
+        o->tex_layout = malloc(table);
+        memcpy(o->tex_layout, layout + 0x18, table);
+        o->guest_backed = YES;
+    }
     uint32_t tag = *(const uint32_t *)rec;
     MTLTextureDescriptor *t = (tag == 0x34 || tag == 0x39) ? descriptor_v2(rec + 12) : descriptor_v1(rec + 12);
     t.storageMode = MTLStorageModePrivate;
     t.usage |= MTLTextureUsageShaderRead;
     o->object = [device newTextureWithDescriptor:t];
-    o->guest_backed = YES;
-    if (!o->object) [self complain:[NSString stringWithFormat:@"texture format %lu %lux%lu failed", (unsigned long)t.pixelFormat, (unsigned long)t.width, (unsigned long)t.height]];
+    if (!o->object) [self complain:[NSString stringWithFormat:@"texture format %lu %lux%lu%s failed", (unsigned long)t.pixelFormat, (unsigned long)t.width,
+                                                              (unsigned long)t.height, planes == 2 ? " (depth and stencil)" : ""]];
 }
 
 /* A texture over a buffer: {tag 9, size, ref, buffer ref, offset, bytes per row, description}. */
@@ -1640,7 +1653,8 @@ static const uint32_t *surface_page_table(HvPvgLite *lite, uint32_t list, uint64
     switch (type) {
     case OBJ_BUFFER: [self makeBuffer:o at:at task:task]; break;
     case OBJ_TEXTURE: case 3: /* 3: macOS 13's driver, the same {length, page, layout, mips, record} entry */
-        [self makeTexture:o at:at size:size task:task]; break;
+        [self makeTexture:o at:at size:size task:task planes:1]; break;
+    case 12: [self makeTexture:o at:at size:size task:task planes:2]; break; /* depth and stencil */
     case OBJ_FUNCTION: o->object = [self makeFunction:at task:task]; break;
     case OBJ_SERIALIZED: o->object = [self makeSerialized:at length:size task:task]; break;
     case OBJ_LINEAR_TEXTURE: case 9: [self makeLinearTexture:o at:at size:size task:task]; break;
