@@ -66,7 +66,7 @@ The distances the shipped kernels have (for reading a `setcsr`/trace by hand):
 The device-tree fixup is *not* relied on for this. Its route is documented
 below because it is what a proper boot-time configuration would need.
 
-## The device-tree route (background, not working yet)
+## The device-tree route (issue #31: the boot-time value works)
 
 XNU's `csr_bootstrap` (`bsd/kern/kern_csr.c`) runs at startup rank first and
 takes a configuration from `/chosen/asmb "lp-sip0"` when firmware put one
@@ -74,8 +74,24 @@ there: a u64 whose low 32 bits are the `csr_config` bitfield. (The VMAPPLE
 kernel does contain this path; its kernelcache names `lp-sip0`/`lp-sip1`.)
 Henge's device-tree fixup can write such a property into the boot tree. This is
 lab-only and off by default (`HV_SIP_DT=1` on top of `HV_SIP`): the live
-variable above is what the app uses, and taking over `lp-stng` is not something
-to do on a kernel whose local-policy handling has not been checked.
+variable above is what the app uses. Issue #31 found why the boot-time value
+was unreliable and made it work — see
+[Boot-time SIP and the authenticated root](authenticated-root.md) — and the
+short version is:
+
+- `csr_bootstrap` clears `CSR_ALLOW_UNAUTHENTICATED_ROOT` (0x800) from
+  `lp-sip0` unless `asmb "lp-sip1"` (a u32 bool) is true. The virtual Mac's
+  `asmb` has no `lp-sip1`; the fixup takes over the 4-byte `AAPL,phandle`
+  for it.
+- The tree appears at the handoff, and a 1 ms scan can be a few
+  milliseconds late. `hv_dt_fixup_handoff()` patches it from CPU 0's thread
+  when the kernel's vectors appear, before `csr_bootstrap`; a boot with
+  `HV_SIP=0x800 HV_SIP_DT=1 HV_SIP_NO_LIVE=1` reads `csr_get_active_config`
+  0x800 at login.
+- With that boot-time value, `csrutil authenticated-root disable` succeeds
+  in the guest and the next boot with SIP on keeps 0x800 and reports the
+  authenticated root disabled; the System volume still boots its sealed
+  snapshot, so removing files from `/System` remains the open step.
 
 - The ADT is packed, so nothing can be resized: iBoot's own last pass over the
   tree re-emits `asmb` with each property's name from the live tree but its
@@ -89,12 +105,10 @@ to do on a kernel whose local-policy handling has not been checked.
   it as `1` (the stale `lp-stng` value), which is what `csr_config` held before
   the live mechanism above was found.
 
-The open question there: `csr_bootstrap` has twice been seen to read the tree
-before a device-tree write could land (the handoff, the re-emission and XNU's
-startup are all inside a few milliseconds), and once with the *old* value of a
-slot whose name we had changed. A reliable boot-time route would need the value
-in place before iBoot emits the tree — the live configuration is what the lab
-uses meanwhile.
+The race is what issue #31 settled: the handoff hook above writes the tree on
+CPU 0's thread as the kernel's vectors appear, so `csr_bootstrap` reads the
+new value, and `lp-sip1` keeps 0x800 from being cleared. The live
+configuration is still what the app's SIP setting uses.
 
 ## How to turn it on
 
