@@ -266,6 +266,7 @@ static void board_poll(void) {
             if (c0 && c0->vbar_el1 >> 40 == 0xfffffe) {
                 kernel_vectors_seen = 1;
                 hv_dt_fixup_kernel_up();
+                hv_dt_fixup_handoff();
             }
         }
     }
@@ -434,7 +435,9 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, c->product_name, c->model_id);
     if (dt_fixup_on) hv_dt_fixup_run();
     const char *sv = getenv("HV_SIP");
-    csr_want = sv && *sv;
+    /* HV_SIP_NO_LIVE (lab): set the value in the boot tree only (with HV_SIP_DT=1), leaving the kernel's live
+       csr_config alone, so a boot shows which value the boot path delivered. See docs/sip-off.md. */
+    csr_want = sv && *sv && !getenv("HV_SIP_NO_LIVE");
     csr_value = csr_want ? ((uint32_t)strtoull(sv, NULL, 0) & ~0x10u) : 0; /* the kernel strips AppleInternal */
     csr_va = csr_pa = csr_pa_vbar = 0;
     csr_scan_vbar = csr_scan_off = 0;

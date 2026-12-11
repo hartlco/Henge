@@ -62,6 +62,9 @@ void hv_dt_fixup_sip_dump(void);
    boot_args exists. The boot-args write makes its 1 ms search fast only from the handoff on — 768 MB a pass is too
    much to spin through iBoot's whole run, and too late to start after the kernel has the structure. */
 void hv_dt_fixup_kernel_up(void);
+/* Called right after that, on the CPU thread: the tree iBoot has just handed over is patched before the kernel's
+   startup can read it, instead of waiting for the scan thread's next poll. */
+void hv_dt_fixup_handoff(void);
 /* Rewrites one blob in place; returns how many strings changed. (Also tests.) */
 int hv_dt_fixup_blob(uint8_t *blob, uint64_t avail);
 /* A checked FDT header, read once. hv_dt_fixup_blob = hv_dtb_header, then hv_dt_fixup_walk with that snapshot: the

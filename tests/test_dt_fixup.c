@@ -281,6 +281,7 @@ static void test_adt(void) {
    (or an lp-sip0 already there, updated in place). The product child after chosen is only reachable when the whole
    modified asmb still parses, so a walk that reaches it proves the rewrite left the tree walkable. */
 static uint32_t asmb_off; /* asmb's {prop_count, child_count}, for the count check */
+static int asmb_no_sip1; /* the virtual Mac's tree: name, AAPL,phandle, the lp hashes, lp-hrlp — no lp-sip1 */
 static void build_adt_asmb(uint32_t stng_size, uint32_t sip0_size) {
     apos = 0;
     memset(adt, 0, sizeof adt);
@@ -297,7 +298,8 @@ static void build_adt_asmb(uint32_t stng_size, uint32_t sip0_size) {
     a_prop("lp-smb0", "\1\0\0\0", 4); /* Reduced security: must stay as it is */
     if (stng_size) a_prop("lp-stng", "\1\0\0\0\0\0\0\0", stng_size);
     if (sip0_size) a_prop("lp-sip0", "\x77\0\0\0\0\0\0\0", sip0_size);
-    a_prop("lp-sip1", "\0\0\0\0", 4); /* must stay where it is */
+    if (asmb_no_sip1) a_prop("AAPL,phandle", "\1\0\0\0", 4); /* no lp-sip1; this is the 4-byte slot to take */
+    else a_prop("lp-sip1", "\0\0\0\0", 4); /* must stay where it is */
     a_u32(1); /* product: product-name only */
     a_u32(0);
     a_prop("product-name", "Apple Virtual Machine 1\0", 24);
@@ -369,11 +371,60 @@ static void test_sip_existing(void) {
     CHECK(get64le(sip0 + 36) == 0x800);
     CHECK(memmem(adt, apos, "lp-stng", 7) == stng);   /* untouched */
     CHECK(get64le(stng + 36) == 1);
+    uint8_t *sip1 = memmem(adt, apos, "lp-sip1", 7);
+    CHECK(sip1 && get32le(sip1 + 36) == 1);           /* 0x800 needs lp-sip1 for csr_bootstrap to keep it */
     uint8_t done[sizeof adt];
     memcpy(done, adt, apos);
     hv_dt_fixup_poll();
     CHECK(memcmp(done, adt, apos) == 0);
     hv_dt_fixup_stop();
+    unsetenv("HV_SIP");
+}
+
+/* CSR_ALLOW_UNAUTHENTICATED_ROOT is synthesized from asmb lp-sip1 (a u32 bool): 0x800 alone is cleared by
+   csr_bootstrap. Both properties are set, and a put-back lp-sip1 is repaired on the next poll. */
+static void test_sip_unauthenticated_root(void) {
+    setenv("HV_HIDE_VMM", "0", 1);
+    build_adt_asmb(8, 0);
+    setenv("HV_SIP", "0x800", 1);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    uint8_t *sip0 = memmem(adt, apos, "lp-sip0", 7);
+    uint8_t *sip1 = memmem(adt, apos, "lp-sip1", 7);
+    CHECK(sip0 && sip1);
+    if (!sip0 || !sip1) return;
+    CHECK(get64le(sip0 + 36) == 0x800);
+    CHECK(get32le(sip1 + 36) == 1);
+    uint8_t zero[4] = {0};
+    memcpy(sip1 + 36, zero, 4); /* iBoot re-emits the model's false */
+    hv_dt_fixup_poll();
+    CHECK(get32le(sip1 + 36) == 1);
+    CHECK(get64le(sip0 + 36) == 0x800);
+    hv_dt_fixup_stop();
+    unsetenv("HV_SIP");
+}
+
+/* The virtual Mac's asmb has no lp-sip1 (sipdump, lab 2026-12-11). With 0x800 asked for, csr_bootstrap would
+   clear it; the 4-byte AAPL,phandle in asmb is taken over for lp-sip1, set to 1, and repaired after a put-back. */
+static void test_sip_takeover(void) {
+    setenv("HV_HIDE_VMM", "0", 1);
+    asmb_no_sip1 = 1;
+    build_adt_asmb(8, 0);
+    setenv("HV_SIP", "0x800", 1);
+    CHECK(hv_dt_fixup_start(adt, sizeof adt, 0, NULL, NULL) == 1);
+    CHECK(hv_dt_fixup_tree(0, apos) == 1);
+    uint8_t *sip1 = memmem(adt, apos, "lp-sip1", 7);
+    CHECK(sip1 != NULL);
+    CHECK(memmem(adt, apos, "AAPL,phandle", 12) == NULL); /* the name changed, the size did not */
+    if (!sip1) return;
+    CHECK(get32le(sip1 + 32) == 4);
+    CHECK(get32le(sip1 + 36) == 1);
+    uint32_t zero = 0;
+    memcpy(sip1 + 36, &zero, 4); /* iBoot re-emits the model's phandle value */
+    hv_dt_fixup_poll();
+    CHECK(get32le(sip1 + 36) == 1);
+    hv_dt_fixup_stop();
+    asmb_no_sip1 = 0;
     unsetenv("HV_SIP");
 }
 
@@ -653,6 +704,8 @@ int main(void) {
     test_sip_existing();
     test_sip_refused();
     test_sip_scan();
+    test_sip_unauthenticated_root();
+    test_sip_takeover();
     test_bootargs();
     test_untouched();
     if (failures) fprintf(stderr, "test_dt_fixup: %d failure%s\n", failures, failures == 1 ? "" : "s");
