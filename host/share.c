@@ -160,13 +160,49 @@ long hv_share_helper_seen(char *version, size_t n) {
     return ago;
 }
 
+/* The status without "busy" and "cpus" (Sharing.swift writes sorted keys, plain values): they change every few seconds
+   and only Henge Helper's menu shows them, which reads them when it opens. Waking the Mac's helper for them cost it
+   ~0.45% of a CPU at idle plus a menu bar redraw each time (iPad logs, builds 209-210). */
+static void status_key(const char *json, char *out, size_t n) {
+    if (*json != '{' || n < 3) {
+        snprintf(out, n, "%s", json);
+        return;
+    }
+    size_t o = 0;
+    int any = 0;
+    out[o++] = '{';
+    for (const char *p = json + 1; *p && *p != '}';) { /* one flat object: member by member */
+        const char *member = p;
+        int in_string = 0;
+        while (*p && (in_string || (*p != ',' && *p != '}'))) in_string ^= *p++ == '"';
+        size_t len = (size_t)(p - member);
+        if (strncmp(member, "\"busy\":", 7) && strncmp(member, "\"cpus\":", 7) && o + len + 3 < n) {
+            if (any) out[o++] = ',';
+            memcpy(out + o, member, len);
+            o += len, any = 1;
+        }
+        if (*p == ',') p++;
+    }
+    out[o++] = '}';
+    out[o] = 0;
+}
+
 void hv_share_set_status(const char *json) {
     pthread_mutex_lock(&clip_mu);
     if (!status_json || strcmp(status_json, json)) {
+        char was[1024], now[1024];
+        int wake = !status_json || strlen(status_json) >= sizeof was || strlen(json) >= sizeof now;
+        if (!wake) {
+            status_key(status_json, was, sizeof was);
+            status_key(json, now, sizeof now);
+            wake = strcmp(was, now) != 0;
+        }
         free(status_json);
-        status_json = strdup(json);
-        status_seq++;
-        pthread_cond_broadcast(&clip_cond);
+        status_json = strdup(json); /* the latest, for whoever asks */
+        if (wake) {
+            status_seq++;
+            pthread_cond_broadcast(&clip_cond);
+        }
     }
     pthread_mutex_unlock(&clip_mu);
 }
@@ -752,15 +788,20 @@ static const char install_script[] =
    whose CPUs are emulated: less animation and drawing, and the system part (update checks, Time Machine) with the
    Mac's password once. Apple's own background agents can't be turned off with System Integrity Protection on
    (launchctl disable of gui/ agents did not survive a log out on the Mac bench, 2026-11-08), so it doesn't try.
-   Reduce Motion and Reduce Transparency need System Settings (a script can't write com.apple.universalaccess).
+   Reduce Motion and Reduce Transparency: with SIP on, macOS refuses a script's write to com.apple.universalaccess
+   ("Could not write domain"); with Henge's SIP setting off the user's own defaults write works and takes effect at
+   the next login (lab 2026-12-11, Sequoia 24G90), so the script tries and says what is left to do by hand.
    Nothing reads the script's own stdin (sh is reading the script from it). */
 static const char lighten_script[] =
     "#!/bin/sh\n"
     "echo 'Making macOS lighter for Henge...'\n"
-    "defaults write com.apple.universalaccess reduceMotion -bool true 2>/dev/null </dev/null || "
-    "echo '  Reduce Motion: turn it on in System Settings, Accessibility, Motion.'\n"
-    "defaults write com.apple.universalaccess reduceTransparency -bool true 2>/dev/null </dev/null || "
-    "echo '  Reduce Transparency: turn it on in System Settings, Accessibility, Display.'\n"
+    "ua=1\n" /* the ones it turns on are noted, so unlighten leaves ones set by hand alone */
+    "for k in reduceMotion reduceTransparency; do\n"
+    "  [ \"$(defaults read com.apple.universalaccess $k 2>/dev/null </dev/null)\" = 1 ] && continue\n"
+    "  if defaults write com.apple.universalaccess $k -bool true 2>/dev/null </dev/null; then\n"
+    "    defaults write co.hartl.henge.lighter $k -bool true </dev/null\n"
+    "  else ua=0; fi\n"
+    "done\n"
     "defaults write -g NSAutomaticWindowAnimationsEnabled -bool false </dev/null\n"
     "defaults write -g NSWindowResizeTime -float 0.001 </dev/null\n"
     "defaults write com.apple.dock launchanim -bool false </dev/null\n"
@@ -781,14 +822,19 @@ static const char lighten_script[] =
     "fi\n"
     "killall Dock 2>/dev/null\n"
     "echo 'Done: window and Dock animations, desktop widgets, the screen saver and a moving wallpaper are off.'\n"
-    "echo 'Also turn on Reduce Motion and Reduce Transparency: System Settings, Accessibility.'\n"
+    "if [ $ua = 1 ]; then echo 'Reduce Motion and Reduce Transparency are on too.'\n"
+    "else echo 'Also turn on Reduce Motion and Reduce Transparency: System Settings, Accessibility (Henge sets them itself only "
+    "with its System Integrity Protection setting off).'; fi\n"
     "echo 'Log out and back in for all of it to take effect. To undo: curl -s http://" HV_SHARE_ADDR "/.henge/unlighten | sh'\n";
 
 /* And back. The wallpaper stays as it is: pick one in System Settings. */
 static const char unlighten_script[] =
     "#!/bin/sh\n"
-    "defaults write com.apple.universalaccess reduceMotion -bool false 2>/dev/null </dev/null\n"
-    "defaults write com.apple.universalaccess reduceTransparency -bool false 2>/dev/null </dev/null\n"
+    "for k in reduceMotion reduceTransparency; do\n" /* only what lighten turned on */
+    "  [ \"$(defaults read co.hartl.henge.lighter $k 2>/dev/null </dev/null)\" = 1 ] || continue\n"
+    "  defaults write com.apple.universalaccess $k -bool false 2>/dev/null </dev/null && "
+    "defaults delete co.hartl.henge.lighter $k 2>/dev/null </dev/null\n"
+    "done\n"
     "defaults delete -g NSAutomaticWindowAnimationsEnabled 2>/dev/null </dev/null\n"
     "defaults delete -g NSWindowResizeTime 2>/dev/null </dev/null\n"
     "defaults delete com.apple.dock launchanim 2>/dev/null </dev/null\n"

@@ -144,6 +144,8 @@ static void shutDown(void) {
 @property NSInteger downloadedMB; /* macOS updates downloaded and kept, -1 unknown */
 @property BOOL mlGPU; /* the CoreML MLE5Engine feature flag is off (see toggleMLGPU:) */
 @property(weak) NSMenuItem *quietItem, *removeItem; /* in the open menu, updated when their state comes in */
+@property(weak) NSMenuItem *jitItem, *busyItem;    /* ...and these when the fresh status comes in */
+@property(copy) NSString *shownMark;               /* what the menu bar mark shows now, to redraw it only on a change */
 @property NSString *alertedHeat;
 @end
 
@@ -412,13 +414,20 @@ static void setServiceOff(NSDictionary *group, BOOL off) {
 
 - (void)showStatus {
     NSStatusBarButton *button = self.item.button;
-    // Just a mark: the Mac shows the iPad's battery as its own, in its own battery menu.
-    NSImage *image = [NSImage imageWithSystemSymbolName:@"ipad.landscape" accessibilityDescription:@"Henge"];
     NSString *h = self.connected ? self.heat : @"nominal";
     // Hot: orange, very hot: red. The menu bar draws a template image in its own color, so the colored one is not one.
     // Hierarchical, not palette: one palette color fills the screen too, and the iPad becomes a solid block.
     NSColor *tint = [h isEqual:@"critical"] ? NSColor.systemRedColor : [h isEqual:@"serious"] ? NSColor.systemOrangeColor : nil;
     NSColor *sipMark = [self sipMarkColor]; // yellow: filesystem protections off, red: off or custom
+    NSString *sip = [self sipTrailer];
+    NSString *tip = self.connected ? [NSString stringWithFormat:@"Henge: iPad temperature %@%@", self.heatLabel.lowercaseString, sip]
+                                   : [@"Henge" stringByAppendingString:sip];
+    // Each new image redraws the menu bar in WindowServer: only when something shown changed.
+    NSString *mark = [NSString stringWithFormat:@"%@|%@|%@", h, sipMark ? sipMark.description : @"-", tip];
+    if (button.image && [mark isEqual:self.shownMark]) return;
+    self.shownMark = mark;
+    // Just a mark: the Mac shows the iPad's battery as its own, in its own battery menu.
+    NSImage *image = [NSImage imageWithSystemSymbolName:@"ipad.landscape" accessibilityDescription:@"Henge"];
     if (image && (tint || sipMark)) { // with a dot the image shows its own colors: the glyph takes the menu bar's
         image = [image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:tint ?: NSColor.labelColor]];
         image.template = NO;
@@ -429,9 +438,7 @@ static void setServiceOff(NSDictionary *group, BOOL off) {
     button.image = image;
     button.imagePosition = image ? NSImageOnly : NSNoImage;
     button.title = image ? @"" : @"Henge";
-    NSString *sip = [self sipTrailer];
-    button.toolTip = self.connected ? [NSString stringWithFormat:@"Henge: iPad temperature %@%@", self.heatLabel.lowercaseString, sip]
-                                   : [@"Henge" stringByAppendingString:sip];
+    button.toolTip = tip;
 }
 
 // ---- the menu, built each time it opens ----
@@ -449,23 +456,53 @@ static NSMenuItem *info(NSString *title) {
     return m;
 }
 
+- (NSString *)jitLine {
+    NSString *cpus = self.status[@"cpus"];
+    NSString *mode = [cpus isEqual:@"efficiency"] ? @"on efficiency cores" : [cpus isEqual:@"pointer"] ? @"light use"
+                   : [cpus isEqual:@"fast"] ? @"full speed" : nil;
+    NSNumber *jit = self.status[@"jit"];
+    return [NSString stringWithFormat:@"JIT: %@%@", [jit isKindOfClass:NSNumber.class] && !jit.boolValue ? @"off" : @"on",
+                                      mode ? [NSString stringWithFormat:@", Mac CPUs %@", mode] : @""];
+}
+
+- (NSString *)busyLine {
+    NSNumber *busy = self.status[@"busy"];
+    return [busy isKindOfClass:NSNumber.class] ? [NSString stringWithFormat:@"Emulation: %.1f iPad cores busy", busy.doubleValue] : nil;
+}
+
+// "busy" and "cpus" change every few seconds and wake no one (host/share.c, status_key): read them while the menu opens.
+- (void)refreshMenuStatus {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int status = 0;
+        NSData *body = request(@"GET", @"/.henge/status?since=0", nil, nil, &status, NULL);
+        NSDictionary *json = status == 200 && body ? [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL] : nil;
+        if (![json isKindOfClass:NSDictionary.class]) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.status = json;
+            self.statusAt = [NSDate date];
+            self.jitItem.title = [self jitLine];
+            NSString *busy = [self busyLine];
+            if (busy) self.busyItem.title = busy;
+        });
+    });
+}
+
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     [menu removeAllItems];
     [self refreshSIP];
     if (self.connected) {
+        [self refreshMenuStatus];
         [menu addItem:info([NSString stringWithFormat:@"iPad temperature: %@", self.heatLabel])];
         [menu addItem:NSMenuItem.separatorItem];
-        NSString *cpus = self.status[@"cpus"];
-        NSString *mode = [cpus isEqual:@"efficiency"] ? @"on efficiency cores" : [cpus isEqual:@"pointer"] ? @"light use"
-                       : [cpus isEqual:@"fast"] ? @"full speed" : nil;
-        NSNumber *jit = self.status[@"jit"];
-        NSNumber *busy = self.status[@"busy"];
         NSString *henge = self.status[@"henge"];
         if ([henge isKindOfClass:NSString.class]) [menu addItem:info([NSString stringWithFormat:@"Henge %@", henge])];
-        [menu addItem:info([NSString stringWithFormat:@"JIT: %@%@", [jit isKindOfClass:NSNumber.class] && !jit.boolValue ? @"off" : @"on",
-                                                     mode ? [NSString stringWithFormat:@", Mac CPUs %@", mode] : @""])];
-        if ([busy isKindOfClass:NSNumber.class])
-            [menu addItem:info([NSString stringWithFormat:@"Emulation: %.1f iPad cores busy", busy.doubleValue])];
+        NSMenuItem *jit = info([self jitLine]);
+        [menu addItem:jit];
+        self.jitItem = jit;
+        NSString *busy = [self busyLine];
+        NSMenuItem *busyItem = busy ? info(busy) : nil;
+        if (busyItem) [menu addItem:busyItem];
+        self.busyItem = busyItem;
     } else {
         [menu addItem:info(@"Henge is not answering")];
     }
@@ -788,9 +825,18 @@ static NSString *run(NSString *command) {
 - (void)toggleLighter:(id)sender {
     (void)sender;
     BOOL on = self.lighter;
-    NSString *text = on ? @"Window and Dock animations, desktop widgets and the screen saver come back. Log out and back in for all of it to take effect."
-                        : @"Less drawing for the emulated CPUs: window and Dock animations, desktop widgets, the screen saver and a moving wallpaper go. "
-                          @"Log out and back in for all of it to take effect. Also turn on Reduce Motion and Reduce Transparency in System Settings, Accessibility.";
+    [self refreshSIP];
+    // macOS lets the script write Reduce Motion and Reduce Transparency only with SIP off (host/share.c, lighten_script).
+    BOOL access = [self serviceAllowed];
+    NSString *text = on ? (access ? @"Window and Dock animations, desktop widgets and the screen saver come back, and Reduce Motion and Reduce "
+                                    @"Transparency go off if Lighter macOS turned them on. Log out and back in for all of it to take effect."
+                                  : @"Window and Dock animations, desktop widgets and the screen saver come back. Log out and back in for all of it "
+                                    @"to take effect. Reduce Motion and Reduce Transparency stay as they are in System Settings, Accessibility.")
+                 : access ? @"Less drawing for the emulated CPUs: window and Dock animations, desktop widgets, the screen saver and a moving wallpaper "
+                            @"go, and Reduce Motion and Reduce Transparency go on. Log out and back in for all of it to take effect."
+                          : @"Less drawing for the emulated CPUs: window and Dock animations, desktop widgets, the screen saver and a moving wallpaper "
+                            @"go. Log out and back in for all of it to take effect. Also turn on Reduce Motion and Reduce Transparency in System "
+                            @"Settings, Accessibility: Henge Helper can set them only with Henge's System Integrity Protection setting off.";
     if ([self alert:on ? @"Turn off Lighter macOS?" : @"Turn on Lighter macOS?" text:text buttons:@[ on ? @"Turn Off" : @"Turn On", @"Cancel" ]] !=
         NSAlertFirstButtonReturn)
         return;
