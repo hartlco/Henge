@@ -29,8 +29,8 @@ The answers, from the lab on 24G90:
   security-mode and authorization prompts). The next boot with SIP on reads
   0x800 from the persistent policy and reports "Authenticated Root status:
   disabled". The system volume still boots its sealed snapshot
-  (`/dev/disk4s1s1`, read-only), so the `/System` slimming itself remains
-  open; see "What is left" below.
+  (`/dev/disk4s1s1`, read-only); the `/System` slimming is not reachable from
+  the running system, and the lab stops there (see "What is left" below).
 
 ## The auxiliary NVRAM store
 
@@ -133,22 +133,36 @@ Snapshot Mount Point: /
 is not set), and the volume in the snapshot is read-only, so the files under
 `/System` cannot be removed from that boot.
 
-## What is left
+## What is left, and why the lab stops here
 
-The boot-time SIP mechanism and the policy change work; the system volume is
-still sealed. The next step is to unseal it or mount the live System volume,
-which is what the `/System` slimming needs:
+The bounded follow-up tried the obvious unseal routes on the same disk; they
+reach a wall:
 
-- The System volume has a live volume (`disk4s1`) and a sealed snapshot
-  (`disk4s1s1`); the root is the snapshot. A boot with the authenticated
-  root disabled should mount the live volume, or the seal should be removed
-  by `csrutil` at the next boot; on this VM it did neither.
-- A follow-up can try the command from the recovery OS, or delete/replace the
-  System snapshot with the standard APFS tooling while the authenticated root
-  requirement is disabled, then boot with SIP on and remove a daemon from
-  `/System`.
-- The debloat itself is already done by Henge Helper at runtime (docs/sip-off.md);
-  this lab is only about making the removals survive with SIP on.
+- The root is the **mounted** System snapshot (`/dev/disk4s1s1`), and
+  `diskutil apfs deleteSnapshot` requires that the snapshot "must not be
+  mounted". It cannot be removed from the running system.
+- Mounting the live System volume (`disk4s1`) read-write does not change
+  which volume boots; the next boot still uses the snapshot.
+- `mount -uw /` is refused even with the live FS-protection bit (`0x6f`):
+  the root is the read-only snapshot, not a protection the live value can
+  turn off.
+- The remaining route is the recovery OS (or changing the boot volume) to
+  remove the snapshot, then boot the live volume. That is a separate lab
+  project, it is the part most likely to produce an unbootable disk, and it
+  has to be redone after every macOS update.
+
+The payoff is also narrower than the issue's "battery and speed" labels:
+the debloat's runtime saving is already there with SIP off (the daemons are
+disabled); the removals only let the same debloat run with **SIP on**, which
+is a security-posture win, not a new speed or battery win. On this VM the
+sealed System volume blocks the one-time unseal without a recovery boot, so
+the lab stops at the mechanism: boot-time SIP is proven and documented; the
+`/System` slimming is not worth the recoveryOS/unbootable-disk cost for the
+result.
+
+The debloat itself is already done by Henge Helper at runtime
+(docs/sip-off.md); this lab was only about making the removals survive with
+SIP on.
 
 ## How to use the lab
 
