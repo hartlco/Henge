@@ -160,8 +160,13 @@ per job, one password prompt, remembered across restarts while SIP is off):
 - Media Analysis (`photoanalysisd`, `mediaanalysisd`);
 - Siri (`siriknowledged`, `sirittsd`, `siriinferenced`);
 - Widgets (`chronod`);
-- Update Checks (`softwareupdated`) — Quiet Mac already stops the downloads,
-  this stops the checks themselves;
+- Update Checks (`softwareupdated`, and the user agent
+  `SoftwareUpdateNotificationManager`) — Quiet Mac already stops the downloads,
+  this stops the checks themselves. The agent was added after build 209's iPad
+  log: with `softwareupdated` off it kept ~2% of a CPU busy for the whole
+  session (11 s of CPU per 10 min, the largest process on an idle Mac). A Mac
+  that had Update Checks off before shows the item on again (the group's `rev`
+  went up), and one click turns the agent off too;
 - Analytics (`analyticsd`, `rtcreportingd`).
 
 `Reduce Background Work` turns them all off with one prompt; `Restore
