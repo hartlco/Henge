@@ -567,6 +567,7 @@ static void *input_thread(void *unused) {
         }
         at = ftell(f);
         line[strcspn(line, "\n")] = 0;
+        hv_vm_wake_input(); /* lab input, also while the Mac sleeps */
         int x, y, n;
         unsigned long long csr_poke = 0;
         /* Input reaches the efficiency cores' policy (HvQos) as the app's does: moves as the pointer, the rest as input. */
@@ -1036,6 +1037,8 @@ static void *cpu_thread(void *unused) {
             dispatch_semaphore_wait(resume_go, DISPATCH_TIME_FOREVER); /* saved: run on (or the process ends) */
             continue;
         }
+        if (r == HV_EXIT_HALT && atomic_load(&cpu.halted) == HV_HALT_SLEEP && hv_vm_sleep_wait() == 0)
+            continue; /* the guest's SYSTEM_SUSPEND: the monitor woke it, hv_vm_continue reset CPU 0 to the wake entry */
         if (r != HV_EXIT_HALT || cpu.halted || cpu.pc != a->brk || --a->brk_hits == 0) break;
         m.stop_pc = ~0ull; /* step past it: run one block, then re-arm */
         uint64_t at = cpu.pc;

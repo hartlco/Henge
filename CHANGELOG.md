@@ -6,6 +6,20 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Guest sleep
+- `pmset sleepnow` and the Mac's idle timer now really suspend it with PSCI
+  `SYSTEM_SUSPEND` (`0xc400000e`): the CPU 0 HVC parks the machine, the kicker and
+  every device poll stop, and nothing runs until a key, a touch, the PL031 alarm or
+  the lab timeout wakes CPU 0 at the kernel's wake entry. The same boot, desktop,
+  disk, network and GPU come back; host CPU is near zero while asleep. See
+  [docs/guest-sleep.md](docs/guest-sleep.md).
+- The device tree's `/defaults/sleep-disabled` is cleared at boot instead of using
+  `test_sleep_in_vm=1`, which made the kernel skip the PSCI call and only pretend to
+  resume.
+- Settings > Sleep lets the screen lock while the Mac is asleep; the session shows a
+  black screen and releases the idle timer. The app refuses to save a machine that is
+  already asleep, so a wake always finds it in memory.
+
 ### The screen is a Magic Trackpad 2
 - The session's trackpad is no longer a relative mouse: the engine presents it to the Mac as
   a Magic Trackpad 2 (Apple's vendor multitouch format) on the xHCI USB bus, so the guest's

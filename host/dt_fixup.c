@@ -35,6 +35,9 @@ static uint64_t tracked[8];
 static int ntracked;
 static uint64_t final_off, final_len; /* the tree boot_args names, once known */
 static int have_final, final_adt; /* final_adt: Apple's magic-less ADT, not an FDT blob */
+/* Guest sleep needs /defaults/sleep-disabled cleared, so the tree is always watched for it (sleep_disabled).
+   HV_NO_SLEEP_DT=1 is for the tree-fixup tests that check what happens with nothing configured. */
+static int sleep_want = 1;
 static uint64_t passes, magic_seen, magic_valid, string_hits; /* what the scan saw, for the stop summary */
 static int magic_logged, ba_logged;
 /* The scan thread reads and writes guest RAM, so it must be gone before that RAM is: hv_dt_fixup_join (machine
@@ -123,6 +126,21 @@ static int is_dtb(const uint8_t *b, uint64_t avail) { return hv_dtb_header(b, av
 static int vmm(uint8_t *data, uint32_t len) {
     if (!vmm_now || len != 4 || le32(data) != 1) return 0;
     memset(data, 0, 4);
+    return 1;
+}
+
+/* /defaults/sleep-disabled: iBoot sets it in the virtual Mac's device tree, and IOPMrootDomain reads it into
+   gSleepDisabledFlag and then refuses system sleep with 0xe00002e2. The test_sleep_in_vm boot-arg clears that flag
+   but makes ml_arm_sleep skip the PSCI SYSTEM_SUSPEND call ("just jump straight to the CPU resume point"), so the
+   guest never really suspends. Clear the property instead: gSleepDisabledFlag stays 0 and the real PSCI path runs. */
+static int sleep_disabled(uint8_t *data, uint32_t len) {
+    static int logged;
+    if (len < 1 || len > 4) return 0;
+    int dirty = 0;
+    for (uint32_t i = 0; i < len; i++) dirty |= data[i] != 0;
+    if (!dirty) return 0;
+    memset(data, 0, len);
+    if (!logged++) fprintf(stderr, "hengevm: device tree: /defaults/sleep-disabled cleared (%u bytes); guest sleep is enabled\n", len);
     return 1;
 }
 
@@ -529,6 +547,8 @@ static uint64_t adt_walk(uint8_t *p, uint64_t avail, int depth, int *changed) {
                 *changed += replace(p + off, size, STOCK_NAME, want_name);
             else if (!strcmp(name, "vmm-present"))
                 *changed += vmm(p + off, size);
+            else if (sleep_want && !strcmp(name, "sleep-disabled"))
+                *changed += sleep_disabled(p + off, size);
         }
         off += (size + 3) & ~3u;
     }
@@ -590,6 +610,8 @@ int hv_dt_fixup_walk(uint8_t *b, const HvDtbHeader *h) {
             else mismatch("product-name", data, len, STOCK_NAME, want_name);
         } else if (NAMED("vmm-present")) {
             changed += vmm(data, len);
+        } else if (sleep_want && NAMED("sleep-disabled")) {
+            changed += sleep_disabled(data, len);
         }
 #undef NAMED
     }
@@ -654,12 +676,13 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
             bootargs_on = 1;
         }
     }
-    active = want_name[0] || want_model[0] || hide_vmm || sip_want || bootargs_on;
+    sleep_want = getenv("HV_NO_SLEEP_DT") == NULL;
+    active = want_name[0] || want_model[0] || hide_vmm || sip_want || bootargs_on || sleep_want;
     if (active) {
         started = now();
-        fprintf(stderr, "hengevm: device tree: watching for the guest's tree (name \"%s\", model \"%s\"%s%s)\n",
+        fprintf(stderr, "hengevm: device tree: watching for the guest's tree (name \"%s\", model \"%s\"%s%s%s)\n",
                 want_name[0] ? want_name : "-", want_model[0] ? want_model : "-", hide_vmm ? ", vmm-present cleared later" : "",
-                bootargs_on ? ", boot args appended" : "");
+                bootargs_on ? ", boot args appended" : "", sleep_want ? ", sleep-disabled cleared" : "");
     }
     return active;
 }

@@ -92,6 +92,14 @@ int hv_vm_pause(void);
 int hv_vm_finish_pause(void);
 int hv_vm_paused(void);
 int hv_vm_continue(void);
+/* 1 while the guest itself sleeps (PSCI SYSTEM_SUSPEND): the CPU threads have stopped and only a wake source or the
+   host runs it on. Unlike hv_vm_paused, nothing is saved; the Mac's state stays in memory. */
+int hv_vm_sleeping(void);
+/* The CLI runs CPU 0 itself (hv_vm_run_cpu0): after the guest asked to sleep, this finishes the pause, starts the
+   wake monitor and blocks until the host resumes the Mac, so the caller can run CPU 0 again at the wake entry. */
+int hv_vm_sleep_wait(void);
+/* Any user input (a key, the trackpad, a click) wakes a sleeping Mac; the input functions call this themselves. */
+void hv_vm_wake_input(void);
 int hv_vm_pause_clean(void); /* paused with no disk request in flight: it can be saved */
 uint64_t hv_vm_paused_counter(void); /* the guest's virtual counter when it paused */
 /* The counter to go on from after a pause or a restore made at wall_ns (CLOCK_REALTIME): see vm.c. */

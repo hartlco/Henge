@@ -33,6 +33,7 @@ struct SettingsView: View {
     @AppStorage(EngineTuning.sipKey) private var sip = EngineTuning.SIPMode.standard
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @AppStorage(InstantResume.key) private var instantResume = false
+    @AppStorage("henge.guestSleep") private var guestSleep = true
 
     /// The second footer paragraph: how you click, given the selected input mode.
     private var inputDescription: String {
@@ -168,6 +169,12 @@ struct SettingsView: View {
                 Section("Instant Resume") {
                     Toggle("Resume where you left off", isOn: $instantResume)
                     Text("When you leave Henge, the running Mac is saved to storage, and opening it again picks up where it was in a few seconds, even after iOS closes Henge. The save is about the size of the Mac's memory in use, compressed. The Mac pauses while Henge is in the background, so its sound stops. Experimental.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .listRowBackground(Desk.card)
+                Section("Sleep") {
+                    Toggle("Let the Mac sleep on battery", isOn: $guestSleep)
+                    Text("macOS sleeps on its own idle timer (System Settings > Battery > Options). When it does, its CPUs stop and the screen can lock, so Henge uses almost no battery. Henge Helper's display-off notice also releases the screen. A key or a touch wakes the Mac where it was; if it cannot sleep, Pause and Resume where you left off still save it when Henge leaves the foreground.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)

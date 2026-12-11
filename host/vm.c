@@ -33,7 +33,10 @@ static HvCpu cpus[HV_MAX_CPUS]; /* the board takes them as an array */
 static int ncpus = 1;
 static HvVmapple board = {.ram_fd = -1};
 static _Atomic int input_stopping = 1;
+static _Atomic int sleeping, wake_requested; /* the guest asked to sleep (PSCI SYSTEM_SUSPEND) */
+static uint64_t sleep_entry;                  /* the reset vector PSCI named: where CPU 0 restarts on wake */
 static void stop_pointer(void);
+void hv_vm_wake_input(void);
 /* UI display changes may arrive before or during the background machine creation. */
 static os_unfair_lock display_lock = OS_UNFAIR_LOCK_INIT;
 static CFTypeRef display_layer;
@@ -640,9 +643,99 @@ static void set_pause_state(int v) {
 
 /* Every CPU halted to be saved (a CPU stopping the machine itself at the same moment keeps its own reason). */
 static int all_saving(void) {
-    for (int i = 0; i < ncpus; i++)
-        if (atomic_load(&cpus[i].halted) != HV_HALT_SAVE) return 0;
+    for (int i = 0; i < ncpus; i++) {
+        int h = atomic_load(&cpus[i].halted);
+        if (h != HV_HALT_SAVE && h != HV_HALT_SLEEP) return 0;
+    }
     return 1;
+}
+
+/* A sleeping Mac holds no CPU: this thread polls the wake sources (input, the RTC alarm) every 100 ms, or a safety
+   timeout when HV_SLEEP_TIMEOUT is set, and runs the Mac on with hv_vm_continue. */
+static double mono_s(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static void start_sleep_monitor(void);
+static void sleep_finish(int result);
+
+static void *sleep_monitor(void *unused) {
+    (void)unused;
+    double t0 = mono_s();
+    const char *st = getenv("HV_SLEEP_TIMEOUT");
+    double timeout = st ? atof(st) : 0;
+    for (;;) {
+        pthread_mutex_lock(&pause_mu);
+        int paused = pause_state == 2;
+        pthread_mutex_unlock(&pause_mu);
+        if (!paused) break; /* the host resumed it meanwhile */
+        if (atomic_load(&wake_requested)) {
+            fprintf(stderr, "hengevm: wake: input after %.1f s asleep\n", mono_s() - t0);
+            break;
+        }
+        if (hv_pl031_alarm_pending(board.rtc)) {
+            fprintf(stderr, "hengevm: wake: RTC alarm after %.1f s asleep\n", mono_s() - t0);
+            break;
+        }
+        if (timeout > 0 && mono_s() - t0 >= timeout) {
+            fprintf(stderr, "hengevm: wake: HV_SLEEP_TIMEOUT after %.1f s asleep\n", mono_s() - t0);
+            break;
+        }
+        if (atomic_load(&cpus[0].halted) == HV_HALT_HOST) { /* stopped while asleep: do not run it on */
+            atomic_store(&sleeping, 0);
+            fprintf(stderr, "hengevm: sleep: stopped by the host\n");
+            sleep_finish(-1);
+            return NULL;
+        }
+        usleep(100000);
+    }
+    hv_vm_continue();
+    return NULL;
+}
+
+/* The CLI's CPU 0 runner waits here while the wake monitor holds the machine (the app's cpu0_thread just returns). */
+static pthread_mutex_t sleep_done_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t sleep_done_cv = PTHREAD_COND_INITIALIZER;
+static int sleep_done; /* 0 waiting, 1 run on, -1 could not start or stopped by the host */
+
+static void sleep_finish(int result) {
+    pthread_mutex_lock(&sleep_done_mu);
+    sleep_done = result;
+    pthread_cond_broadcast(&sleep_done_cv);
+    pthread_mutex_unlock(&sleep_done_mu);
+}
+
+int hv_vm_sleep_wait(void) {
+    if (hv_vm_finish_pause() != 0) return -1;
+    sleep_entry = cpus[0].sleep_entry;
+    pthread_mutex_lock(&sleep_done_mu);
+    sleep_done = 0;
+    pthread_mutex_unlock(&sleep_done_mu);
+    start_sleep_monitor();
+    pthread_mutex_lock(&sleep_done_mu);
+    while (!sleep_done) pthread_cond_wait(&sleep_done_cv, &sleep_done_mu);
+    int result = sleep_done;
+    sleep_done = 0;
+    pthread_mutex_unlock(&sleep_done_mu);
+    return result == 1 ? 0 : -1;
+}
+
+static void start_sleep_monitor(void) {
+    pthread_t t;
+    if (getenv("HV_SLEEP_LOG") && board.rtc)
+        fprintf(stderr, "hengevm: sleep: PL031 MR %u (now %u); AVP RTC alarm %#llx control %#llx ints %#llx\n",
+                board.rtc->mr, (uint32_t)(time(NULL) + board.rtc->offset), (unsigned long long)board.avp_rtc[7],
+                (unsigned long long)board.avp_rtc[3], (unsigned long long)board.avp_rtc[4]);
+    atomic_store(&sleeping, 1);
+    fprintf(stderr, "hengevm: asleep: the CPUs are stopped and the devices are held; waiting for a wake source\n");
+    if (pthread_create(&t, NULL, sleep_monitor, NULL) == 0) pthread_detach(t);
+    else {
+        fprintf(stderr, "hengevm: sleep: cannot start the wake thread\n");
+        atomic_store(&sleeping, 0);
+        hv_vm_continue();
+    }
 }
 
 int hv_vm_finish_pause(void) {
@@ -714,6 +807,13 @@ int hv_vm_pause(void) {
     return r;
 }
 
+int hv_vm_sleeping(void) { return atomic_load(&sleeping); }
+
+/* Any user input wakes a sleeping Mac: the input functions below call this before their input_stopping check. */
+void hv_vm_wake_input(void) {
+    if (atomic_load(&sleeping)) atomic_store(&wake_requested, 1);
+}
+
 int hv_vm_paused(void) {
     pthread_mutex_lock(&pause_mu);
     int r = pause_state == 2;
@@ -730,10 +830,19 @@ int hv_vm_continue(void) {
         pthread_join(primary_thread, NULL);
         primary_started = 0;
     }
+    int was_sleeping = atomic_load(&sleeping);
     m.cntvoff = hv_counter() - hv_vm_resume_counter(paused_counter, paused_wall_ns);
     for (int i = 0; i < ncpus; i++) {
         cpus[i].cntvoff = m.cntvoff;
         atomic_store(&cpus[i].halted, HV_HALT_NONE);
+    }
+    if (was_sleeping) {
+        /* A suspended CPU restarts at the reset vector XNU named (arm64_prepare_for_sleep is noreturn), in the reset
+           state; the kernel's sleep token in its CPU data restores the context there. */
+        uint64_t mpidr = cpus[0].mpidr;
+        hv_cpu_reset_index(&cpus[0], &m, 0);
+        cpus[0].mpidr = mpidr;
+        cpus[0].pc = sleep_entry;
     }
     hv_virtio_blk_start(board.root_blk);
     hv_virtio_blk_start(board.aux_blk);
@@ -742,16 +851,27 @@ int hv_vm_continue(void) {
         hv_audio_attach(board.snd);
         hv_virtio_snd_resume(board.snd);
     }
+    atomic_store(&sleeping, 0);
+    atomic_store(&wake_requested, 0);
     atomic_store(&input_stopping, 0);
     set_pause_state(0);
-    return hv_vm_start(cpu0_ours, exit_cb);
+    int r = hv_vm_start(cpu0_ours, exit_cb);
+    sleep_finish(r == 0 ? 1 : -1);
+    return r;
 }
 
 static void *cpu0_thread(void *unused) {
     (void)unused;
     hv_vm_cpu_qos();
     int r = hv_vm_run_cpu0();
-    if (atomic_load(&cpus[0].halted) == HV_HALT_SAVE && hv_vm_finish_pause() == 0) return NULL;
+    int halted = atomic_load(&cpus[0].halted);
+    if ((halted == HV_HALT_SAVE || halted == HV_HALT_SLEEP) && hv_vm_finish_pause() == 0) {
+        if (halted == HV_HALT_SLEEP) {
+            sleep_entry = cpus[0].sleep_entry;
+            start_sleep_monitor();
+        }
+        return NULL;
+    }
     pthread_mutex_lock(&pause_mu);
     run_ended = 1;
     if (pause_state == 1) pause_state = 3, pthread_cond_broadcast(&pause_cv);
@@ -821,6 +941,7 @@ void hv_vm_stop(void) {
 }
 
 void hv_vm_power_button(int ms) {
+    hv_vm_wake_input();
     if (!board.gpio) return;
     char how[160];
     hv_pl061_describe(board.gpio, how, sizeof how);
@@ -885,12 +1006,14 @@ static void rctrl_hold(int *owner, int down) {
 }
 
 void hv_vm_key(uint16_t code, int down) {
+    hv_vm_wake_input();
     hv_qos_input(&m);
     if (code == LINUX_KEY_RIGHTCTRL) rctrl_hold(&rctrl_user, down);
     else hv_xhci_key_linux(board.usb, code, down);
 }
 
 void hv_vm_key_hid(uint8_t usage, int down) {
+    hv_vm_wake_input();
     hv_qos_input(&m);
     if (usage == HID_RIGHT_CONTROL) rctrl_hold(&rctrl_user, down);
     else hv_xhci_key(board.usb, usage, down);
@@ -910,6 +1033,7 @@ static void move_now(void *ctx) {
 }
 
 void hv_vm_mouse_move(int dx, int dy) {
+    hv_vm_wake_input();
     hv_qos_pointer(&m);
     wake_display();
     int64_t packed = (int64_t)((uint64_t)(uint32_t)dx << 32 | (uint32_t)dy);
@@ -955,6 +1079,7 @@ static void button_now(void *ctx) {
 }
 
 void hv_vm_mouse_button(int button, int down) {
+    hv_vm_wake_input();
     hv_qos_input(&m);
     wake_display();
     if (button < 0 || button > 2) return;
@@ -977,6 +1102,7 @@ static void wheel_now(void *ctx) {
     wheel((uint16_t)(packed & 0xffff), (int32_t)(packed >> 32));
 }
 static void wheel_async(uint16_t axis, int amount) {
+    hv_vm_wake_input();
     hv_qos_input(&m);
     wake_display();
     int64_t packed = (int64_t)((uint64_t)(uint32_t)amount << 32 | axis);
@@ -986,6 +1112,7 @@ void hv_vm_mouse_wheel(int dy) { wheel_async(HV_REL_WHEEL, dy); }
 void hv_vm_mouse_hwheel(int dx) { wheel_async(HV_REL_HWHEEL, dx); }
 
 void hv_vm_scroll_step(int dx, int dy) {
+    hv_vm_wake_input();
     hv_scroll_trace_input();
     hv_qos_input(&m);
     wake_display();
@@ -999,6 +1126,7 @@ void hv_vm_scroll_step(int dx, int dy) {
 }
 
 void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms) {
+    hv_vm_wake_input();
     hv_qos_input(&m);
     wake_display();
     if (x < 0) x = 0;
@@ -1008,9 +1136,10 @@ void hv_vm_touch(int id, int phase, int x, int y, uint32_t ts_ms) {
     hv_xhci_touch(board.usb, id, phase, x, y, ts_ms);
 }
 
-void hv_vm_touch_frame(uint32_t ts_ms) { hv_xhci_touch_frame(board.usb, ts_ms); }
+void hv_vm_touch_frame(uint32_t ts_ms) { hv_vm_wake_input(); hv_xhci_touch_frame(board.usb, ts_ms); }
 
 void hv_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms) {
+    hv_vm_wake_input();
     if (phase != 2) hv_scroll_trace_input(); /* 2: the fingers lift */
     hv_qos_input(&m);
     wake_display();
@@ -1018,12 +1147,14 @@ void hv_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t t
 }
 
 void hv_vm_touch_button(int down) {
+    hv_vm_wake_input();
     hv_qos_input(&m);
     wake_display();
     hv_xhci_touch_button(board.usb, down);
 }
 
 void hv_vm_pointer_at(double x, double y) {
+    hv_vm_wake_input();
     hv_qos_pointer(&m);
     wake_display();
     hv_xhci_pointer(board.usb, (int)(x * HV_PTR_MAX + 0.5), (int)(y * HV_PTR_MAX + 0.5));

@@ -95,6 +95,31 @@ static void b_vmapple(const char *product_name, uint32_t *name_len_off) {
     b_finish();
 }
 
+static void b_sleep(uint32_t *len_off) {
+    b_reset();
+    b_begin("");
+    b_begin("defaults");
+    b_prop_slot("sleep-disabled", "\x01", 4);
+    if (len_off) *len_off = last_len_off;
+    b_end();
+    b_end();
+    b_finish();
+}
+
+static void test_sleep_disabled(void) {
+    uint32_t off = 0;
+    b_sleep(&off);
+    /* The sleep fixup alone keeps the scan active, with no identity, VMM or boot-arg work configured. */
+    unsetenv("HV_NO_SLEEP_DT");
+    CHECK(hv_dt_fixup_start(blob, sizeof blob, 0, NULL, NULL) == 1);
+    setenv("HV_NO_SLEEP_DT", "1", 1);
+    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 1);
+    CHECK(memmem(blob, get32(blob + 4), "sleep-disabled", 14));
+    CHECK(get32(blob + off) == 4);
+    CHECK(blob[off + 8] == 0 && blob[off + 9] == 0 && blob[off + 10] == 0 && blob[off + 11] == 0);
+    CHECK(hv_dt_fixup_blob(blob, sizeof blob) == 0); /* already clear */
+}
+
 static void test_both(void) {
     uint32_t len_off = 0;
     b_vmapple("Apple Virtual Machine 1", &len_off);
@@ -684,8 +709,10 @@ static void test_scan_thread_lifetime(void) {
 
 int main(void) {
     setenv("HV_HIDE_VMM", "0", 1); /* the identity tests: nothing else to do */
+    setenv("HV_NO_SLEEP_DT", "1", 1); /* the sleep fixup is the exception, in test_sleep_disabled */
     setenv("HV_SIP_DT", "1", 1); /* the SIP tests cover the lab device-tree write; the app uses the live variable */
     test_vmm();
+    test_sleep_disabled();
     test_both();
     test_name_only();
     test_too_long();

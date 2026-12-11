@@ -15,6 +15,10 @@ static void update(HvPl031 *r) {
     hv_gicv3_set_irq(r->gic, r->intid, (r->ris & r->imsc) != 0);
 }
 
+int hv_pl031_alarm_pending(HvPl031 *r) {
+    return r && r->mr && now(r) >= r->mr;
+}
+
 void hv_pl031_tick(HvPl031 *r) {
     if (r->mr && now(r) >= r->mr && !(r->ris & 1)) {
         r->ris |= 1;

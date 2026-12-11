@@ -62,6 +62,8 @@ struct SessionView: View {
     @AppStorage(Sharing.autoHideKey) private var autoHideControls = false
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
     @State private var macDisplayOff = false // the Mac turned its display off: black here, as a sleeping display is
+    @State private var guestAsleep = false /* the guest suspended itself: black, and let the screen lock */
+    @AppStorage("henge.guestSleep") private var guestSleep = true /* release the idle timer while the guest sleeps */
     @Environment(\.scenePhase) private var scenePhase
 
 
@@ -79,11 +81,12 @@ struct SessionView: View {
                     .opacity(display.isExternal ? 0 : 1)
                     .overlay {
                         // Its last picture would stay, looking stuck; a touch, the pointer or a key wakes it.
-                        if macDisplayOff && !display.isExternal && state == 1 {
+                        if (macDisplayOff || guestAsleep) && !display.isExternal && state == 1 {
                             Color.black.allowsHitTesting(false).transition(.opacity)
                         }
                     }
                     .animation(.easeInOut(duration: 0.4), value: macDisplayOff)
+                    .animation(.easeInOut(duration: 0.3), value: guestAsleep)
                     .overlay {
                         if display.isExternal && state != 2 {
                             VStack(spacing: 8) {
@@ -276,7 +279,7 @@ struct SessionView: View {
             if showing { HardwareKeys.releaseAll(); StickyKeys.shared.releaseAll() }
         }
         .onAppear {
-            UIApplication.shared.isIdleTimerDisabled = true
+            UIApplication.shared.isIdleTimerDisabled = guestSleep ? !guestAsleep : true
             BackgroundWork.shared.startSampling()
             HardwareMouse.shared.start()
             VolumeClicks.shared.start()
@@ -719,7 +722,7 @@ struct SessionView: View {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
         guard !Task.isCancelled else { return }
-        UIApplication.shared.isIdleTimerDisabled = true
+        UIApplication.shared.isIdleTimerDisabled = guestSleep ? !guestAsleep : true
         HardwareMouse.shared.start()
         let ram = GuestMemory.prepare(mac)
         HengeLog.log("session", "available memory \(henge_available_memory() >> 20) MB")
@@ -798,6 +801,12 @@ struct SessionView: View {
         var tick = 0
         while !Task.isCancelled {
             state = henge_vm_state()
+            let asleep = henge_vm_sleeping() != 0
+            if asleep != guestAsleep {
+                guestAsleep = asleep
+                UIApplication.shared.isIdleTimerDisabled = guestSleep ? !asleep : true
+                HengeLog.log("session", asleep ? "macOS is asleep: the CPUs are stopped" : "macOS woke up")
+            }
             if state == 3 || state == 4 { /* starting, stopping, or paused while Henge is in the background */
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 continue
@@ -824,6 +833,7 @@ struct SessionView: View {
                 HardwareKeys.releaseAll()
                 HardwareMouse.shared.stop()
                 UIApplication.shared.isIdleTimerDisabled = false
+                guestAsleep = false
                 if shutDownAsked != nil {
                     shutDownAsked = nil
                     Sharing.shutDownRequest = nil

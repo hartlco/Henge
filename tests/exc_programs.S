@@ -289,7 +289,43 @@ PROGRAM p_psci
     movk x1, #0x0003
     hvc #0
     mov x2, x0
+    // SYSTEM_SUSPEND's 64-bit and 32-bit function IDs, and NODE_HW_STATE (which is not suspend), are supported.
+    movz x1, #0xc400, lsl #16
+    movk x1, #0x000e
+    movz x0, #0x8400, lsl #16
+    movk x0, #0x000a
+    hvc #0
+    mov x4, x0
+    movz x1, #0x8400, lsl #16
+    movk x1, #0x000e
+    movz x0, #0x8400, lsl #16
+    movk x0, #0x000a
+    hvc #0
+    mov x5, x0
+    movz x1, #0x8400, lsl #16
+    movk x1, #0x000d
+    movz x0, #0x8400, lsl #16
+    movk x0, #0x000a
+    hvc #0
+    mov x6, x0
+    movz x1, #0xdead, lsl #16
+    movk x1, #0xbeef
+    movz x0, #0x8400, lsl #16
+    movk x0, #0x000a
+    hvc #0
+    mov x7, x0
 END p_psci
+
+// The handler saves x1 (the reset vector's physical address) and halts CPU 0 for the wake monitor.
+PROGRAM p_suspend
+    SETUP
+    movz x0, #0xc400, lsl #16
+    movk x0, #0x000e
+    movz x1, #0x1234, lsl #16
+    movk x1, #0x5678
+    hvc #0
+    mov x2, x0
+END p_suspend
 
 // Copied into writable RAM by the test: rewrites its own subroutine.
 PROGRAM p_smc

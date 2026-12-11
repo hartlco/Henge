@@ -43,6 +43,9 @@ int henge_vm_saved_ok(const char *path, const char *ident, uint64_t *bytes, int6
    Normal guests are fully released before state 2; installer sessions retain
    their restore stack and can_start stays false. */
 int henge_vm_state(void);
+/* 1 while the guest itself is suspended (PSCI SYSTEM_SUSPEND): its CPUs are stopped and no work runs until input,
+   the RTC alarm or the safety timeout wakes it. The screen can be black and the idle timer released. */
+int henge_vm_sleeping(void);
 /* A new generation starts with each successful boot, even in the same view. */
 uint64_t henge_vm_generation(void);
 int henge_vm_can_start(void);

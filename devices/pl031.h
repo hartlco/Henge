@@ -16,5 +16,7 @@ typedef struct HvPl031 {
 HvPl031 *hv_pl031_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid);
 /* Raises the alarm interrupt when the match time has come. */
 void hv_pl031_tick(HvPl031 *r);
+/* The match register is set and its time has come: a suspended Mac's wake thread polls this. */
+int hv_pl031_alarm_pending(HvPl031 *r);
 
 #endif

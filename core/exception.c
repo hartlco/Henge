@@ -148,10 +148,21 @@ static uint64_t psci(HvCpu *cpu, uint64_t fn) {
     case 0x8400000a: {                                       /* PSCI_FEATURES */
         uint32_t q = (uint32_t)cpu->x[1];
         if (q == 0x84000000 || q == 0x84000002 || q == 0x84000006 || q == 0x84000008 || q == 0x84000009 ||
-            q == 0x8400000a || q == 0xc4000003 || q == 0x84000003 || q == 0xc4000004 || q == 0x84000004)
+            q == 0x8400000a || q == 0x8400000d || q == 0x8400000e || q == 0xc400000e || q == 0xc4000003 ||
+            q == 0x84000003 || q == 0xc4000004 || q == 0x84000004) {
+            if (log) fprintf(stderr, "hengevm: PSCI_FEATURES %#x -> supported\n", q);
             return 0;
+        }
         return (uint64_t)-1;
     }
+    case 0x8400000e: case 0xc400000e:                        /* SYSTEM_SUSPEND: until a wake source */
+        /* XNU's arm64_prepare_for_sleep passes the reset vector's physical address in x1; on a real suspend the CPU
+           powers down and restarts there, not here (the code after the HVC is `b .`). Keep it for the wake. */
+        cpu->sleep_entry = cpu->x[1];
+        if (cpu->m->log) fprintf(stderr, "hengevm: guest requested sleep on cpu %u (wake entry %#llx)\n", cpu->index,
+                                 (unsigned long long)cpu->sleep_entry);
+        hv_machine_halt(cpu->m, HV_HALT_SLEEP);
+        return 0;
     case 0x84000002:                                         /* CPU_OFF: until another CPU_ON */
         cpu->off = 1;
         return 0;

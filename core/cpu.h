@@ -8,7 +8,8 @@ struct HvMachine;
 
 enum HvHaltReason {
     HV_HALT_NONE, HV_HALT_SHUTDOWN, HV_HALT_RESET, HV_HALT_HOST, HV_HALT_PANIC,
-    HV_HALT_SAVE /* stopped to be saved (instant resume): it can run on, or be saved and resumed later */
+    HV_HALT_SAVE, /* stopped to be saved (instant resume): it can run on, or be saved and resumed later */
+    HV_HALT_SLEEP /* the guest asked to sleep (PSCI SYSTEM_SUSPEND): it returns when a wake source comes */
 };
 
 /* One software TLB entry. host = guest VA + addend. The exec tag is the guest
@@ -134,6 +135,7 @@ typedef struct HvCpu {
     uint64_t csselr_el1;
     uint64_t sctlr_seen;     /* MMU/FP state the current TLB contents were filled under */
     uint64_t timer_due;      /* host time this CPU's timer next fires (the dispatcher's last tick said), 0: none */
+    uint64_t sleep_entry;    /* PSCI SYSTEM_SUSPEND's entry_pa: where the CPU restarts on wake (the reset vector) */
     /* TLB slots (table << HV_TLB_BITS | index) filled with user addresses since the
        last user flush, so a context switch clears those instead of scanning all
        three tables. More than HV_USER_FILLS means: scan. */

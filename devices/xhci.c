@@ -751,11 +751,19 @@ static void run_commands(HvXhci *x) {
 
 /* Port 1 is the full-speed keyboard; port 2 is the high-speed trackpad, as the real
    Magic Trackpad 2 is; port 3 is the full-speed pointer. */
-static void port_connect(HvXhci *x) {
-    for (int p = 0; p < HV_XHCI_PORTS; p++) {
+static void port_set(HvXhci *x, int p, int on) {
+    /* A port powered off reads no connect status and is back in RxDetect; powering it on re-connects its
+       device and raises the connect change, so the guest's hub re-enumerates it (the sleep path powers the
+       controller's ports down, then up on wake). */
+    if (on)
         x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)(p == 1 ? SPEED_HIGH : SPEED_FULL) << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
-        port_event(x, p);
-    }
+    else
+        x->portsc[p] = PORT_CSC | 5u << PORT_PLS_SHIFT; /* RxDetect, no device */
+    port_event(x, p);
+}
+
+static void port_connect(HvXhci *x) {
+    for (int p = 0; p < HV_XHCI_PORTS; p++) port_set(x, p, 1);
 }
 
 static void port_write(HvXhci *x, int p, uint32_t v) {
@@ -778,6 +786,10 @@ static void port_write(HvXhci *x, int p, uint32_t v) {
             port_event(x, p);
             return;
         }
+    }
+    if ((v & PORT_PP) != (s & PORT_PP)) { /* the driver powers the port down for sleep, up on wake */
+        port_set(x, p, (v & PORT_PP) != 0);
+        return;
     }
     s = (s & ~PORT_PP) | (v & PORT_PP);
     x->portsc[p] = s;
@@ -906,10 +918,16 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
                 x->usbsts |= 1;
             } else
                 x->usbcmd = (uint32_t)v;
+            /* Controller Save/Restore State (xHCI 4.15.1): the AppleUSBHostController writes CSS (bit 8) before
+               sleeping and waits for SSS (USBSTS bit 8); on wake CRS (bit 9) completes the restore. Without them the
+               controller's sleep times out (0xe00002e9) and macOS cancels the system sleep. The state is all in
+               guest RAM and the device model, so there is nothing to move. */
+            if ((uint32_t)v & (1u << 8)) x->usbsts |= 1u << 8;             /* CSS: saved, SSS */
+            if ((uint32_t)v & (1u << 9)) x->usbsts &= ~((1u << 8) | (1u << 9)); /* CRS: restored */
             update_irq(x);
             break;
         case 0x04:
-            x->usbsts &= ~((uint32_t)v & (1u << 2 | 1u << 3 | 1u << 4 | 1u << 10)); /* HSE, EINT, PCD, SRE: write 1 to clear */
+            x->usbsts &= ~((uint32_t)v & (1u << 2 | 1u << 3 | 1u << 4 | 1u << 8 | 1u << 9 | 1u << 10)); /* write 1 to clear */
             break;
         case 0x14: x->dnctrl = (uint32_t)v; break;
         case 0x18:

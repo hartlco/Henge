@@ -57,6 +57,8 @@ void hv_pci_set_intx(HvPciDev *d, int level) {
     uint16_t cmd = get16(d->config + PCI_COMMAND);
     int eff = level && !(cmd & CMD_INTX_DISABLE);
     uint16_t status = get16(d->config + PCI_STATUS);
+    if (getenv("HV_PCI_IRQ_LOG") && eff != d->intx) /* debugging: which slot's INTx really changes, and when */
+        fprintf(stderr, "hengevm: pci irq: slot %d level %d -> %d (cmd %04x status %04x)\n", d->slot, level, eff, cmd, status);
     put16(d->config + PCI_STATUS, level ? status | STATUS_INTX : status & ~STATUS_INTX);
     if (eff == d->intx) return;
     d->intx = eff;

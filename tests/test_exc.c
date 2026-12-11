@@ -14,6 +14,7 @@ DECLARE_PROGRAM(p_sysreg_el0);
 DECLARE_PROGRAM(p_irq);
 DECLARE_PROGRAM(p_fptrap);
 DECLARE_PROGRAM(p_psci);
+DECLARE_PROGRAM(p_suspend);
 DECLARE_PROGRAM(p_smc);
 DECLARE_PROGRAM(p_smc_nomaint);
 extern const char exc_programs_begin[], exc_programs_finish[];
@@ -200,6 +201,15 @@ int main(void) {
     if (!run(&ps, &c, 0)) {
         check("psci", "PSCI_VERSION", c.x[3], 0x10000);
         check("psci", "PSCI_FEATURES(CPU_ON)", c.x[2], 0);
+        check("psci", "PSCI_FEATURES(SYSTEM_SUSPEND 64)", c.x[4], 0);
+        check("psci", "PSCI_FEATURES(SYSTEM_SUSPEND 32)", c.x[5], 0);
+        check("psci", "PSCI_FEATURES(NODE_HW_STATE)", c.x[6], 0);
+        check("psci", "PSCI_FEATURES(unknown)", c.x[7], ~0ull);
+    }
+    static const TestProgram sp = TEST_PROGRAM(p_suspend);
+    if (!run(&sp, &c, 0)) {
+        check("suspend", "halt reason", c.halted, HV_HALT_SLEEP);
+        check("suspend", "wake entry", c.sleep_entry, 0x12345678);
     }
 
     /* Self-modifying code runs from a writable copy. */
