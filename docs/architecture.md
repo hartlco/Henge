@@ -8,7 +8,9 @@ apps have no hypervisor access. The engine is built and tested on the Mac
 The guest's terminal power requests and iOS session cleanup are described in
 [Guest shutdown](guest-shutdown.md). The lab's SIP-off boots, where the engine
 finds and holds the kernel's live `csr_config`, are described in
-[Boots with SIP disabled](sip-off.md).
+[Boots with SIP disabled](sip-off.md). The lab's boot-args write, and whether
+`amfi_get_out_of_my_way=1` turns AMFI's page-in checks off, are in
+[Boot args, and AMFI off](amfi-off.md).
 
 ## Layout
 
