@@ -262,10 +262,10 @@ static NSString *const QuietOfferedKey = @"QuietMacOffered";
 // launchctl disable + bootout; the disable persists across restarts while SIP is off (Henge's System Integrity
 // Protection setting), and bootstrap loads the job again when it is turned back on.
 //
-// The list is data. Each group names its jobs by label, and the helper looks for each one in this macOS's launchd
-// folders: a daemon goes to the system domain, an agent to the user's gui domain, and a label this release doesn't
-// have is skipped, so one helper works from Ventura to macOS 27. A group with nothing to change on this Mac isn't
-// shown. "root" is a pair of commands (off, on) the group also runs as root.
+// The list is data. Each group names its jobs by plist name (the label, for all but a few), and the helper looks for
+// each one in this macOS's launchd folders: a daemon goes to the system domain, an agent to the user's gui domain, and
+// a job this release doesn't have is skipped, so one helper works from Ventura to macOS 27. A group with nothing to
+// change on this Mac isn't shown. "root" is a pair of commands (off, on) the group also runs as root.
 // "rev" goes up when a group gains jobs: a group turned off under an older rev shows as on again, so one
 // click turns off the new jobs too (Restore still turns back on everything the group ever turned off).
 // "optIn" groups weaken the Mac's protection: Reduce Background Work leaves them alone, and they say so when asked.
@@ -315,9 +315,10 @@ static NSArray<NSDictionary *> *serviceGroupList(void) {
                        @"com.apple.spindump", @"com.apple.spindump_agent", @"com.apple.tailspind", @"com.apple.systemstats.microstackshot_periodic",
                        @"com.apple.osanalytics.osanalyticshelper", @"com.apple.SubmitDiagInfo" ],
            @"note": @"Crash and hang reports, the kernel trace macOS keeps for them (tailspin), and their daily processing. Each report stops the Mac to sample every process, which the emulated CPUs pay for most when the Mac is already slow. With it off, crashes leave no report." },
-        @{ @"key": @"assets", @"title": @"Asset Downloads",
-           @"jobs": @[ @"com.apple.mobileassetd" ],
-           @"note": @"mobileassetd, which checks for and downloads the extras macOS fetches on demand: fonts, voices, dictionaries, language and machine-learning models. With it off, an extra that isn't on the Mac can't be downloaded." },
+        // idleassetsd (rev 2, issue #19) fetched the aerial catalogue after each login in the lab.
+        @{ @"key": @"assets", @"title": @"Asset Downloads", @"rev": @2,
+           @"jobs": @[ @"com.apple.mobileassetd", @"com.apple.idleassetsd" ],
+           @"note": @"mobileassetd, which checks for and downloads the extras macOS fetches on demand: fonts, voices, dictionaries, language and machine-learning models, and idleassetsd, which downloads the aerial wallpapers and screen savers. With them off, an extra or an aerial that isn't on the Mac can't be downloaded." },
         @{ @"key": @"duet", @"title": @"Suggestions and Usage Learning",
            @"jobs": @[ @"com.apple.duetexpertd", @"com.apple.BiomeAgent", @"com.apple.biomesyncd", @"com.apple.proactiveeventtrackerd",
                        @"com.apple.knowledge-agent", @"com.apple.suggestd", @"com.apple.parsecd", @"com.apple.parsec-fbf" ],
@@ -328,6 +329,13 @@ static NSArray<NSDictionary *> *serviceGroupList(void) {
                        @"com.apple.visualintelligenced", @"com.apple.privatecloudcomputed", @"com.apple.knowledgeconstructiond",
                        @"com.apple.modelmanagerd", @"com.apple.modelcatalogd", @"com.apple.ModelCatalogAgent" ],
            @"note": @"Apple Intelligence's background services: its knowledge index, models and model downloads. Apple Intelligence doesn't run on a virtual Mac, but these still do." },
+        // The third round (issue #19): what still reaches the internet from a trimmed Mac, each packet waking the iPad's
+        // Wi-Fi. Measured by process in the lab; AirDrop, Handoff and AirPlay (sharingd, rapportd) only send Bonjour,
+        // which never leaves the iPad, so they stay. So do push and iCloud (apsd, cloudd, identityservicesd and the
+        // rest): with them off, heard, financed, voicebankingd and StatusKitAgent retried in a loop, 1.2 to 3.7 CPUs.
+        @{ @"key": @"promotions", @"title": @"Ads and Promotions",
+           @"jobs": @[ @"com.apple.ap.promotedcontentd", @"com.apple.ap.adprivacyd", @"com.apple.amsengagementd", @"com.apple.tipsd" ],
+           @"note": @"Apple's ads in the App Store, News and Stocks and the attribution that measures them, App Store and Apple Music offers, and the Tips app's tips. They fetch from Apple after each login." },
         @{ @"key": @"periodic", @"title": @"Periodic Maintenance",
            @"jobs": @[ @"com.apple.periodic-daily", @"com.apple.periodic-weekly", @"com.apple.periodic-monthly" ],
            @"note": @"The daily, weekly and monthly maintenance scripts: log rotation and cleanup." },
@@ -340,17 +348,22 @@ static NSArray<NSDictionary *> *serviceGroupList(void) {
     ];
 }
 
-// The groups this macOS has something of, each with "found": @[domain kind, plist, label] for every job it has.
+// The groups this macOS has something of, each with "found": @[domain kind, plist, label] for every job it has, the
+// label as the plist itself gives it.
 static NSArray<NSDictionary *> *serviceGroups(void) {
     static NSArray *groups;
     if (!groups) {
         NSMutableArray *out = [NSMutableArray array];
         for (NSDictionary *g in serviceGroupList()) {
             NSMutableArray *found = [NSMutableArray array];
-            for (NSString *label in g[@"jobs"])
+            for (NSString *name in g[@"jobs"])
                 for (NSArray<NSString *> *folder in serviceJobFolders()) {
-                    NSString *plist = [NSString stringWithFormat:@"%@/%@.plist", folder[1], label];
-                    if ([NSFileManager.defaultManager fileExistsAtPath:plist]) [found addObject:@[ folder[0], plist, label ]];
+                    NSString *plist = [NSString stringWithFormat:@"%@/%@.plist", folder[1], name];
+                    if (![NSFileManager.defaultManager fileExistsAtPath:plist]) continue;
+                    // launchctl takes the job's own label, which a few plists don't share with their file name
+                    // (networkserviceproxy-osx.plist is com.apple.networkserviceproxy)
+                    NSString *label = [NSDictionary dictionaryWithContentsOfFile:plist][@"Label"];
+                    [found addObject:@[ folder[0], plist, [label isKindOfClass:NSString.class] && label.length ? label : name ]];
                 }
             if (!found.count && !g[@"root"]) continue;
             NSMutableDictionary *m = [g mutableCopy];

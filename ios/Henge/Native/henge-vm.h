@@ -68,6 +68,9 @@ long henge_vm_balloon(long target_mb);
 uint64_t henge_vm_blocks(void);            /* blocks the CPUs entered */
 uint64_t henge_vm_net_frames(int sent);    /* Ethernet frames out (sent = 1) and in */
 void henge_vm_net_bytes(uint64_t *sent, uint64_t *received); /* byte counts for the running Mac */
+/* What went to and from the internet (not the Mac's own 10.0.2.x network) and the Wi-Fi wakes it took: an internet
+   frame after 2 s without one. */
+void henge_vm_net_internet(uint64_t *frames_out, uint64_t *frames_in, uint64_t *bytes_out, uint64_t *bytes_in, uint64_t *radio_wakes);
 /* Sends the Mac left the checksum of to Henge, those of many TCP segments it passed on whole, and the receive
    buffers the Mac got frames in (several consecutive TCP segments can share one). */
 void henge_vm_net_offload(uint64_t *checksummed, uint64_t *joined, uint64_t *receive_buffers);

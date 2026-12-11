@@ -15,4 +15,10 @@ void hv_net_poll(void);
 
 extern uint64_t hv_net_tx_frames, hv_net_rx_frames;
 
+/* Traffic that leaves the host for the internet, [0] arrivals and [1] sends, and the radio wakes it took (net_slirp.c). */
+typedef struct HvNetInternet {
+    uint64_t frames[2], bytes[2], wakes;
+} HvNetInternet;
+void hv_net_internet(HvNetInternet *out);
+
 #endif

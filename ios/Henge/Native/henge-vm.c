@@ -384,6 +384,18 @@ void henge_vm_net_bytes(uint64_t *sent, uint64_t *received) {
     }
     pthread_rwlock_unlock(&api_lock);
 }
+void henge_vm_net_internet(uint64_t *frames_out, uint64_t *frames_in, uint64_t *bytes_out, uint64_t *bytes_in, uint64_t *radio_wakes) {
+    *frames_out = *frames_in = *bytes_out = *bytes_in = *radio_wakes = 0;
+    if (!lock_running()) return;
+    HvNetInternet in;
+    hv_net_internet(&in);
+    *frames_out = in.frames[1];
+    *frames_in = in.frames[0];
+    *bytes_out = in.bytes[1];
+    *bytes_in = in.bytes[0];
+    *radio_wakes = in.wakes;
+    pthread_rwlock_unlock(&api_lock);
+}
 void henge_vm_net_offload(uint64_t *checksummed, uint64_t *joined, uint64_t *receive_buffers) {
     *checksummed = *joined = *receive_buffers = 0;
     if (!lock_running()) return;

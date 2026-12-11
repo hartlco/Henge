@@ -850,6 +850,8 @@ struct SessionView: View {
                 let sent = henge_vm_net_frames(1), received = henge_vm_net_frames(0)
                 var sentBytes: UInt64 = 0, receivedBytes: UInt64 = 0
                 henge_vm_net_bytes(&sentBytes, &receivedBytes)
+                var internetOut: UInt64 = 0, internetIn: UInt64 = 0, internetBytesOut: UInt64 = 0, internetBytesIn: UInt64 = 0, radioWakes: UInt64 = 0
+                henge_vm_net_internet(&internetOut, &internetIn, &internetBytesOut, &internetBytesIn, &radioWakes)
                 var sendsChecksummed: UInt64 = 0, sendsWhole: UInt64 = 0, receiveBuffers: UInt64 = 0
                 henge_vm_net_offload(&sendsChecksummed, &sendsWhole, &receiveBuffers)
                 var slowMs: UInt64 = 0, inputMs: UInt64 = 0, loadMs: UInt64 = 0, pointerMs: UInt64 = 0, qosSwitches: UInt64 = 0
@@ -861,6 +863,7 @@ struct SessionView: View {
                 let mouse = HardwareMouse.shared
                 HengeLog.log("perf", "blocks/s \(String(format: "%.0f", blocksPerSecond)), GPU frames/10s \(gpuFrames &- lastGPUFrames), "
                              + "network tx \(sent), rx \(received), dns \(henge_vm_dns(0)) answered \(henge_vm_dns(2)) unanswered, "
+                             + "internet frames tx \(internetOut), rx \(internetIn), bytes tx \(internetBytesOut), rx \(internetBytesIn), radio wakes \(radioWakes), "
                              + "thermal \(Self.thermalLabel(heat)), network bytes tx \(sentBytes), rx \(receivedBytes), sends checksummed here \(sendsChecksummed), of many segments \(sendsWhole), guest receive buffers \(receiveBuffers), process CPU ms \(cpuMilliseconds), "
                              + "Mac CPUs ms on efficiency cores \(slowMs) fast for input \(inputMs) fast for load \(loadMs) pointer class \(pointerMs) switches \(qosSwitches), "
                              + HengeLog.processPowerCounters()

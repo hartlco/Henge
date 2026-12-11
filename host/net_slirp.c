@@ -64,6 +64,15 @@ static int npfd;
 static HvNetWaitStats wait_stats;
 uint64_t hv_net_tx_frames, hv_net_rx_frames;
 
+/* What reaches the internet (issue #19): frames to and from addresses outside 10.0.2.0/24, so not the shared folder,
+   the Helper's channel or DNS (counted by dns_proxy.c), and radio wakes, an internet frame after RADIO_QUIET_MS
+   without one: the iPad's Wi-Fi is back in power save well within that. Multicast and broadcast are left out: they
+   are the guest's Bonjour, which an iPad app can't send without the multicast entitlement. Sends are counted on the
+   CPU thread, arrivals on the network thread. */
+#define RADIO_QUIET_MS 2000
+static _Atomic uint64_t inet_frames[2], inet_bytes[2], inet_wakes;
+static _Atomic int64_t inet_last_ms = -RADIO_QUIET_MS - 1;
+
 static char share_socket[256];
 
 void hv_net_set_share_socket(const char *path) {
@@ -114,6 +123,24 @@ static int64_t now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+static void count_internet(const uint8_t *p, uint32_t len, int sent) {
+    if (len < 34 || p[12] != 0x08 || p[13] != 0x00) return;
+    const uint8_t *remote = p + (sent ? 30 : 26); /* a send's destination, an arrival's source */
+    if ((remote[0] == 10 && remote[1] == 0 && remote[2] == 2) || remote[0] >= 224) return;
+    atomic_fetch_add_explicit(&inet_frames[sent], 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&inet_bytes[sent], len, memory_order_relaxed);
+    int64_t now = now_ms(), last = atomic_exchange_explicit(&inet_last_ms, now, memory_order_relaxed);
+    if (now - last > RADIO_QUIET_MS) atomic_fetch_add_explicit(&inet_wakes, 1, memory_order_relaxed);
+}
+
+void hv_net_internet(HvNetInternet *out) {
+    for (int i = 0; i < 2; i++) {
+        out->frames[i] = atomic_load_explicit(&inet_frames[i], memory_order_relaxed);
+        out->bytes[i] = atomic_load_explicit(&inet_bytes[i], memory_order_relaxed);
+    }
+    out->wakes = atomic_load_explicit(&inet_wakes, memory_order_relaxed);
+}
+
 /* The network thread wakes CPU 0 once its round is over rather than at its first frame for the guest. Woken at
    once, CPU 0 took the first few of a burst libslirp was still writing (3 to 10 frames a wake in a 73 MB/s download
    on the iPad), and each batch became a receive buffer of its own: an interrupt and a pass through the guest's
@@ -150,6 +177,7 @@ static slirp_ssize_t send_packet(const void *buf, size_t len, void *opaque) {
     (void)opaque;
     if (len > MAX_FRAME) return (slirp_ssize_t)len;
     log_frame("rx", buf, (uint32_t)len);
+    count_internet(buf, (uint32_t)len, 0);
     enqueue_to_guest(buf, (uint32_t)len);
     return (slirp_ssize_t)len;
 }
@@ -309,6 +337,7 @@ static void transmit(void *opaque, const uint8_t *frame, uint32_t len) {
     (void)opaque;
     hv_net_tx_frames++;
     log_frame("tx", frame, len);
+    count_internet(frame, len, 1);
     if (hv_dns_proxy_take(frame, len, dns_send)) return;
     enqueue_to_host(frame, len);
 }
@@ -352,6 +381,9 @@ int hv_net_attach(HvMachine *m, HvVirtioNet *n) {
     atomic_store(&stopping, 0);
     hv_dns_proxy_start();
     hv_net_tx_frames = hv_net_rx_frames = 0;
+    for (int i = 0; i < 2; i++) atomic_store(&inet_frames[i], 0), atomic_store(&inet_bytes[i], 0);
+    atomic_store(&inet_wakes, 0);
+    atomic_store(&inet_last_ms, -RADIO_QUIET_MS - 1);
     wait_stats = (HvNetWaitStats){0};
     rx_wake_pending = 0;
     pthread_mutex_init(&to_guest.mu, NULL);
@@ -414,6 +446,13 @@ void hv_net_detach(void) {
                     (unsigned long long)wait_stats.reused, (unsigned long long)wait_stats.waits,
                     (unsigned long long)net->tx_frames, (unsigned long long)net->tx_checksums,
                     (unsigned long long)net->tx_joined);
+        if (machine->stats_interval) {
+            HvNetInternet in;
+            hv_net_internet(&in);
+            fprintf(stderr, "hengevm: internet: %llu frames sent (%llu bytes), %llu received (%llu bytes), %llu radio wakes\n",
+                    (unsigned long long)in.frames[1], (unsigned long long)in.bytes[1], (unsigned long long)in.frames[0],
+                    (unsigned long long)in.bytes[0], (unsigned long long)in.wakes);
+        }
     }
     if (slirp) slirp_cleanup(slirp);
     slirp = NULL;

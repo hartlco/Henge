@@ -302,6 +302,146 @@ round mostly shortens the after-boot and after-login work. On a fresh install,
 where Spotlight is still building its index, the after-login saving should be
 larger; this lab disk's index was long settled.
 
+### Third round (issue #19): what reaches the internet
+
+The guest's network card is libslirp's NAT on the iPad's own connection, so a
+packet a macOS daemon sends to Apple also wakes the iPad's Wi-Fi. The CPU
+measurements above don't see that part. Henge now counts it: the `[perf]` line
+every 10 s carries `internet frames tx N, rx N, bytes tx N, rx N, radio wakes
+N` (`hv_net_internet` in `host/net_slirp.c`).
+- Counted: frames to or from addresses outside `10.0.2.0/24`.
+- Not counted: the shared folder and the Helper's channel (`10.0.2.4`), and DNS,
+  which goes to the iPad's caching resolver and has its own counters.
+- A radio wake is such a frame after 2 s without one.
+- Multicast and broadcast are left out: they are the guest's Bonjour, and an
+  iPad app can't send them without the multicast entitlement.
+The native `hengevm` prints the totals at exit.
+
+Lab (2026-12-11, 24G90, `HV_SIP=0x6f`, on battery, `--phone`;
+`build/ipad-efficiency/net19`):
+- **Base.** The issue #17 `all` disk (Reduce Background Work as of build 212).
+- **Capture.**
+  - In the guest: `tcpdump -i pktap,en0 -k NPD`, which tags each packet with
+    the process that sent it or got it.
+  - On the host: `HV_NET_LOG=1`, with time stamps.
+- **Windows.** The 10 minutes after login and an idle hour (`net.py`, `an.py`).
+  The checks (`verify.py`, `share-v/run.sh`) turn the groups off, restart,
+  capture the 10 minutes after login, run the app checks, and restore.
+- **Radio wakes.** Frames to or from the internet, and DNS queries, after 2 s
+  without one.
+- **Not counted: Bonjour.** The lab Mac really sends Bonjour onto its LAN and
+  gets answers; an iPad wouldn't, so they aren't counted.
+
+Results (one run each):
+
+| | base | Ads and Promotions and `idleassetsd` off (shipped) | push and iCloud off too (dropped) |
+| --- | --- | --- | --- |
+| 10 min after login: radio wakes per hour | 142 | 89 | 36 |
+| 10 min after login: internet frames out per hour | 924 | 788 | 89 |
+| 10 min after login: guest busy CPUs | 0.73 | 0.57 | 1.57 (a `heard` loop) |
+| idle: radio wakes per hour | 14 | 14 (none of these send at idle) | 0 in 11 minutes |
+
+The idle hour's 14 wakes break down by sender:
+- `apsd`'s keep-alive: 6;
+- DNS: 7;
+- network time: 4;
+- `cloudd`: 2.
+
+(Some wakes include more than one sender.)
+
+Per process in the base run (packets per hour, both directions):
+
+| Process | 10 min after login | idle hour | what it is |
+| --- | --- | --- | --- |
+| `apsd` | 651 (270 KB) | 103 (45 KB) | Apple's push connection, kept open with a keep-alive |
+| `promotedcontentd` | 296 | 0 | App Store, News and Stocks ads |
+| `networkserviceproxy` | 225 (132 KB) | 0 | iCloud Private Relay's configuration |
+| `nsurlsessiond` | 136 (63 KB) | 0 | background downloads for other daemons |
+| `cloudd` | 101 | 50 (17 KB) | CloudKit |
+| `adprivacyd` | 95 (DNS) | 0 | ad attribution |
+| `amsengagementd` | 47 | 0 | App Store and Apple Music offers |
+| `idleassetsd` | 36 | 0 | the aerial wallpapers' catalogue |
+| `geod` | 36 | 0 | maps and place data (an XPC service, not a launchd job) |
+| `timed` | 36 | 23 | network time |
+| `mDNSResponder` | 249 | 43 | DNS for the others, plus Bonjour |
+
+What the Helper gains:
+
+| Group | Jobs (24G90 plist names) | Share of the Mac's work in the iPad logs |
+| --- | --- | --- |
+| Ads and Promotions (new) | `ap.promotedcontentd`, `ap.adprivacyd`, `amsengagementd`, `tipsd` | 0.14% |
+| Asset Downloads, rev 2 | adds `idleassetsd` (aerial wallpapers and screen savers; macOS 27 has no such job) | 0.05% |
+
+Push and iCloud were tried and dropped. An "iCloud and Push Notifications" group
+covered:
+- `apsd`, `cloudd`, `bird`;
+- `identityservicesd`, `imagent` and the IDS agent;
+- `networkserviceproxy`;
+- the Find My and cloud-pairing jobs.
+
+In the iPad logs those jobs come to 0.83% of the Mac's work, `cloudd` 0.43% and
+`networkserviceproxy` 0.23%. With them off, the after-login traffic fell further:
+36 radio wakes an hour in the 10 minutes after login, against 142. But daemons
+that need them started looping:
+- `financed`, `voicebankingd`, `heard` and `StatusKitAgent` burst to about 3.7
+  busy CPUs every ten minutes or so.
+- Once the cloud-pairing and IDS agents were really off as well, `heard` and
+  `launchd` spun at 1.2 CPUs without a break. The four run on a stock Mac too,
+  but they never showed up in the base run's CPU samples.
+- Restore stopped it at once.
+
+That costs far more than the group saved, so push and iCloud stay on.
+
+The same check caught a flaw in the mechanism. `launchctl` takes a job's
+`Label`, and three of those plists don't share it with their file name:
+- `networkserviceproxy-osx.plist` is `com.apple.networkserviceproxy`;
+- `cloudpaird.plist` is `com.apple.BTServer.cloudpairing`;
+- `idsremoteurlconnectionagent.plist` is
+  `com.apple.idsfoundation.IDSRemoteURLConnectionAgent`.
+
+The first check disabled names that don't exist. The Helper now reads the label
+from each plist. Every job in the first two rounds has a matching name, on 15 and
+on 27.
+
+What else was left on, and why:
+
+- **AirDrop, Handoff and Continuity (`sharingd`, `rapportd`).** In 70 minutes
+  they sent nothing that leaves the iPad, only Bonjour. They used 0.01% of the
+  Mac's work in the iPad logs.
+- **`nsurlsessiond`.** It carries background downloads for other jobs: the App
+  Store, updates, `mobileassetd`, and any app's background session. Turning it
+  off would break those.
+- **`timed`, `mDNSResponder`, `trustd`.** Time, name lookups and certificate
+  checks are needed.
+- **A link that goes idle.** The issue proposed taking the guest's interface
+  down after a quiet spell. An idle Mac makes about 14 radio wakes an hour, so
+  there is nothing worth that risk: the shared folder and the Helper's channel
+  share the interface.
+
+What it is worth: the radio cost was never large.
+- **At idle.** 14 wakes an hour, at a generous 0.1 J each, is under 0.5 mW.
+  Henge's own idle CPU on the iPad is 20–60 mW (build 210 logs).
+- **After login.** About 24 wakes, so a few joules once per login.
+- **The groups.** Their saving is mostly the guest CPU those daemons spend
+  after login.
+- **An iPad battery A/B.** The issue suggested 30 minutes idle with the network
+  off and on. It can't resolve this: one battery percent is about 0.3 Wh,
+  roughly 600 mW over 30 minutes.
+
+Lab check of what shipped (`verify.py v3`, `safari.py s2`):
+- **Off.** One script, 2 s, `henge-ok` for both groups. All 6 jobs were
+  disabled and unloaded, and they were still off after the restart. None of
+  the four looping daemons used any CPU.
+- **Apps.**
+  - The App Store opened.
+  - Safari downloaded and unpacked a GitHub zip once Allow was clicked on its
+    "Do you want to allow downloads on …?" prompt. Safari asks that for a
+    site's first download with the groups on as well (`safari.py s1`).
+  - With push and iCloud off as well (`verify.py v2`), `curl` downloaded a
+    file and the shared folder read back 3 MB both ways, over virtio-fs and
+    WebDAV.
+- **Restore.** 2 s; all 6 jobs were enabled and loaded again.
+
 ## Risk
 
 SIP protects system files and processes from tampering. The lab guest is
