@@ -248,6 +248,7 @@ const char *hv_vm_reason_name(int r) {
 }
 
 /* Host-side device work on CPU 0's thread each tick. */
+static int kernel_vectors_seen;
 static void board_poll(void) {
     if (extra_poll) extra_poll();
     csr_poll();
@@ -257,6 +258,15 @@ static void board_poll(void) {
         if (hv_vm_gpu_frames() > 0) {
             hv_dt_fixup_stop();
             dt_fixup_on = 0;
+        }
+        /* iBoot's vectors are low; the kernel's are in kernel space. From the handoff on, boot_args exists and XNU's
+           arm_init is about to copy it, so the boot-args search may look every millisecond (dt_fixup.c). */
+        if (!kernel_vectors_seen) {
+            HvCpu *c0 = hv_vm_cpu(0);
+            if (c0 && c0->vbar_el1 >> 40 == 0xfffffe) {
+                kernel_vectors_seen = 1;
+                hv_dt_fixup_kernel_up();
+            }
         }
     }
     if (net_on) hv_net_poll();
@@ -420,6 +430,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     if (hv_vmapple_load_rom(&board, c->rom) != 0) return fail(err, errlen, "Cannot read the ROM (AVPBooter.vmapple2.bin).");
     hv_vmapple_reset_cpu(&board);
     hv_dt_fixup_untouched_zero(board.ram_fd < 0);
+    kernel_vectors_seen = 0;
     dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, c->product_name, c->model_id);
     if (dt_fixup_on) hv_dt_fixup_run();
     const char *sv = getenv("HV_SIP");

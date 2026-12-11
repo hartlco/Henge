@@ -441,6 +441,61 @@ static void test_sip_scan(void) {
     free(ram);
 }
 
+/* HV_BOOTARGS: the argument is appended to boot_args.CommandLine (an empty line gets it alone), an existing argument
+   stays, a second poll adds nothing, and the kernel's copy — the same structure elsewhere, as arm_init makes — gets
+   it too. iBoot rewriting the line is repaired. */
+static void bootargs_struct(uint8_t *p, uint64_t memsize, const char *line) {
+    memset(p, 0, 0x200);
+    uint16_t *h = (uint16_t *)p;
+    h[0] = 3; /* revision */
+    h[1] = 3; /* version */
+    uint64_t *q = (uint64_t *)p;
+    q[1] = 0xfffffe0000000000ull; /* virtBase */
+    q[2] = 0;                     /* physBase */
+    q[3] = memsize;               /* memSize */
+    q[4] = memsize;               /* topOfKernelData */
+    q[12] = 0xfffffe0000100000ull; /* DeviceTreeP */
+    q[13] = 0x1000;               /* DeviceTreeLength */
+    strcpy((char *)p + 108, line);
+}
+static void test_bootargs(void) {
+    uint64_t size = 2 << 20;
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    setenv("HV_HIDE_VMM", "0", 1);
+    bootargs_struct(ram + 0x8000, size, "");
+    bootargs_struct(ram + 0x12340, size, ""); /* 8-byte aligned, not 16 KB: only the kernel-copy scan sees it */
+    setenv("HV_BOOTARGS", "amfi_get_out_of_my_way=1 amfi_allow_any_signature=1", 1);
+    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL) == 1);
+    hv_dt_fixup_poll();
+    CHECK(!strcmp((char *)ram + 0x8000 + 108, "amfi_get_out_of_my_way=1 amfi_allow_any_signature=1"));
+    hv_dt_fixup_poll(); /* found, now the copy scan */
+    CHECK(!strcmp((char *)ram + 0x12340 + 108, "amfi_get_out_of_my_way=1 amfi_allow_any_signature=1"));
+    hv_dt_fixup_poll(); /* a value already there is not appended again */
+    CHECK(!strcmp((char *)ram + 0x8000 + 108, "amfi_get_out_of_my_way=1 amfi_allow_any_signature=1"));
+    /* An existing boot argument keeps its place; ours follows it, once. */
+    hv_dt_fixup_stop();
+    bootargs_struct(ram + 0x8000, size, "-v keeps=1");
+    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL) == 1);
+    hv_dt_fixup_poll();
+    CHECK(!strcmp((char *)ram + 0x8000 + 108, "-v keeps=1 amfi_get_out_of_my_way=1 amfi_allow_any_signature=1"));
+    hv_dt_fixup_poll();
+    CHECK(!strcmp((char *)ram + 0x8000 + 108, "-v keeps=1 amfi_get_out_of_my_way=1 amfi_allow_any_signature=1"));
+    /* iBoot puts its own line back: the next poll appends ours again. */
+    strcpy((char *)ram + 0x8000 + 108, "-v keeps=1");
+    hv_dt_fixup_poll();
+    CHECK(!strcmp((char *)ram + 0x8000 + 108, "-v keeps=1 amfi_get_out_of_my_way=1 amfi_allow_any_signature=1"));
+    hv_dt_fixup_stop();
+    /* Without HV_BOOTARGS the structure is left alone. */
+    unsetenv("HV_BOOTARGS");
+    bootargs_struct(ram + 0x8000, size, "");
+    CHECK(hv_dt_fixup_start(ram, size, 0, NULL, NULL) == 0);
+    hv_dt_fixup_poll();
+    CHECK(!strcmp((char *)ram + 0x8000 + 108, ""));
+    free(ram);
+}
+
 static void test_vmm(void) {
     apos = 0;
     memset(adt, 0, sizeof adt);
@@ -598,6 +653,7 @@ int main(void) {
     test_sip_existing();
     test_sip_refused();
     test_sip_scan();
+    test_bootargs();
     test_untouched();
     if (failures) fprintf(stderr, "test_dt_fixup: %d failure%s\n", failures, failures == 1 ? "" : "s");
     else printf("test_dt_fixup: all pass\n");

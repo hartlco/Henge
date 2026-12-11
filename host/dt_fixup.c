@@ -260,6 +260,126 @@ static int adt_sip(uint8_t *root, uint64_t avail) {
     return 1;
 }
 
+/* ---- boot args (HV_BOOTARGS, lab) ----
+
+   The kernel reads its command line from boot_args.CommandLine, 108 bytes into the structure iBoot builds
+   (Revision, Version, virtBase, physBase, memSize, topOfKernelData, Boot_Video[6 x u64], machineType, pad,
+   DeviceTreeP, DeviceTreeLength: XNU's pexpert/pexpert/arm64/boot.h). iBoot fills it from NVRAM's boot-args.
+   XNU's arm_init copies the whole structure to its const_boot_args at once, so a write to iBoot's copy must land
+   before the kernel starts — the same window as the tree — or reach the kernel's copy. Both are done: every
+   boot_args-shaped structure the scan sees is patched, and after the first one is found the kernel's data range is
+   searched for the copy (its DeviceTreeP and length name the same tree) and patched too. The argument is only
+   appended, so a boot that already carries -v or another argument keeps it; one already there is left alone. */
+#define BOOTARGS_CMDLINE 108
+#define BOOTARGS_LINE_MAX 1024
+static char bootargs_want[BOOTARGS_LINE_MAX];
+static int bootargs_on, bootargs_logged, bootargs_found;
+static uint64_t bootargs_slots[8];
+static int nbootargs;
+static uint64_t bootargs_dt_va, bootargs_dt_len, bootargs_phys, bootargs_top;
+static int bootargs_copies_scanned, bootargs_copy_tries;
+static double bootargs_copy_next;
+
+static int bootargs_token(const char *line, const char *tok, size_t n) {
+    for (const char *p = line; *p;) {
+        while (*p == ' ') p++;
+        const char *e = p;
+        while (*e && *e != ' ') e++;
+        if ((size_t)(e - p) == n && !memcmp(p, tok, n)) return 1;
+        p = e;
+    }
+    return 0;
+}
+
+/* Every argument in `want` (which may hold several, separated by spaces) is already a whole token of the line. */
+static int bootargs_has(const char *line, const char *want) {
+    for (const char *w = want; *w;) {
+        while (*w == ' ') w++;
+        const char *e = w;
+        while (*e && *e != ' ') e++;
+        if (!bootargs_token(line, w, (size_t)(e - w))) return 0;
+        w = e;
+    }
+    return 1;
+}
+
+static void bootargs_remember(uint64_t off) {
+    for (int i = 0; i < nbootargs; i++)
+        if (bootargs_slots[i] == off) return;
+    if (nbootargs < (int)(sizeof bootargs_slots / sizeof bootargs_slots[0])) bootargs_slots[nbootargs++] = off;
+}
+
+/* Append the wanted argument to the structure's CommandLine if it is not there. The string is checked to be
+   NUL-terminated within the field before anything is written: a half-filled structure is left to the next poll. */
+static void bootargs_patch_at(uint64_t off) {
+    if (!bootargs_on || off + BOOTARGS_CMDLINE >= ram_size) return;
+    uint8_t *b = ram + off;
+    uint16_t rev = (uint16_t)(b[0] | b[1] << 8), ver = (uint16_t)(b[2] | b[3] << 8);
+    if (rev < 2 || rev > 3 || ver < 1 || ver > 3) return;
+    char *line = (char *)b + BOOTARGS_CMDLINE;
+    size_t room = ram_size - off - BOOTARGS_CMDLINE;
+    size_t cap = room < BOOTARGS_LINE_MAX ? room : BOOTARGS_LINE_MAX;
+    size_t n = strnlen(line, cap);
+    if (n == cap) return; /* not a command line (yet): the next poll sees the finished one */
+    bootargs_remember(off);
+    bootargs_found = 1;
+    if (bootargs_has(line, bootargs_want)) return;
+    size_t wl = strlen(bootargs_want);
+    if (n + (n ? 1 : 0) + wl >= cap) {
+        if (!bootargs_logged++) fprintf(stderr, "hengevm: boot args: no room in boot_args at RAM +%llx for \"%s\"\n",
+                                        (unsigned long long)off, bootargs_want);
+        return;
+    }
+    if (n) line[n++] = ' ';
+    memcpy(line + n, bootargs_want, wl + 1);
+    fprintf(stderr, "hengevm: boot args: \"%.*s\" written to boot_args at RAM +%llx after %.2f s\n",
+            (int)((n + wl) < 120 ? n + wl : 120), line, (unsigned long long)off, now() - started);
+}
+
+/* The kernel's own copy of the structure: arm_init does const_boot_args = *args within its first instructions.
+   Scan the kernel's data range for the DeviceTreeP/length pair the boot structure names; retried a few times, since
+   the first structure may be found just before the kernel copies it. The patch itself is re-applied every poll. */
+static void bootargs_find_copy(void) {
+    if (!bootargs_on || bootargs_copies_scanned || !bootargs_found || !bootargs_dt_va) return;
+    double t = now();
+    if (t < bootargs_copy_next) return;
+    bootargs_copy_next = t + 0.25;
+    uint64_t from = bootargs_phys > ram_base ? bootargs_phys - ram_base : 0;
+    uint64_t to = bootargs_top > ram_base && bootargs_top <= ram_base + ram_size ? bootargs_top - ram_base : ram_size;
+    if (to - from > (768ull << 20)) to = from + (768ull << 20); /* kernel data sits just above physBase */
+    if (to > ram_size) to = ram_size;
+    int copies = 0, others = 0;
+    for (uint64_t o = from & ~7ull; o + BOOTARGS_CMDLINE + 1 <= to; o += 8) {
+        const uint8_t *p = ram + o;
+        uint64_t q12;
+        uint32_t q13;
+        memcpy(&q12, p + 96, 8);
+        if (q12 != bootargs_dt_va) continue;
+        memcpy(&q13, p + 104, 4);
+        if (q13 != bootargs_dt_len) continue;
+        uint16_t rev = (uint16_t)(p[0] | p[1] << 8), ver = (uint16_t)(p[2] | p[3] << 8);
+        if (rev < 2 || rev > 3 || ver < 1 || ver > 3) continue;
+        fprintf(stderr, "hengevm: boot args: boot_args-shaped structure at RAM +%llx (after %.2f s)\n",
+                (unsigned long long)o, now() - started);
+        if (nbootargs && o != bootargs_slots[0]) others++; /* not the structure the fast scan patched: the kernel's copy */
+        bootargs_patch_at(o);
+        copies++;
+    }
+    fprintf(stderr, "hengevm: boot args: looked for the kernel's copy in RAM +%llx..+%llx: %d found\n",
+            (unsigned long long)(from & ~7ull), (unsigned long long)to, copies);
+    if (others || ++bootargs_copy_tries >= 8) bootargs_copies_scanned = 1; /* the kernel copies within milliseconds */
+}
+
+static void bootargs_enforce(void) {
+    if (!bootargs_on) return;
+    for (int i = 0; i < nbootargs; i++) bootargs_patch_at(bootargs_slots[i]);
+    bootargs_find_copy();
+}
+
+/* Set from CPU 0's thread (vm.c) when iBoot has handed over to the kernel. */
+static _Atomic int kernel_up;
+void hv_dt_fixup_kernel_up(void) { kernel_up = 1; }
+
 /* ---- the slot itself, before there is a tree to walk ----
 
    The property the kernel reads has to exist before csr_bootstrap does: it anchors on the slot, so a slot once
@@ -436,6 +556,12 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     final_off = final_len = 0;
     ba_known = ba_off = 0;
     nsip_slots = 0;
+    nbootargs = 0;
+    bootargs_on = bootargs_logged = bootargs_found = bootargs_copies_scanned = 0;
+    bootargs_dt_va = bootargs_dt_len = bootargs_phys = bootargs_top = 0;
+    bootargs_copy_tries = 0;
+    bootargs_copy_next = 0;
+    kernel_up = 0;
     passes = magic_seen = magic_valid = string_hits = 0;
     magic_logged = ba_logged = 0;
     started = last_pass = 0;
@@ -461,11 +587,21 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     sip_value = sip_want ? strtoull(sv, NULL, 0) : 0;
     sip_logged = 0;
     sip_slot_off = 0;
-    active = want_name[0] || want_model[0] || hide_vmm || sip_want;
+    const char *ba = getenv("HV_BOOTARGS");
+    if (ba && *ba) {
+        if (strlen(ba) >= sizeof bootargs_want)
+            fprintf(stderr, "hengevm: boot args: \"%s\" is too long for the command line; leaving it\n", ba);
+        else {
+            snprintf(bootargs_want, sizeof bootargs_want, "%s", ba);
+            bootargs_on = 1;
+        }
+    }
+    active = want_name[0] || want_model[0] || hide_vmm || sip_want || bootargs_on;
     if (active) {
         started = now();
-        fprintf(stderr, "hengevm: device tree: watching for the guest's tree (name \"%s\", model \"%s\"%s)\n",
-                want_name[0] ? want_name : "-", want_model[0] ? want_model : "-", hide_vmm ? ", vmm-present cleared later" : "");
+        fprintf(stderr, "hengevm: device tree: watching for the guest's tree (name \"%s\", model \"%s\"%s%s)\n",
+                want_name[0] ? want_name : "-", want_model[0] ? want_model : "-", hide_vmm ? ", vmm-present cleared later" : "",
+                bootargs_on ? ", boot args appended" : "");
     }
     return active;
 }
@@ -544,7 +680,8 @@ static int looks_like_tree(const uint8_t *b, uint64_t avail) {
 }
 
 static void find_boot_args_tree_limit(uint64_t limit) {
-    if (have_final) return;
+    if (limit > ram_size) limit = ram_size; /* the fast window is 768 MB; a small test RAM is smaller */
+    if (have_final && !(bootargs_on && !bootargs_found)) return;
     for (uint64_t off = 0; off + 0x1000 <= limit && active; off += 0x4000) {
         if (!has_data(off)) continue;
         const uint64_t *q = (const uint64_t *)(ram + off);
@@ -552,6 +689,16 @@ static void find_boot_args_tree_limit(uint64_t limit) {
         if (h[0] < 2 || h[0] > 3 || h[1] < 1 || h[1] > 3) continue; /* revision, version */
         if (q[1] >> 40 != 0xfffffe || q[2] < ram_base || q[2] >= ram_base + ram_size || q[3] == 0 || q[3] > ram_size)
             continue;
+        if (bootargs_on) {
+            /* The structure's own values, for the kernel-copy scan: the tree pointer, physBase and topOfKernelData. */
+            if (!bootargs_found && q[12] >> 40 == 0xfffffe && q[13] >= 40 && q[13] <= (1u << 20)) {
+                bootargs_dt_va = q[12];
+                bootargs_dt_len = (uint32_t)q[13];
+                bootargs_phys = q[2];
+                bootargs_top = q[4];
+            }
+            bootargs_patch_at(off);
+        }
         if (ba_logged < 3) {
             ba_logged++;
             uint64_t pa = dt_phys(q[12], q[1], q[2]);
@@ -566,7 +713,7 @@ static void find_boot_args_tree_limit(uint64_t limit) {
         }
         const uint64_t cand[2] = {q[12], q[11]};
         const uint32_t clen[2] = {(uint32_t)q[13], (uint32_t)q[12]};
-        for (int c = 0; c < 2; c++) {
+        for (int c = 0; c < 2 && !have_final; c++) {
             uint64_t dt_pa = dt_phys(cand[c], q[1], q[2]);
             uint32_t dt_len = clen[c];
             if (dt_pa < ram_base || dt_pa - ram_base + 40 > ram_size || dt_len < 40 || dt_len > (1u << 20) ||
@@ -847,15 +994,20 @@ void hv_dt_fixup_clear_vmm(void) {
 void hv_dt_fixup_poll(void) {
     if (!active) return;
     double t = now();
-    if (t - started > GIVE_UP) {
-        fprintf(stderr, "hengevm: device tree: giving up after %.0f s (%d rewritten)\n", GIVE_UP, total_changed);
+    /* The boot-args write waits for the handoff, which on a slow host can be minutes after the engine starts; the
+       identity work is normally long done by the GPU's first frame before that. */
+    double give_up = bootargs_on ? 600.0 : GIVE_UP;
+    if (t - started > give_up) {
+        fprintf(stderr, "hengevm: device tree: giving up after %.0f s (%d rewritten)\n", give_up, total_changed);
         active = 0;
         return;
     }
     sip_enforce_slots(); /* before the tree is found the slot is the anchor; after, it repairs a re-emitted one */
+    bootargs_enforce();  /* boot_args and the kernel's copy: append the lab's command line and keep it */
     /* The scan pass may be tens of milliseconds away, and XNU reaches csr_bootstrap within that of the handoff
-       (lab, 2026-12-10): look for boot_args on every poll while the SIP write is waiting for it. */
-    if (sip_want && !have_final) find_boot_args_tree_soon();
+       (lab, 2026-12-10): look for boot_args on every poll while the SIP write is waiting for it. The boot-args
+       write has the same race with arm_init's copy, so from the handoff on it searches this fast window too. */
+    if ((sip_want && !have_final) || (bootargs_on && !bootargs_found && kernel_up)) find_boot_args_tree_soon();
     /* The final tree, once boot_args has named it: re-patch at once, no throttle. */
     if (have_final) {
         if (sip_want) follow_boot_args(); /* iBoot may move the tree it hands the kernel; write where it reads */

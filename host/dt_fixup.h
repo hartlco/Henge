@@ -22,7 +22,13 @@
    /chosen/asmb "lp-sip0", the SIP configuration XNU's csr_bootstrap reads
    before anything else (see dt_fixup.c for the room the packed ADT leaves for
    it). Nothing of the tree's SIP part is touched without both settings; the
-   app uses the live variable in vm.c. */
+   app uses the live variable in vm.c.
+
+   HV_BOOTARGS="...": appends the string to boot_args.CommandLine, the command
+   line XNU's arm_init copies out of iBoot's structure (the path PE_parse_boot_argn
+   reads). Lab only, off by default: it exists to test whether AMFI's page-in
+   signature checks can be skipped (docs/amfi-off.md: on Sequoia's 24G90 kernel,
+   amfi_get_out_of_my_way=1 does not skip them). */
 
 /* Copies the strings (NULL or empty: leave that one alone). Returns 1 if there
    is anything to do. ram is the guest's RAM (ram_base its physical base, for
@@ -52,6 +58,10 @@ void hv_dt_fixup_clear_vmm(void);
 /* HV_SIP lab: log the held tree's /chosen/asmb properties, the lp-sip0 slot's raw bytes, and where boot_args
    points now (the input file's "sipdump"). */
 void hv_dt_fixup_sip_dump(void);
+/* The guest's CPU 0 has switched to the kernel's vectors (vm.c notices this each tick): iBoot has handed over and
+   boot_args exists. The boot-args write makes its 1 ms search fast only from the handoff on — 768 MB a pass is too
+   much to spin through iBoot's whole run, and too late to start after the kernel has the structure. */
+void hv_dt_fixup_kernel_up(void);
 /* Rewrites one blob in place; returns how many strings changed. (Also tests.) */
 int hv_dt_fixup_blob(uint8_t *blob, uint64_t avail);
 /* A checked FDT header, read once. hv_dt_fixup_blob = hv_dtb_header, then hv_dt_fixup_walk with that snapshot: the
