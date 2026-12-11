@@ -89,8 +89,9 @@ macOS VM, `run.py`, and a guest script that runs at login. The useful runs:
   boot resumed (the marker file and `kern.boottime` unchanged, `sleeptime` set) and
   the guest's network and disk worked after the wake. The before/after screenshots
   show the same desktop and menu bar. `top` showed **0.0 % host CPU** 20 s into a
-  60 s sleep (the wake thread polls every 100 ms); the timeout then woke the same
-  boot.
+  60 s sleep (the wake thread polls every 100 ms). `HV_SLEEP_TIMEOUT` wakes CPU 0
+  too, but it is a maintenance wake: macOS may go straight back to sleep (the same
+  boot), so the round-trip test uses a key; the timeout is the lab's hang guard.
 - Three sleep/wake cycles ran in one session; each `SYSTEM_SUSPEND` logged the same
   wake entry and each key woke the Mac.
 
