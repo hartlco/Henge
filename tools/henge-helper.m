@@ -258,41 +258,106 @@ static NSString *const QuietOfferedKey = @"QuietMacOffered";
 }
 
 // ---- background services (the debloat that the SIP switch makes possible) ----
-// Launchd jobs a Henge Mac spends background CPU on (labels straight from the guest's own
-// /System/Library/Launch*): the accessory updates that start most of a cold boot's CPU burst, photo/video
-// analysis, Siri's indexing, the widgets' chronod, the update checks, and analytics. "Off" is launchctl
-// disable + bootout; the disable persists across restarts while SIP is off (Henge's System Integrity
-// Protection setting), and bootstrap loads it again when turned back on. "labels" are in the group's domain
-// (the user's gui domain or system); "agents" are user agents that go with a system daemon's group.
+// Launchd jobs a Henge Mac spends background CPU on, named as the guest's own launchd folders name them. "Off" is
+// launchctl disable + bootout; the disable persists across restarts while SIP is off (Henge's System Integrity
+// Protection setting), and bootstrap loads the job again when it is turned back on.
+//
+// The list is data. Each group names its jobs by label, and the helper looks for each one in this macOS's launchd
+// folders: a daemon goes to the system domain, an agent to the user's gui domain, and a label this release doesn't
+// have is skipped, so one helper works from Ventura to macOS 27. A group with nothing to change on this Mac isn't
+// shown. "root" is a pair of commands (off, on) the group also runs as root.
 // "rev" goes up when a group gains jobs: a group turned off under an older rev shows as on again, so one
 // click turns off the new jobs too (Restore still turns back on everything the group ever turned off).
+// "optIn" groups weaken the Mac's protection: Reduce Background Work leaves them alone, and they say so when asked.
+// What each one costs, from the iPad logs, is in docs/sip-off.md.
 
+static NSArray<NSArray<NSString *> *> *serviceJobFolders(void) {
+    return @[ @[ @"system", @"/System/Library/LaunchDaemons" ], @[ @"gui", @"/System/Library/LaunchAgents" ],
+              /* XProtect's and MRT's jobs live outside the sealed system volume, where their updates can reach them */
+              @[ @"system", @"/Library/Apple/System/Library/LaunchDaemons" ], @[ @"gui", @"/Library/Apple/System/Library/LaunchAgents" ] ];
+}
+
+static NSArray<NSDictionary *> *serviceGroupList(void) {
+    return @[
+        @{ @"key": @"accessory", @"title": @"Accessory Updates",
+           @"jobs": @[ @"com.apple.accessoryupdaterd" ],
+           @"note": @"Firmware update checks for accessories. On a cold boot this starts most of the CPU the Mac spends in its first minutes." },
+        @{ @"key": @"media", @"title": @"Media Analysis",
+           @"jobs": @[ @"com.apple.photoanalysisd", @"com.apple.mediaanalysisd" ],
+           @"note": @"Photo and video analysis for Memories, People and search suggestions." },
+        @{ @"key": @"siri", @"title": @"Siri",
+           @"jobs": @[ @"com.apple.siriknowledged", @"com.apple.sirittsd", @"com.apple.siriinferenced" ],
+           @"note": @"Siri's background indexing and model training." },
+        @{ @"key": @"chronod", @"title": @"Widgets (chronod)",
+           @"jobs": @[ @"com.apple.chronod" ],
+           @"note": @"The widget and clock daemon that keeps widgets refreshed." },
+        // SoftwareUpdateNotificationManager kept ~2% of a CPU busy all session once softwareupdated was off
+        // (iPad log, build 209): it goes with it.
+        @{ @"key": @"update", @"title": @"Update Checks", @"rev": @2,
+           @"jobs": @[ @"com.apple.softwareupdated", @"com.apple.SoftwareUpdateNotificationManager" ],
+           @"note": @"macOS update checks and update notifications. Quiet Mac already stops the downloads; this stops the checks themselves. macOS may look again when System Settings is opened." },
+        @{ @"key": @"analytics", @"title": @"Analytics",
+           @"jobs": @[ @"com.apple.analyticsd", @"com.apple.rtcreportingd" ],
+           @"note": @"Apple's usage and telemetry reporting." },
+        // The second round (issue #17): what a fresh install pays for after Setup Assistant.
+        @{ @"key": @"spotlight", @"title": @"Spotlight Indexing",
+           @"jobs": @[ @"com.apple.spotlightknowledged", @"com.apple.spotlightknowledged.importer", @"com.apple.spotlightknowledged.updater" ],
+           // -a takes in every mounted volume, the shared folder too, which mdutil can't index ("unknown indexing state"):
+           // the start-up disk's own state says whether it took.
+           @"root": @[ @"/usr/bin/mdutil -a -i off; /usr/bin/mdutil -s / | /usr/bin/grep -q 'Indexing disabled'",
+                      @"/usr/bin/mdutil -a -i on; /usr/bin/mdutil -s / | /usr/bin/grep -q 'Indexing enabled'" ],
+           @"note": @"Spotlight's index of the Mac's files. A new Mac spends minutes of CPU building it, and large file changes start it again. With it off, Spotlight still finds apps and settings, but Spotlight and Finder search no longer find files. Turning it back on rebuilds the index, which takes a while." },
+        @{ @"key": @"timemachine", @"title": @"Time Machine",
+           @"jobs": @[ @"com.apple.backupd-helper", @"com.apple.backupd", @"com.apple.TMHelperAgent" ],
+           @"note": @"Time Machine's scheduler, backups and local snapshots. With it off, no Time Machine backups are made." },
+        @{ @"key": @"diagnostics", @"title": @"Crash Reports and Diagnostics",
+           @"jobs": @[ @"com.apple.ReportCrash", @"com.apple.ReportCrash.Root", @"com.apple.ReportPanic", @"com.apple.ReportMemoryException",
+                       @"com.apple.spindump", @"com.apple.spindump_agent", @"com.apple.tailspind", @"com.apple.systemstats.microstackshot_periodic",
+                       @"com.apple.osanalytics.osanalyticshelper", @"com.apple.SubmitDiagInfo" ],
+           @"note": @"Crash and hang reports, the kernel trace macOS keeps for them (tailspin), and their daily processing. Each report stops the Mac to sample every process, which the emulated CPUs pay for most when the Mac is already slow. With it off, crashes leave no report." },
+        @{ @"key": @"assets", @"title": @"Asset Downloads",
+           @"jobs": @[ @"com.apple.mobileassetd" ],
+           @"note": @"mobileassetd, which checks for and downloads the extras macOS fetches on demand: fonts, voices, dictionaries, language and machine-learning models. With it off, an extra that isn't on the Mac can't be downloaded." },
+        @{ @"key": @"duet", @"title": @"Suggestions and Usage Learning",
+           @"jobs": @[ @"com.apple.duetexpertd", @"com.apple.BiomeAgent", @"com.apple.biomesyncd", @"com.apple.proactiveeventtrackerd",
+                       @"com.apple.knowledge-agent", @"com.apple.suggestd", @"com.apple.parsecd", @"com.apple.parsec-fbf" ],
+           @"note": @"Siri Suggestions, app predictions and web suggestions in Spotlight and Safari, and the usage history macOS learns them from (Duet, Biome)." },
+        @{ @"key": @"intelligence", @"title": @"Apple Intelligence",
+           @"jobs": @[ @"com.apple.intelligenceplatformd", @"com.apple.intelligencecontextd", @"com.apple.intelligenceflowd",
+                       @"com.apple.intelligencetasksd", @"com.apple.generativeexperiencesd", @"com.apple.GenerativeFunctions.agentstored",
+                       @"com.apple.visualintelligenced", @"com.apple.privatecloudcomputed", @"com.apple.knowledgeconstructiond",
+                       @"com.apple.modelmanagerd", @"com.apple.modelcatalogd", @"com.apple.ModelCatalogAgent" ],
+           @"note": @"Apple Intelligence's background services: its knowledge index, models and model downloads. Apple Intelligence doesn't run on a virtual Mac, but these still do." },
+        @{ @"key": @"periodic", @"title": @"Periodic Maintenance",
+           @"jobs": @[ @"com.apple.periodic-daily", @"com.apple.periodic-weekly", @"com.apple.periodic-monthly" ],
+           @"note": @"The daily, weekly and monthly maintenance scripts: log rotation and cleanup." },
+        // Gatekeeper itself stays: from Sequoia on, spctl --global-disable must be confirmed in System Settings, and the
+        // old LSQuarantine preference no longer keeps downloads from being marked (lab, 24G90).
+        @{ @"key": @"xprotect", @"title": @"Malware Scans (XProtect)", @"optIn": @YES,
+           @"jobs": @[ @"com.apple.XProtect.daemon.scan", @"com.apple.XProtect.daemon.scan.startup", @"com.apple.XProtect.agent.scan",
+                       @"com.apple.XProtect.agent.scan.startup", @"com.apple.MRTd", @"com.apple.MRTa" ],
+           @"note": @"XProtect's malware scans, at startup and in the background, and Apple's Malware Removal Tool." },
+    ];
+}
+
+// The groups this macOS has something of, each with "found": @[domain kind, plist, label] for every job it has.
 static NSArray<NSDictionary *> *serviceGroups(void) {
     static NSArray *groups;
     if (!groups) {
-        groups = @[
-            @{ @"key": @"accessory", @"title": @"Accessory Updates", @"domain": @"system",
-               @"labels": @[ @"com.apple.accessoryupdaterd" ],
-               @"note": @"Firmware update checks for accessories. On a cold boot this starts most of the CPU the Mac spends in its first minutes." },
-            @{ @"key": @"media", @"title": @"Media Analysis", @"domain": @"gui",
-               @"labels": @[ @"com.apple.photoanalysisd", @"com.apple.mediaanalysisd" ],
-               @"note": @"Photo and video analysis for Memories, People and search suggestions." },
-            @{ @"key": @"siri", @"title": @"Siri", @"domain": @"gui",
-               @"labels": @[ @"com.apple.siriknowledged", @"com.apple.sirittsd", @"com.apple.siriinferenced" ],
-               @"note": @"Siri's background indexing and model training." },
-            @{ @"key": @"chronod", @"title": @"Widgets (chronod)", @"domain": @"gui",
-               @"labels": @[ @"com.apple.chronod" ],
-               @"note": @"The widget and clock daemon that keeps widgets refreshed." },
-            // SoftwareUpdateNotificationManager kept ~2% of a CPU busy all session once softwareupdated was off
-            // (iPad log, build 209): it goes with it.
-            @{ @"key": @"update", @"title": @"Update Checks", @"domain": @"system", @"rev": @2,
-               @"labels": @[ @"com.apple.softwareupdated" ],
-               @"agents": @[ @"com.apple.SoftwareUpdateNotificationManager" ],
-               @"note": @"macOS update checks and update notifications. Quiet Mac already stops the downloads; this stops the checks themselves. macOS may look again when System Settings is opened." },
-            @{ @"key": @"analytics", @"title": @"Analytics", @"domain": @"system",
-               @"labels": @[ @"com.apple.analyticsd", @"com.apple.rtcreportingd" ],
-               @"note": @"Apple's usage and telemetry reporting." },
-        ];
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSDictionary *g in serviceGroupList()) {
+            NSMutableArray *found = [NSMutableArray array];
+            for (NSString *label in g[@"jobs"])
+                for (NSArray<NSString *> *folder in serviceJobFolders()) {
+                    NSString *plist = [NSString stringWithFormat:@"%@/%@.plist", folder[1], label];
+                    if ([NSFileManager.defaultManager fileExistsAtPath:plist]) [found addObject:@[ folder[0], plist, label ]];
+                }
+            if (!found.count && !g[@"root"]) continue;
+            NSMutableDictionary *m = [g mutableCopy];
+            m[@"found"] = found;
+            [out addObject:m];
+        }
+        groups = out;
     }
     return groups;
 }
@@ -300,12 +365,16 @@ static NSArray<NSDictionary *> *serviceGroups(void) {
 static NSString *serviceDefaultsKey(NSString *key) { return [@"HengeServiceOff_" stringByAppendingString:key]; }
 static NSString *serviceRevKey(NSString *key) { return [@"HengeServiceRev_" stringByAppendingString:key]; }
 static NSInteger serviceRev(NSDictionary *group) { return [group[@"rev"] integerValue] ?: 1; }
+static BOOL serviceOptIn(NSDictionary *group) { return [group[@"optIn"] boolValue]; }
+
+// Turned off by this menu, under any rev: something Restore puts back.
+static BOOL serviceTurnedOff(NSDictionary *group) { return [NSUserDefaults.standardUserDefaults boolForKey:serviceDefaultsKey(group[@"key"])]; }
 
 // Off, as the menu shows it: turned off, and under the group's current job list.
 static BOOL serviceOff(NSDictionary *group) {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
     NSInteger rev = [d integerForKey:serviceRevKey(group[@"key"])] ?: 1; /* helpers before revs stored none */
-    return [d boolForKey:serviceDefaultsKey(group[@"key"])] && rev >= serviceRev(group);
+    return serviceTurnedOff(group) && rev >= serviceRev(group);
 }
 
 static void setServiceOff(NSDictionary *group, BOOL off) {
@@ -315,94 +384,111 @@ static void setServiceOff(NSDictionary *group, BOOL off) {
     else [d removeObjectForKey:serviceRevKey(group[@"key"])];
 }
 
+// One group as a root shell command: enable/bootstrap or disable/bootout each of its jobs, then its own commands. It
+// prints "henge-ok KEY" when every step took, so one prompt can change many groups and still tell which ones did.
+static NSString *serviceScript(NSDictionary *group, BOOL on) {
+    NSString *gui = [NSString stringWithFormat:@"gui/%u", getuid()];
+    NSMutableArray *steps = [NSMutableArray arrayWithObject:@"r=0"];
+    for (NSArray<NSString *> *job in group[@"found"]) {
+        NSString *domain = [job[0] isEqual:@"system"] ? @"system" : gui, *plist = job[1], *label = job[2];
+        if (on) /* bootstrap fails harmlessly when the job is loaded already */
+            [steps addObject:[NSString stringWithFormat:@"/bin/launchctl enable %@/%@ || r=1; /bin/launchctl bootstrap %@ '%@' 2>/dev/null",
+                                                        domain, label, domain, plist]];
+        else /* bootout fails harmlessly when the job isn't running */
+            [steps addObject:[NSString stringWithFormat:@"/bin/launchctl disable %@/%@ || r=1; /bin/launchctl bootout %@/%@ 2>/dev/null",
+                                                        domain, label, domain, label]];
+    }
+    NSArray *root = group[@"root"];
+    if (root) [steps addObject:[NSString stringWithFormat:@"{ %@; } >/dev/null 2>&1 || r=1", root[on ? 1 : 0]]];
+    [steps addObject:[NSString stringWithFormat:@"if [ $r = 0 ]; then echo 'henge-ok %@'; fi", group[@"key"]]];
+    return [NSString stringWithFormat:@"{ %@; }", [steps componentsJoinedByString:@"; "]];
+}
+
 // The launchctl calls work once SIP lets go: anything non-zero (Off, or Filesystem protections off).
 - (BOOL)serviceAllowed { return self.sipKnown && self.sipConfig != 0; }
 
-// enable/bootstrap or disable/bootout for each of the group's jobs, as one shell command for asAdmin.
-- (NSString *)serviceCommand:(NSDictionary *)group on:(BOOL)on {
-    BOOL system = [group[@"domain"] isEqual:@"system"];
-    NSString *gui = [NSString stringWithFormat:@"gui/%u", getuid()];
-    NSMutableArray *jobs = [NSMutableArray array]; /* domain, plist directory, label */
-    for (NSString *label in group[@"labels"])
-        [jobs addObject:@[ system ? @"system" : gui, system ? @"/System/Library/LaunchDaemons" : @"/System/Library/LaunchAgents", label ]];
-    for (NSString *label in group[@"agents"]) [jobs addObject:@[ gui, @"/System/Library/LaunchAgents", label ]];
+// The groups off (or back on) with one password prompt; each one that took is remembered as such.
+- (void)setServices:(NSArray<NSDictionary *> *)groups off:(BOOL)off prompt:(NSString *)prompt {
     NSMutableArray *parts = [NSMutableArray array];
-    for (NSArray *job in jobs) {
-        NSString *domain = job[0], *dir = job[1], *label = job[2];
-        if (on)
-            [parts addObject:[NSString stringWithFormat:@"/bin/launchctl enable %@/%@ && { /bin/launchctl bootstrap %@ %@/%@.plist 2>/dev/null || true; }",
-                                                        domain, label, domain, dir, label]];
-        else
-            [parts addObject:[NSString stringWithFormat:@"/bin/launchctl disable %@/%@ && { /bin/launchctl bootout %@/%@ 2>/dev/null || true; }",
-                                                        domain, label, domain, label]];
-    }
-    return [parts componentsJoinedByString:@"; "];
+    for (NSDictionary *g in groups) [parts addObject:serviceScript(g, !off)];
+    [parts addObject:@"exit 0"]; /* each group says itself whether it took */
+    [self asAdmin:[parts componentsJoinedByString:@"; "] prompt:prompt result:^(BOOL ok, BOOL cancelled, NSString *output) {
+        if (cancelled) return;
+        // do shell script hands the output back with carriage returns
+        NSSet *took = [NSSet setWithArray:[output componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]];
+        NSMutableArray *failed = [NSMutableArray array];
+        for (NSDictionary *g in groups) {
+            if (ok && [took containsObject:[@"henge-ok " stringByAppendingString:g[@"key"]]]) {
+                setServiceOff(g, off);
+            } else {
+                [failed addObject:g[@"title"]];
+            }
+        }
+        if (!failed.count) return;
+        NSString *what = failed.count == groups.count ? @"Nothing was changed"
+                                                      : [NSString stringWithFormat:@"Not changed: %@", [failed componentsJoinedByString:@", "]];
+        [self alert:what text:off ? @"launchctl refused it. If System Integrity Protection is still on for this Mac, set it to Off in Henge's settings and start the Mac again."
+                                  : @"launchctl refused it. Try again in a moment."
+            buttons:@[ @"OK" ]];
+    }];
 }
 
 - (void)toggleService:(NSMenuItem *)sender {
     NSDictionary *group = sender.representedObject;
-    BOOL running = sender.state == NSControlStateValueOn; /* it is running: the click turns it off */
-    BOOL turnOff = running;
-    NSString *title = [NSString stringWithFormat:@"Turn %@ %@?", group[@"title"], turnOff ? @"Off" : @"Back On"];
-    NSString *text = turnOff ? [NSString stringWithFormat:@"%@\n\nThe job is disabled and stopped now, and stays off across restarts while SIP is off "
+    BOOL turnOff = sender.state == NSControlStateValueOn; /* it is running: the click turns it off */
+    BOOL risky = serviceOptIn(group) && turnOff;
+    NSString *title = risky ? [NSString stringWithFormat:@"Turn Off %@? This makes the Mac less safe.", group[@"title"]]
+                            : [NSString stringWithFormat:@"Turn %@ %@?", group[@"title"], turnOff ? @"Off" : @"Back On"];
+    NSString *text = risky ? [NSString stringWithFormat:@"%@\n\nWith them off, nothing looks for known malware that is already on the Mac, and nothing "
+                                                        @"removes it. Gatekeeper still checks an app from the internet the first time it opens. With "
+                                                        @"System Integrity Protection off as well, malware that does get in can change macOS itself. "
+                                                        @"Turn this off only if everything you install comes from sources you trust.\n\nThe scans stay "
+                                                        @"off across restarts until you turn them back on here, or with Restore Background Services. "
+                                                        @"Henge Helper asks for your password.",
+                                                        group[@"note"]]
+                   : turnOff ? [NSString stringWithFormat:@"%@\n\nThe job is disabled and stopped now, and stays off across restarts while SIP is off "
                                                           @"(Henge's System Integrity Protection setting). Henge Helper asks for your password.",
                                                           group[@"note"]]
                              : [NSString stringWithFormat:@"%@\n\nThe job is enabled and loaded again. Henge Helper asks for your password.",
                                                           group[@"note"]];
-    if ([self alert:title text:text buttons:@[ turnOff ? @"Turn Off" : @"Turn On", @"Cancel" ]] != NSAlertFirstButtonReturn) return;
-    NSString *command = [self serviceCommand:group on:!turnOff];
-    [self asAdmin:command prompt:[NSString stringWithFormat:@"Henge Helper wants to turn %@ %@.", turnOff ? @"off" : @"on", group[@"title"]]
-             done:^(BOOL ok, BOOL cancelled) {
-                 if (ok) {
-                     setServiceOff(group, turnOff);
-                 } else if (!cancelled) {
-                     [self alert:@"The service was not changed"
-                            text:@"launchctl refused it. If System Integrity Protection is still on for this Mac, set it to Off in Henge's settings and start the Mac again."
-                         buttons:@[ @"OK" ]];
-                 }
-             }];
+    if ([self alert:title text:text buttons:@[ risky ? @"Turn Off Anyway" : turnOff ? @"Turn Off" : @"Turn On", @"Cancel" ] critical:risky] !=
+        NSAlertFirstButtonReturn)
+        return;
+    [self setServices:@[ group ] off:turnOff
+               prompt:[NSString stringWithFormat:@"Henge Helper wants to turn %@ %@.", turnOff ? @"off" : @"on", group[@"title"]]];
 }
 
-// All of them off in one password prompt.
+// Everything but the opt-in groups off in one password prompt.
 - (void)applyAllServices:(id)sender {
     (void)sender;
-    if ([self alert:@"Reduce Background Work?" text:@"Turns off the accessory update checks, photo and video analysis, Siri's indexing, the "
-                                                      @"widgets' chronod, the update checks and analytics — the same as each item in this menu. "
-                                                      @"Henge Helper asks for your password."
-             buttons:@[ @"Turn All Off", @"Cancel" ]] != NSAlertFirstButtonReturn) return;
-    NSMutableArray *parts = [NSMutableArray array];
-    for (NSDictionary *g in serviceGroups()) [parts addObject:[self serviceCommand:g on:NO]];
-    [self asAdmin:[parts componentsJoinedByString:@"; "] prompt:@"Henge Helper wants to reduce the Mac's background work."
-             done:^(BOOL ok, BOOL cancelled) {
-                 if (ok) {
-                     for (NSDictionary *g in serviceGroups()) setServiceOff(g, YES);
-                 } else if (!cancelled) {
-                     [self alert:@"Nothing was changed" text:@"launchctl refused it. If System Integrity Protection is still on for this Mac, set it to Off in Henge's settings and start the Mac again." buttons:@[ @"OK" ]];
-                 }
-             }];
+    NSMutableArray *groups = [NSMutableArray array], *titles = [NSMutableArray array], *left = [NSMutableArray array];
+    for (NSDictionary *g in serviceGroups()) {
+        if (serviceOptIn(g)) {
+            [left addObject:g[@"title"]];
+            continue;
+        }
+        [groups addObject:g];
+        [titles addObject:g[@"title"]];
+    }
+    NSString *text = [NSString stringWithFormat:@"Turns off %@: the same as each item in this menu.%@ Henge Helper asks for your password.",
+                                                [titles componentsJoinedByString:@", "],
+                                                left.count ? [NSString stringWithFormat:@" %@ stays as it is: it makes the Mac less safe, so it has "
+                                                                                        @"its own item.",
+                                                                                        [left componentsJoinedByString:@" and "]]
+                                                           : @""];
+    if ([self alert:@"Reduce Background Work?" text:text buttons:@[ @"Turn All Off", @"Cancel" ]] != NSAlertFirstButtonReturn) return;
+    [self setServices:groups off:YES prompt:@"Henge Helper wants to reduce the Mac's background work."];
 }
 
 // Everything this helper turned off, back on.
 - (void)restoreServices:(id)sender {
     (void)sender;
-    if ([self alert:@"Restore Background Services?" text:@"Enables and loads every service this menu turned off. Henge Helper asks for your password."
+    if ([self alert:@"Restore Background Services?" text:@"Enables and loads every service this menu turned off, and turns Spotlight indexing back on if it was turned off here. Henge Helper asks for your password."
              buttons:@[ @"Turn Back On", @"Cancel" ]] != NSAlertFirstButtonReturn) return;
-    NSMutableArray *parts = [NSMutableArray array];
     NSMutableArray *groups = [NSMutableArray array];
-    for (NSDictionary *g in serviceGroups()) {
-        /* turned off under any rev: enabling a job that was never disabled is harmless */
-        if (![NSUserDefaults.standardUserDefaults boolForKey:serviceDefaultsKey(g[@"key"])]) continue;
-        [parts addObject:[self serviceCommand:g on:YES]];
-        [groups addObject:g];
-    }
-    [self asAdmin:[parts componentsJoinedByString:@"; "] prompt:@"Henge Helper wants to restore the Mac's background services."
-             done:^(BOOL ok, BOOL cancelled) {
-                 if (ok) {
-                     for (NSDictionary *g in groups) setServiceOff(g, NO);
-                 } else if (!cancelled) {
-                     [self alert:@"Nothing was changed" text:@"launchctl refused it. Try again in a moment." buttons:@[ @"OK" ]];
-                 }
-             }];
+    for (NSDictionary *g in serviceGroups())
+        if (serviceTurnedOff(g)) [groups addObject:g]; /* under any rev: enabling a job that was never disabled is harmless */
+    [self setServices:groups off:NO prompt:@"Henge Helper wants to restore the Mac's background services."];
 }
 
 - (NSString *)heat { return [self.status[@"thermal"] isKindOfClass:NSString.class] ? self.status[@"thermal"] : @"nominal"; }
@@ -545,14 +631,21 @@ static NSMenuItem *info(NSString *title) {
         [svc addItem:NSMenuItem.separatorItem];
     }
     BOOL anyOff = NO, allOff = YES;
-    for (NSDictionary *g in serviceGroups()) {
-        BOOL off = serviceOff(g);
-        anyOff |= [NSUserDefaults.standardUserDefaults boolForKey:serviceDefaultsKey(g[@"key"])]; /* something to restore */
-        allOff &= off;
-        NSMenuItem *it = [self action:g[@"title"] selector:@selector(toggleService:) on:!off]; /* a check: the service is running */
-        it.representedObject = g;
-        it.enabled = [self serviceAllowed] && !self.busy;
-        [svc addItem:it];
+    for (int optIn = 0; optIn < 2; optIn++) { /* the ones that make the Mac less safe after a line of their own */
+        BOOL first = YES;
+        for (NSDictionary *g in serviceGroups()) {
+            if (serviceOptIn(g) != optIn) continue;
+            if (optIn && first) [svc addItem:NSMenuItem.separatorItem];
+            first = NO;
+            BOOL off = serviceOff(g);
+            anyOff |= serviceTurnedOff(g); /* something to restore */
+            if (!optIn) allOff &= off;
+            NSMenuItem *it = [self action:g[@"title"] selector:@selector(toggleService:) on:!off]; /* a check: the service is running */
+            it.representedObject = g;
+            it.enabled = [self serviceAllowed] && !self.busy;
+            it.toolTip = g[@"note"];
+            [svc addItem:it];
+        }
     }
     [svc addItem:NSMenuItem.separatorItem];
     NSMenuItem *all = [self action:@"Reduce Background Work" selector:@selector(applyAllServices:) on:NO];
@@ -595,8 +688,14 @@ static NSMenuItem *info(NSString *title) {
 }
 
 - (NSModalResponse)alert:(NSString *)title text:(NSString *)text buttons:(NSArray<NSString *> *)buttons {
+    return [self alert:title text:text buttons:buttons critical:NO];
+}
+
+// critical: the caution sign, for a choice that makes the Mac less safe.
+- (NSModalResponse)alert:(NSString *)title text:(NSString *)text buttons:(NSArray<NSString *> *)buttons critical:(BOOL)critical {
     [NSApp activateIgnoringOtherApps:YES];
     NSAlert *a = [NSAlert new];
+    if (critical) a.alertStyle = NSAlertStyleCritical;
     a.messageText = title;
     a.informativeText = text;
     for (NSString *b in buttons) [a addButtonWithTitle:b];
@@ -871,18 +970,27 @@ static NSString *const AudioTool = @"f=$(mktemp) || exit 1; curl --noproxy '*' -
 // worked, and whether the password prompt was cancelled. The command reaches osascript as an argument, so it needs no
 // quoting for AppleScript.
 - (void)asAdmin:(NSString *)command prompt:(NSString *)prompt done:(void (^)(BOOL ok, BOOL cancelled))done {
+    [self asAdmin:command prompt:prompt result:^(BOOL ok, BOOL cancelled, NSString *output) {
+        (void)output;
+        done(ok, cancelled);
+    }];
+}
+
+// ...and what the command printed.
+- (void)asAdmin:(NSString *)command prompt:(NSString *)prompt result:(void (^)(BOOL ok, BOOL cancelled, NSString *output))done {
     self.busy = YES;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSTask *task = [NSTask new];
         task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/osascript"];
         task.arguments = @[ @"-e", @"on run argv", @"-e", @"do shell script (item 1 of argv) with prompt (item 2 of argv) with administrator privileges",
                             @"-e", @"end run", command, prompt ];
-        NSPipe *err = [NSPipe pipe];
-        task.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+        NSPipe *out = [NSPipe pipe], *err = [NSPipe pipe];
+        task.standardOutput = out;
         task.standardError = err;
         BOOL ok = [task launchAndReturnError:NULL];
-        NSString *why = @"";
-        if (ok) {
+        NSString *printed = @"", *why = @"";
+        if (ok) { /* both stay small: the commands send their chatter to /dev/null */
+            printed = [[NSString alloc] initWithData:[out.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding] ?: @"";
             why = [[NSString alloc] initWithData:[err.fileHandleForReading readDataToEndOfFile] encoding:NSUTF8StringEncoding] ?: @"";
             [task waitUntilExit];
         }
@@ -890,7 +998,7 @@ static NSString *const AudioTool = @"f=$(mktemp) || exit 1; curl --noproxy '*' -
         BOOL cancelled = [why containsString:@"-128"]; // the password prompt's Cancel
         dispatch_async(dispatch_get_main_queue(), ^{
             self.busy = NO;
-            done(ok, cancelled);
+            done(ok, cancelled, printed);
         });
     });
 }
@@ -1093,7 +1201,31 @@ static NSString *const MLFlagFile = @"/Library/Preferences/FeatureFlags/Domain/C
 
 @end
 
-int main(void) {
+// Lab: `Henge Helper --service-script KEY|all off|on` prints the root command a switch runs (all: every group
+// Reduce Background Work turns off) and the jobs each group found here, for a test to run by hand with sudo.
+static int labServices(const char *key, const char *state) {
+    BOOL off = !strcmp(state, "off");
+    if (!off && strcmp(state, "on")) return 2;
+    NSString *k = @(key);
+    NSMutableArray *parts = [NSMutableArray array];
+    for (NSDictionary *g in serviceGroups()) {
+        if ([k isEqual:@"all"] ? serviceOptIn(g) : ![g[@"key"] isEqual:k]) continue;
+        NSMutableArray *labels = [NSMutableArray array];
+        for (NSArray *job in g[@"found"]) [labels addObject:[NSString stringWithFormat:@"%@/%@", job[0], job[2]]];
+        printf("# %s: %s\n", [g[@"key"] UTF8String], [[labels componentsJoinedByString:@" "] UTF8String]);
+        [parts addObject:serviceScript(g, !off)];
+    }
+    if (!parts.count) return 1;
+    printf("%s; exit 0\n", [[parts componentsJoinedByString:@"; "] UTF8String]);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "--service-script")) {
+        @autoreleasepool {
+            return labServices(argv[2], argv[3]);
+        }
+    }
     @autoreleasepool {
         NSApplication *app = NSApplication.sharedApplication;
         app.activationPolicy = NSApplicationActivationPolicyAccessory;

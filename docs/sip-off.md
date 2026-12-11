@@ -178,12 +178,101 @@ Earlier lab logs put the background services at roughly 15–20% of the Mac's
 work, so the win is a cooler, longer-running idle Mac more than a faster one;
 the cold-boot trustd burst would go away completely.
 
+### Second round (issue #17)
+
+The second round covers the work a fresh install still pays for after Setup
+Assistant. The list is data now (`serviceGroupList` in
+`tools/henge-helper.m`). Each group names its jobs by label. When the Helper
+starts, it looks for each label in `/System/Library/LaunchDaemons`,
+`/System/Library/LaunchAgents` and their `/Library/Apple/…` twins, where
+XProtect and MRT keep theirs. A daemon goes to the `system` domain and an agent
+to the user's `gui/UID` domain. A label the release doesn't have is skipped, so
+one Helper works from Ventura to macOS 27, and a group with nothing on this Mac
+isn't shown. A group can also carry a root command pair (Spotlight's `mdutil`).
+The whole choice runs as one root script behind one password prompt. Each group
+prints `henge-ok KEY` when all its steps took, and only those groups are
+remembered as off. `Henge Helper --service-script KEY|all off|on` prints the
+exact script, for a lab to run with `sudo`.
+
+| Group | What it turns off (24G90 labels) | Share of the Mac's work in the iPad logs |
+| --- | --- | --- |
+| Spotlight Indexing | `mdutil -a -i off`; `spotlightknowledged` (and `.importer`, `.updater`) | 0.9% (`mds_stores`, `mdworker_shared`, `mdsync`, `mdbulkimport`) |
+| Time Machine | `backupd-helper`, `backupd`, `TMHelperAgent` | ~0 (seen in 1 of 48 logs) |
+| Crash Reports and Diagnostics | `ReportCrash` (user and root), `ReportPanic` (older releases), `ReportMemoryException`, `spindump`, `spindump_agent`, `tailspind`, `microstackshot_periodic`, `osanalyticshelper`, `SubmitDiagInfo` | 0.1% |
+| Asset Downloads | `mobileassetd` | 1.1% (in 40 of 48 logs) |
+| Suggestions and Usage Learning | `duetexpertd`, `BiomeAgent`, `biomesyncd`, `proactiveeventtrackerd`, `knowledge-agent`, `suggestd`, `parsecd`, `parsec-fbf` | 0.4% |
+| Apple Intelligence | `intelligenceplatformd`, `intelligencecontextd`, `intelligenceflowd`, `generativeexperiencesd`, `privatecloudcomputed`, `knowledgeconstructiond`, `modelmanagerd`, `modelcatalogd`, `ModelCatalogAgent`; on 27 also `intelligencetasksd`, `GenerativeFunctions.agentstored`, `visualintelligenced` | 0.04% |
+| Periodic Maintenance | `periodic-daily`, `-weekly`, `-monthly` | none: 15 and 27 have no such jobs, so it shows only where they exist |
+| Malware Scans (XProtect), opt-in | `XProtect.daemon.scan` (and `.startup`), `XProtect.agent.scan` (and `.startup`), `MRTd`, `MRTa` | 0.45% (`XProtectRemediator*`, `XProtectPluginService`) |
+
+The shares are of all guest CPU samples in 48 iPad logs (builds 171–211, the
+users' own apps included). The six default groups add up to about 2.6%, while
+the first round's groups took about 3% in the same logs.
+
+Malware Scans is opt-in. `Reduce Background Work` leaves it alone, it sits
+below its own line in the menu, and turning it off shows a caution alert that
+spells out the downgrade. `Restore Background Services` puts it back with
+everything else.
+
+What was left out, and why:
+
+- **`mds`, `corespotlightd`, the Spotlight app.** With indexing off, Spotlight
+  still finds apps and settings. In the lab, Safari was the top hit for
+  "Safari", with System Settings and Help results below it. `mds` is quiet
+  without an index.
+- **Gatekeeper.** On Sequoia, `spctl --global-disable` returns 1: "Globally
+  disabling the assessment system needs to be confirmed in System Settings."
+  The old `LSQuarantine` preference no longer works either. A test app with
+  `LSFileQuarantineEnabled` still marked the file it wrote (`0081;…`) with the
+  preference at 0, both right away and after a restart. So Gatekeeper stays on,
+  and the opt-in group covers only XProtect's scans and MRT. Gatekeeper's own
+  first-open checks (`XprotectService`, `syspolicyd`) took 0.37%.
+- **`biomed`, `coreduetd`, `contextstored`.** These are system-wide stores
+  that many frameworks write to. They used about 0% in the logs, which isn't
+  worth the risk.
+- **`diagnosticd`.** It runs only while something streams logs (`log
+  stream`, Console). Turning it off would save nothing and break those.
+- **`XprotectFramework.PluginService`.** Gatekeeper's checks may go through
+  it, and a launch check that can't reach it might fail closed.
+- **tailspin's kernel trace.** On the lab Mac, `tailspin info` said "disabled
+  (default behavior)" and `ktrace info` showed kernel tracing off, so there is
+  no per-event cost to remove. `tailspind` is still in the diagnostics group
+  for the reports it collects.
+
+Lab check (2026-12-11, 24G90, `HV_SIP=0x6f`, four boots of one clone of the
+lab desktop; `build/ipad-efficiency/bg2/fourboot.py`, `share-t/run.sh`):
+
+- **Boot 1.** Reduce Background Work's script and the Malware Scans script, as
+  the Helper builds them, printed `henge-ok` for all 13 groups in 3 s. All 50
+  jobs were disabled and unloaded, and `mdutil -as` read "Indexing disabled".
+- **Boot 2** (after `shutdown -r`). All 50 jobs were still disabled, none
+  loaded, and none of their processes ran.
+  - Spotlight found apps.
+  - Safari, System Settings, TextEdit, Notes and Finder opened and quit, and
+    Safari loaded `https://example.com`.
+  - A program that crashes ended at once (status 139) and left no report.
+  - Shutting down through loginwindow's `kAEShutDown` (Henge's Shut Down path)
+    worked with `spindump` and the crash reporters off.
+- **Boot 3.** Everything was still off. Restore's script printed `henge-ok`
+  for every group. All 50 jobs were enabled and loaded again, and indexing
+  went back on: Spotlight had indexed 282 apps again within 30 s.
+- **Boot 4** (after a restart). Everything was enabled and running, as stock.
+
+One oddity: a process named `softwareupdated` stays running while the
+`com.apple.softwareupdated` job is disabled and unloaded. It was also there
+before this round.
+
 ## Risk
 
 SIP protects system files and processes from tampering. The lab guest is
 disposable, but on an iPad that holds real data this is a real downgrade. If it
 becomes a user-facing option it should be opt-in, off by default, and explained
 as such.
+
+Turning off XProtect's scans on top of that removes the check for known malware
+that is already on the Mac. That is why Malware Scans is its own opt-in item:
+`Reduce Background Work` never touches it, its alert says what is lost, and
+`Restore Background Services` turns it back on with one click.
 
 ## Regression checks
 
