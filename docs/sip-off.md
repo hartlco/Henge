@@ -262,6 +262,46 @@ One oddity: a process named `softwareupdated` stays running while the
 `com.apple.softwareupdated` job is disabled and unloaded. It was also there
 before this round.
 
+A/B (2026-12-11, `build/ipad-efficiency/bg2/bg.py`, the issue #11 harness):
+
+- **Setup.** 24G90 with `HV_SIP=0x6f`, on battery, on the iPad graphics path
+  with the iPad's core steering. Two base disks (`prep.py`) both started from
+  the lab desktop:
+  - `first`: only the first round off;
+  - `all`: Reduce Background Work as of this round.
+  Each disk then had one more boot to settle (and to clear Spotlight's index)
+  before it was used.
+- **Runs.** Two rounds, the order alternating.
+- **Windows.** A is the 10 minutes after login; B is the 10 idle minutes after
+  that.
+- **Measures.** Guest busy CPUs (600% minus the stats' `wfi` idle, the native
+  side of `henge_vm_idle_ns`), plus the host's CPU cores and modeled energy
+  (`rumon`).
+
+| | first round only | second round too | change |
+| --- | --- | --- | --- |
+| Boot to login, guest busy CPUs | 1.71, 1.66 | 1.53, 1.53 | −9% |
+| Boot to login, host W | 4.74, 4.45 | 4.20, 4.37 | −7% |
+| A, guest busy CPUs | 1.12, 0.98 | 0.91, 0.85 | −16% |
+| A, host cores | 0.47, 0.47 | 0.42, 0.34 | −19% |
+| A, host W | 0.097, 0.094 | 0.050, 0.078 | −33% |
+| B (idle), guest busy CPUs | 0.083, 0.083 | 0.077, 0.077 | −7% |
+| B (idle), host cores | 0.097, 0.102 | 0.094, 0.092 | −6% |
+
+In window A, what went away by process (guest CPU seconds, the two runs each):
+
+- `mobileassetd`: 8.9 and 10.0 → 0;
+- `duetexpertd`: 8.2 and 8.3 → 0;
+- `mdworker_shared`: 7.8 and 3.7 → 0;
+- `BiomeAgent`: 2.6 and 6.9 → 0;
+- `axassetsd`, which asks `mobileassetd` for accessibility assets: 11.2 and
+  8.7 → 3.0 and 3.6.
+
+The idle Mac was already near the floor after the first round, so the second
+round mostly shortens the after-boot and after-login work. On a fresh install,
+where Spotlight is still building its index, the after-login saving should be
+larger; this lab disk's index was long settled.
+
 ## Risk
 
 SIP protects system files and processes from tampering. The lab guest is
