@@ -29,8 +29,8 @@ typedef struct HvVmConfig {
     const char *product_name, *model_id, *mlb;
     uint8_t mac_en0[6];
     int has_mac_en0;
-    /* Report a real Mac's identity (devices/platform.c): a serial, board serial, hardware UUID, model number and en0
-       address derived from the ECID (or given above), and one of Apple's models instead of VirtualMac2,1. 0 (the
+    /* Report a real Mac's identity (devices/platform.c): a serial, board serial, model number and en0 address derived
+       from the ECID (or given above), and one of Apple's models instead of VirtualMac2,1. 0 (the
        default): the firmware's stock identity, as every Mac had before. A Mac that has been in use changes identity
        with it, so the app turns it on only for a Mac that chose it; account_compat implies it. */
     int platform_identity;

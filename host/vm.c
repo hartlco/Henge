@@ -424,8 +424,8 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK"); /* debugging: one CPU in guest code at a time */
     /* The Mac's identity. Stock (the firmware's VirtualMac2,1, serial 1234 and locally administered en0) unless it
        chose one: Henge's Apple identity (devices/platform.c, upstream's iDream port) changes a Mac's serial,
-       hardware UUID, en0 address and model, which per-machine licences and the keychain's Local Items (kept under
-       the hardware UUID) notice on a Mac that has been in use. So it is opt-in per Mac. Apple Account compatibility
+       board serial, en0 address and model, which per-machine licences notice on a Mac that has been in use (its
+       IOPlatformUUID stays: lab, 2026-12-12). So it is opt-in per Mac. Apple Account compatibility
        needs it and implies it. HV_IDENTITY=1 and HV_ACCOUNT_COMPAT are for lab boots. */
     int account_compat = (c->account_compat || getenv("HV_ACCOUNT_COMPAT")) && !c->installer;
     const char *idv = getenv("HV_IDENTITY");

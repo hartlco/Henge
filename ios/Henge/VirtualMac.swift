@@ -14,14 +14,17 @@ enum MacHardwareIdentity {
         let chipName: String
     }
 
-    static let defaultProductName = "MacBook Pro 14-inch"
-    static let defaultModelID = "Mac17,13"
-    static let defaultBoardID = "J714AP"
-    static let defaultChipName = "Apple M5 Pro"
+    // The Mac Studio is the default: a desktop every macOS from Monterey on knows, and the profile the lab booted to
+    // the desktop on Sequoia 24G90 (2026-12-12). Upstream's default, the 2026 MacBook Pro (Mac17,13), is newer than
+    // Sequoia and stays a preset.
+    static let defaultProductName = "Mac Studio"
+    static let defaultModelID = "Mac13,1"
+    static let defaultBoardID = "J375cAP"
+    static let defaultChipName = "Apple M1 Max"
 
     static let presets: [Preset] = [
-        Preset(id: "pro14m5p", title: "Pro 14\" M5 Pro", productName: "MacBook Pro 14-inch", modelID: "Mac17,13", boardID: "J714AP", chipName: "Apple M5 Pro"),
         Preset(id: "studio", title: "Mac Studio", productName: "Mac Studio", modelID: "Mac13,1", boardID: "J375cAP", chipName: "Apple M1 Max"),
+        Preset(id: "pro14m5p", title: "Pro 14\" M5 Pro", productName: "MacBook Pro 14-inch", modelID: "Mac17,13", boardID: "J714AP", chipName: "Apple M5 Pro"),
         Preset(id: "mini", title: "Mac mini", productName: "Mac mini", modelID: "Macmini9,1", boardID: "J274AP", chipName: "Apple M1"),
         Preset(id: "imac24", title: "iMac 24\"", productName: "iMac", modelID: "iMac21,1", boardID: "J456AP", chipName: "Apple M1")
     ]
@@ -149,8 +152,8 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     var reportHostModelID: Bool?
 
     /// Report the identity below to macOS instead of the virtual machine's own (VirtualMac2,1, serial 1234).
-    /// nil/false for every Mac that has not chosen it: a Mac in use that changes identity changes its serial,
-    /// hardware UUID and en0 address, which licences and the keychain's Local Items notice.
+    /// nil/false for every Mac that has not chosen it: a Mac in use that changes identity changes its model,
+    /// serial and en0 address, which per-machine licences notice.
     var useHardwareIdentity: Bool?
 
     var hardwareProductName: String?

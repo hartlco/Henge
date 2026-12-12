@@ -128,7 +128,7 @@ struct MacSettingsView: View {
                     }
                     Text(mac.useHardwareIdentity == true
                          ? "This Mac reports the model, serial number, board serial and network address below instead of \"Apple Virtual Machine 1\". Changes apply the next time this Mac starts."
-                         : "Off: this Mac keeps the virtual machine's own identity. Turning it on changes the serial number, hardware UUID and network address macOS sees, so apps licensed to this Mac may ask to be activated again, and items in the keychain's Local Items may no longer show.")
+                         : "Off: this Mac keeps the virtual machine's own identity. Turning it on changes the model, serial number and network address macOS sees, so apps licensed to this Mac may ask to be activated again.")
                         .font(.system(size: 13)).foregroundStyle(Desk.dim)
                     if mac.useHardwareIdentity == true {
                     HStack(spacing: 8) {

@@ -656,8 +656,19 @@ static void sip_find_slots(void) {
 /* The chosen identity's ADT properties (id_active only). Returns 1 when `name` is one of them (handled, *changed
    counted, *taken its size after a growth), 0 to let the walk treat it as before. target-type and the product-type
    properties hold the model identifier macOS 27's System Information and auth daemons read. */
+/* The board-side names (target-type, the product-type properties, target-sub-type, tagt, tatp, unique-model and the
+   root compatible list) panic Sequoia 24G90 within seconds of the handoff, before the first frame (lab, 2026-12-12: a
+   Mac Studio identity restarted at 24 s; the serials alone and the model with its name booted to the desktop). So they
+   are written only for a lab boot with HV_IDENTITY_BOARD=1. */
+static int id_board;
 static int adt_identity(const char *name, uint8_t *data, uint32_t size, int depth, int *changed, uint32_t *taken) {
-    if (want_model[0] && (!strcmp(name, "target-type") || (depth == 0 && !strcmp(name, "model")) ||
+    if (want_model[0] && depth == 0 && !strcmp(name, "model")) {
+        *changed += patch_real ? replace_identity(data, size, name, want_model, taken, 0)
+                               : replace(data, size, STOCK_MODEL, want_model);
+        return 1;
+    }
+    if (!id_board) goto name_and_serials;
+    if (want_model[0] && (!strcmp(name, "target-type") ||
                           !strcmp(name, "prtp") || !strcmp(name, "fdr-product-type") || !strcmp(name, "sub-product-type"))) {
         *changed += patch_real ? replace_identity(data, size, name, want_model, taken, 0)
                                : replace(data, size, STOCK_MODEL, want_model);
@@ -676,6 +687,7 @@ static int adt_identity(const char *name, uint8_t *data, uint32_t size, int dept
         *changed += replace_compatible(data, size, want_model);
         return 1;
     }
+name_and_serials:
     if (want_name[0] && !strcmp(name, "product-name")) {
         *changed += patch_real ? replace_identity(data, size, name, want_name, taken, 0)
                                : replace(data, size, STOCK_NAME, want_name);
@@ -769,7 +781,7 @@ int hv_dt_fixup_walk(uint8_t *b, const HvDtbHeader *h) {
         uint32_t room = size_strings - nameoff; /* bytes of the strings block from pname on */
 #define NAMED(lit) (room >= sizeof lit && !memcmp(pname, lit, sizeof lit)) /* the NUL included */
         uint32_t taken = len;
-        if (id_active && want_model[0] && (NAMED("target-type") || NAMED("prtp") || (depth == 1 && NAMED("model")))) {
+        if (id_active && want_model[0] && ((id_board && (NAMED("target-type") || NAMED("prtp"))) || (depth == 1 && NAMED("model")))) {
             changed += patch_real ? replace_identity(data, len, "model", want_model, &taken, 0)
                                   : replace(data, len, STOCK_MODEL, want_model);
         } else if (id_active && want_name[0] && depth == 2 && in_product && NAMED("product-name")) {
@@ -829,6 +841,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     id_ready = 0;
     memset(&id_pending, 0, sizeof id_pending);
     id_active = identity.serial[0] || identity.mlb[0];
+    id_board = id_active && getenv("HV_IDENTITY_BOARD") && atoi(getenv("HV_IDENTITY_BOARD"));
     patch_real = identity_logged = 0;
     grow_root = NULL;
     final_span = final_pub_len = final_len_off = 0;
