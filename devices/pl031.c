@@ -1,5 +1,6 @@
 #include "pl031.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 
@@ -46,6 +47,13 @@ static uint64_t pl031_read(void *opaque, uint64_t off, unsigned size) {
 static void pl031_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     (void)size;
     HvPl031 *r = opaque;
+    /* Lab: HV_RTC_LOG shows whether a kernel arms the match register itself (issues #46/#47). */
+    static int log = -1;
+    if (log < 0) log = getenv("HV_RTC_LOG") != NULL;
+    if (log && off <= 0x1c)
+        fprintf(stderr, "hengevm: pl031: guest wrote %s = %#x (RTC now %u, match %+lld s)\n",
+                off == 0x04 ? "MR" : off == 0x08 ? "LR" : off == 0x0c ? "CR" : off == 0x10 ? "IMSC" : off == 0x1c ? "ICR" : "?",
+                (uint32_t)v, now(r), off == 0x04 && v ? (long long)(uint32_t)v - now(r) : 0LL);
     switch (off) {
     case 0x04: r->mr = (uint32_t)v; hv_pl031_tick(r); break;
     case 0x08: r->offset = (int64_t)(uint32_t)v - (int64_t)time(NULL); break;
