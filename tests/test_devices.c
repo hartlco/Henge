@@ -865,6 +865,34 @@ static void test_virtio_blk(HvDisk *aux) {
     wr16(bar + 0x3000, 0);
     hv_virtio_blk_drain(board.aux_blk);
     check("discard past the end IOERR", ram(status)[0], 1);
+    /* Ventura's restore erases the whole disk in one extent, past max_discard_sectors (2 GB): it is done in pieces. A
+       sparse 5 GB disk, the extent everything but the last sector, like the restore's 134217727 of a 64 GB disk. */
+    const uint64_t small = aux->size, big = 5ull << 30;
+    check("big discard disk fixture", ftruncate(aux->fd, (off_t)(aux->offset + big)), 0);
+    aux->size = big;
+    const uint64_t marks[] = {4096, (2ull << 30) + 8192, (4ull << 30) + 4096, big - 8192, big - 512}; /* the last block is partial */
+    for (int i = 0; i < 5; i++) hv_disk_write(aux, marks[i], pattern, 512);
+    x[0] = (Extent){0, (uint32_t)(big / 512 - 1), 0};
+    memcpy(ram(extents), x, 16);
+    ram(status)[0] = 0xff;
+    offer(ring, 0);
+    wr16(bar + 0x3000, 0);
+    hv_virtio_blk_drain(board.aux_blk);
+    check("whole-disk discard past max_discard_sectors OK", ram(status)[0], 0);
+    for (int i = 0; i < 4; i++) {
+        hv_disk_read(aux, marks[i], got, 512);
+        check("whole-disk discard zeroed every piece", memcmp(got, zeros, 512), 0);
+    }
+    hv_disk_read(aux, marks[4], got, 512);
+    check("whole-disk discard kept the last sector", memcmp(got, pattern, 512), 0);
+    x[0] = (Extent){1, (uint32_t)(big / 512), 0};
+    memcpy(ram(extents), x, 16);
+    offer(ring, 0);
+    wr16(bar + 0x3000, 0);
+    hv_virtio_blk_drain(board.aux_blk);
+    check("big discard one sector past the end IOERR", ram(status)[0], 1);
+    check("restore discard disk fixture", ftruncate(aux->fd, (off_t)(aux->offset + small)), 0);
+    aux->size = small;
     rd8(bar + 0x1000);
 }
 

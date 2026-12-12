@@ -140,9 +140,23 @@ static int handle(HvVirtioBlk *b, HvVirtqElem *e, uint32_t *written) {
             struct { uint64_t sector; uint32_t sectors, flags; } x;
             if (hv_virtq_read(v, e, (uint32_t)sizeof hdr + i * 16, &x, 16) != 16) status = S_IOERR;
             else if (x.flags) status = S_UNSUPP; /* the unmap flag belongs to write-zeroes, not offered */
-            else if (x.sectors > DISCARD_MAX_SECTORS || x.sector > UINT64_MAX / 512 ||
-                     hv_disk_discard(b->disk, x.sector * 512, (uint64_t)x.sectors * 512) != 0)
+            else if (x.sector > b->disk->size / 512 || x.sectors > b->disk->size / 512 - x.sector)
                 status = S_IOERR;
+            else {
+                /* Ventura's restore (its clean_nand step) erases the whole disk in one extent of 134217727 sectors,
+                   past max_discard_sectors. Failing that request left the restore waiting for ever, so any length
+                   within the disk is taken, in pieces of the advertised size. */
+                uint64_t off = x.sector * 512, left = (uint64_t)x.sectors * 512;
+                static int oversize_logged;
+                if (x.sectors > DISCARD_MAX_SECTORS && !oversize_logged++)
+                    fprintf(stderr, "virtio-blk %s: the Mac discards %u sectors in one extent (past the %u offered); done in pieces\n",
+                            b->disk->offset ? "aux" : "root", x.sectors, DISCARD_MAX_SECTORS);
+                while (left && status == S_OK) {
+                    uint64_t piece = left < (uint64_t)DISCARD_MAX_SECTORS * 512 ? left : (uint64_t)DISCARD_MAX_SECTORS * 512;
+                    if (hv_disk_discard(b->disk, off, piece) != 0) status = S_IOERR;
+                    off += piece, left -= piece;
+                }
+            }
         }
         uint64_t step = __atomic_load_n(&b->disk->discarded, __ATOMIC_RELAXED) >> 28, seen = __atomic_load_n(&b->discard_logged, __ATOMIC_RELAXED);
         if (step > seen && __atomic_compare_exchange_n(&b->discard_logged, &seen, step, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
