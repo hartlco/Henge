@@ -30,6 +30,14 @@ void hv_pl031_tick(HvPl031 *r) {
 static uint64_t pl031_read(void *opaque, uint64_t off, unsigned size) {
     (void)size;
     HvPl031 *r = opaque;
+    /* Lab: HV_RTC_LOG=2 also shows the guest's DR reads, one line per RTC second (issue #47: what 13.6 reads at a wake). */
+    static int log = -1;
+    static uint32_t last_logged;
+    if (log < 0) log = getenv("HV_RTC_LOG") && atoi(getenv("HV_RTC_LOG")) >= 2;
+    if (log && off == 0x00 && now(r) != last_logged) {
+        last_logged = now(r);
+        fprintf(stderr, "hengevm: pl031: guest read DR = %u\n", last_logged);
+    }
     switch (off) {
     case 0x00: return now(r);         /* DR */
     case 0x04: return r->mr;
