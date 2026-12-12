@@ -819,6 +819,10 @@ int hv_snapshot_check(const char *path, const char *ident, uint64_t *bytes, int6
     return r;
 }
 
+/* Lab only (hengevm, HV_SNAPSHOT_ANY_DISK=1): restore over a clone of the disk the save was made with. A clone is
+   another file (inode, times), which the check below refuses; A/B runs restore one save many times from clones. */
+int hv_snapshot_any_disk;
+
 int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t errlen) {
     HvMachine *m = hv_vm_machine();
     HvVmapple *b = hv_vm_board();
@@ -838,11 +842,12 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
     }
     char disk_now[256];
     h.disk[sizeof h.disk - 1] = 0;
-    if (hv_vm_disk_identity(disk_now, sizeof disk_now) != 0 || strcmp(disk_now, h.disk)) {
+    if (hv_vm_disk_identity(disk_now, sizeof disk_now) != 0 || (strcmp(disk_now, h.disk) && !hv_snapshot_any_disk)) {
         close(fd);
         fprintf(stderr, "hengevm: snapshot: the disk changed since the save (%s, now %s)\n", h.disk, disk_now);
         return fail(err, errlen, "The Mac's disk has changed since it was saved.");
     }
+    if (strcmp(disk_now, h.disk)) fprintf(stderr, "hengevm: snapshot: lab: restoring over another disk file (HV_SNAPSHOT_ANY_DISK)\n");
     if (h.ncpus != (uint32_t)ncpus || h.nram != (uint32_t)m->nram || h.ram_size != b->ram_size) {
         close(fd);
         return fail(err, errlen, "The saved Mac had %u CPUs and %llu MB of RAM; this one is set up differently.", h.ncpus,
@@ -884,6 +889,7 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
     if (b->snd) hv_virtio_snd_resume(b->snd);
     hv_virtio_vt_restored(b->vt);
     hv_virtio_power_restored(b->power);
+    hv_qos_restored(m); /* its own, shorter start on the performance cores: it wakes at its desktop */
     clock_gettime(CLOCK_MONOTONIC, &t1);
     fprintf(stderr, "hengevm: snapshot: restored a Mac saved %lld s ago, in %.2f s (reading RAM %.2f s, decompressing %.2f s alongside)\n",
             (long long)(time(NULL) - h.saved_at), (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9,

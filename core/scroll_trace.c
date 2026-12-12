@@ -28,6 +28,7 @@ typedef struct {
 typedef struct {
     uint64_t range_ns;
     unsigned ranges, batches, fallbacks, frames, inputs;
+    int cpus, why; /* the CPUs' class as the first input came (HV_QOS_*, before it moved them; -1: no efficiency cores), HvQos.why */
     uint32_t input_at[max_inputs]; /* ns from the first scroll input */
     Frame frame[max_frames];
 } ScrollSample;
@@ -220,10 +221,15 @@ static void report(void *context) {
         }
         prev = b;
     }
+    const char *cpus = s->cpus == HV_QOS_SLOW ? "; CPUs on efficiency cores at the first input"
+                     : s->cpus == HV_QOS_POINTER ? "; CPUs in the pointer class at the first input"
+                     : s->cpus != HV_QOS_FAST ? ""
+                     : s->why == 2 ? "; CPUs fast for the start at the first input"
+                     : s->why == 1 ? "; CPUs fast for load at the first input" : "; CPUs fast for input at the first input";
     fprintf(stderr, "hengevm: scroll-trace 2s: %u inputs, %u frames %s (the first %.1f ms after the first input); gaps over 25 ms: "
-            "%u while scrolling (longest %.0f ms), %u with no input near; kernel scans (>64 MiB)=%u elapsed=%.3f ms; fallback batches=%u/%u%s\n",
+            "%u while scrolling (longest %.0f ms), %u with no input near; kernel scans (>64 MiB)=%u elapsed=%.3f ms; fallback batches=%u/%u%s%s\n",
             s->inputs, shown, sent_only ? "sent to the display (no on-screen times)" : "shown", first, during, longest, quiet, s->ranges, s->range_ns / 1e6, s->fallbacks, s->batches,
-            s->frames >= max_frames || s->inputs > max_inputs ? " (some not recorded)" : "");
+            s->frames >= max_frames || s->inputs > max_inputs ? " (some not recorded)" : "", cpus);
     int ncpus = machine ? machine->ncpus : 0;
     for (int w = 0; w < worst_n && worst[w].a; w++) report_gap(worst[w].a, worst[w].b, worst[w].waited, worst[w].before, ncpus);
     free(s);
@@ -239,6 +245,11 @@ void hv_scroll_trace_begin(void) {
     uint64_t start = hv_scroll_trace_now();
     sample.range_ns = 0;
     sample.ranges = sample.batches = sample.fallbacks = sample.frames = sample.inputs = 0;
+    /* The scrolling paths come here before hv_qos_input: a first frame that took long may have waited for the CPUs to
+       come back from the efficiency cores (issue #36). */
+    HvMachine *m = machine;
+    sample.cpus = m && m->qos.on ? __atomic_load_n(&m->qos.apply, __ATOMIC_RELAXED) : -1;
+    sample.why = m ? m->qos.why : 0;
     for (int k = 0; k < HV_ST_N; k++) atomic_store_explicit(&hv_scroll_trace_counts[k], 0, memory_order_relaxed);
     atomic_store(&hv_scroll_trace_start_ns, start);
     os_unfair_lock_unlock(&lock);

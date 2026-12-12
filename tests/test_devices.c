@@ -1540,7 +1540,10 @@ static void test_qos_policy(void) {
     uint64_t s = 24000000ull;
     HvQos q = {.on = 1, .settle = 2 * s, .up = 4.0, .down = 1.5, .thread_up = 0.9, .thread_keep = 0.35, .want = HV_QOS_FAST, .grace_until = 5 * s};
     check("qos: idle start stays fast", hv_qos_decide(&q, 1 * s, 0.5, 0.0, 0), HV_QOS_FAST);
+    check("qos: for the start, not input", (uint64_t)q.why, 2);
+    check("qos: input during the start", (hv_qos_decide(&q, 2 * s, 0.5, 0.0, 1), (uint64_t)q.why), 0);
     check("qos: busy start stays fast", hv_qos_decide(&q, 4 * s, 4.5, 0.0, 0), HV_QOS_FAST);
+    check("qos: busy start is still the start", (uint64_t)q.why, 2);
     check("qos: busy after the start stays fast", hv_qos_decide(&q, 6 * s, 2.0, 0.0, 0), HV_QOS_FAST);
     check("qos: for load", (uint64_t)q.why, 1);
     check("qos: not before settling", hv_qos_decide(&q, 7 * s, 1.0, 0.0, 0), HV_QOS_FAST);
@@ -1556,6 +1559,15 @@ static void test_qos_policy(void) {
     check("qos: busy again restarts settling", hv_qos_decide(&q, 27 * s, 1.6, 0.0, 0), HV_QOS_FAST);
     check("qos: low again, not settled", hv_qos_decide(&q, 28 * s, 1.2, 0.0, 0), HV_QOS_FAST);
     check("qos: settled again goes slow", hv_qos_decide(&q, 30 * s, 1.2, 0.0, 0), HV_QOS_SLOW);
+    /* A restore's short start (issue #36): idle past it, slow after settling; busy past it, fast for load. */
+    HvQos w = {.on = 1, .settle = 2 * s, .up = 4.0, .down = 1.5, .thread_up = 0.9, .thread_keep = 0.35, .want = HV_QOS_FAST, .grace_until = 5 * s};
+    check("qos restore: idle start stays fast", hv_qos_decide(&w, 1 * s, 0.4, 0.1, 0), HV_QOS_FAST);
+    check("qos restore: idle start, settled, still fast", hv_qos_decide(&w, 4 * s, 0.4, 0.1, 0), HV_QOS_FAST);
+    check("qos restore: idle past the start goes slow at once", hv_qos_decide(&w, 5 * s, 0.4, 0.1, 0), HV_QOS_SLOW);
+    HvQos x = {.on = 1, .settle = 2 * s, .up = 4.0, .down = 1.5, .thread_up = 0.9, .thread_keep = 0.35, .want = HV_QOS_FAST, .grace_until = 5 * s};
+    check("qos restore: catching up past the start stays fast", (hv_qos_decide(&x, 4 * s, 2.5, 0.3, 0), hv_qos_decide(&x, 6 * s, 2.5, 0.3, 0)), HV_QOS_FAST);
+    check("qos restore: for load", (uint64_t)x.why, 1);
+    check("qos restore: then settled goes slow", (hv_qos_decide(&x, 7 * s, 1.0, 0.3, 0), hv_qos_decide(&x, 9 * s, 1.0, 0.3, 0)), HV_QOS_SLOW);
     /* A foreground thread filling a CPU: back from slow at once, held fast until it drops below thread_keep. */
     HvQos r = {.on = 1, .settle = 2 * s, .up = 4.0, .down = 1.5, .thread_up = 0.9, .thread_keep = 0.35, .want = HV_QOS_SLOW};
     check("qos thread: a thread at half a CPU stays slow", hv_qos_decide(&r, 1 * s, 0.8, 0.5, 0), HV_QOS_SLOW);

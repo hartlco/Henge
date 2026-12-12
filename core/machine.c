@@ -99,8 +99,14 @@ static void qos_init(HvMachine *m) {
     q->up = (v = getenv("HV_EFFICIENCY_UP")) ? atof(v) : 4.0;
     q->down = (v = getenv("HV_EFFICIENCY_DOWN")) ? atof(v) : 1.5;
     /* Fast for the start (HV_EFFICIENCY_GRACE_S, 90): a boot is busy from the start, and long stretches of it run on
-       one CPU, which never looks busy enough to go fast for load. */
+       one CPU, which never looks busy enough to go fast for load. A Mac restored from a file (hv_qos_restored) is
+       already at its desktop: its start is HV_EFFICIENCY_RESTORE_GRACE_S (5), and from there the load checks keep it
+       fast while macOS's foreground work stays up. What a restore wakes to is mostly catching up on the time it was
+       saved (timers, PerfPowerServices, trustd), at utility QoS or lower. Lab M4, one saved desktop restored four times
+       (issue #36): over 180 s 289 and 312 J with 90 s, 155 and 138 J with 5 s, the same guest instructions within
+       noise; a scroll's first frame 25-61 ms while fast, 39-50 ms from the efficiency cores. */
     q->grace = (uint64_t)((v = getenv("HV_EFFICIENCY_GRACE_S")) ? atoi(v) : 90) * 24000000ull;
+    q->grace_restored = (uint64_t)((v = getenv("HV_EFFICIENCY_RESTORE_GRACE_S")) ? atoi(v) : 5) * 24000000ull;
     q->fg_qos = (v = getenv("HV_EFFICIENCY_FG_QOS")) ? atoi(v) : 4;
     q->thread_up = (v = getenv("HV_EFFICIENCY_THREAD_UP")) ? atof(v) : 0.9;
     q->thread_keep = (v = getenv("HV_EFFICIENCY_THREAD_KEEP")) ? atof(v) : 0.35;
@@ -114,20 +120,21 @@ static void qos_init(HvMachine *m) {
 }
 
 /* Slow -> fast: input, the start (grace), more busy CPU threads than the efficiency cores carry (up, measured
-   there), or a foreground guest thread running nearly all the time (thread_up). Fast -> slow: no input, busy below
-   down (measured on the performance cores) for settle, and no such thread still above thread_keep. */
+   there), or a foreground guest thread running nearly all the time (thread_up). Fast -> slow: no input, past the
+   start, busy below down (measured on the performance cores) for settle, and no such thread still above thread_keep.
+   The start holds them fast as input does, but is counted apart (why 2): input is someone at the Mac. */
 int hv_qos_decide(HvQos *q, uint64_t now, double busy, double top, int input) {
-    if (now < q->grace_until) input = 1;
+    int start = now < q->grace_until;
     if (top >= q->thread_up) q->held = 1; /* fast or slow: a thread that fills a CPU */
     else if (top < q->thread_keep) q->held = 0;
     if (busy >= q->down || q->held) q->low_since = 0; /* input does not restart it: idle through an input's hold, slow at its end */
     else if (!q->low_since) q->low_since = now;
     if (q->want == HV_QOS_SLOW) {
-        if (input || busy >= q->up || q->held) q->want = HV_QOS_FAST;
-    } else if (!input && q->low_since && now - q->low_since >= q->settle) {
+        if (input || start || busy >= q->up || q->held) q->want = HV_QOS_FAST;
+    } else if (!input && !start && q->low_since && now - q->low_since >= q->settle) {
         q->want = HV_QOS_SLOW;
     }
-    if (q->want == HV_QOS_FAST) q->why = input ? 0 : 1;
+    if (q->want == HV_QOS_FAST) q->why = input ? 0 : start ? 2 : 1;
     return q->want;
 }
 
@@ -157,7 +164,12 @@ void hv_qos_follow(HvCpu *cpu, uint64_t now) {
             if (q->cpu_ns[i] && ns >= q->cpu_ns[i]) busy_ns += (double)(ns - q->cpu_ns[i]);
             q->cpu_ns[i] = ns;
         }
-        if (!q->last_eval) q->grace_until = now + q->grace;
+        if (!q->last_eval) {
+            uint64_t grace = q->restored ? q->grace_restored : q->grace;
+            q->grace_until = now + grace;
+            fprintf(stderr, "hengevm: efficiency cores: fast for the first %llu s (%s)\n", (unsigned long long)(grace / 24000000ull),
+                    q->restored ? "restored from a file" : "the start");
+        }
         q->last_eval = now;
         uint64_t fg = 0, all = 0; /* guest-thread samples since the last evaluation (an unread QoS counts as foreground) */
         for (int k = 0; k < 8; k++) {
@@ -174,7 +186,7 @@ void hv_qos_follow(HvCpu *cpu, uint64_t now) {
             q->all_w += ((double)all - q->all_w) * a;
             q->busy_fg = q->busy * (q->all_w >= 0.5 ? q->fg_w / q->all_w : 1.0); /* too few samples: all of it */
             int before = q->apply, why = q->why;
-            q->ticks[before == HV_QOS_SLOW ? 2 : before == HV_QOS_POINTER ? 3 : why] += dt;
+            q->ticks[before == HV_QOS_SLOW ? 2 : before == HV_QOS_POINTER ? 3 : why == 2 ? 4 : why] += dt;
             int input = now - __atomic_load_n(&q->input_at, __ATOMIC_RELAXED) < q->hold;
             int pointer = q->pointer_class && now - __atomic_load_n(&q->pointer_at, __ATOMIC_RELAXED) < q->hold;
             double top = (double)__atomic_load_n(&q->top_pm, __ATOMIC_RELAXED) / 1000.0;
@@ -333,6 +345,12 @@ void hv_qos_input(HvMachine *m) {
         __atomic_store_n(&m->qos.want, HV_QOS_FAST, __ATOMIC_RELAXED);
         __atomic_store_n(&m->qos.apply, HV_QOS_FAST, __ATOMIC_RELAXED);
     }
+}
+
+/* The snapshot restore, before the CPUs run: the start that follows is a restore's (grace_restored). An in-memory
+   continue never comes here: its machine keeps the state it had. */
+void hv_qos_restored(HvMachine *m) {
+    m->qos.restored = 1;
 }
 
 /* A pointer move: with HV_EFFICIENCY_POINTER, the middle class at once if the CPUs are slow, and nothing more. */

@@ -78,7 +78,8 @@ void henge_vm_net_internet(uint64_t *frames_out, uint64_t *frames_in, uint64_t *
 /* Sends the Mac left the checksum of to Henge, those of many TCP segments it passed on whole, and the receive
    buffers the Mac got frames in (several consecutive TCP segments can share one). */
 void henge_vm_net_offload(uint64_t *checksummed, uint64_t *joined, uint64_t *receive_buffers);
-void henge_vm_efficiency(uint64_t *slow_ms, uint64_t *input_ms, uint64_t *load_ms, uint64_t *pointer_ms, uint64_t *switches);
+void henge_vm_efficiency(uint64_t *slow_ms, uint64_t *input_ms, uint64_t *load_ms, uint64_t *pointer_ms, uint64_t *start_ms,
+                         uint64_t *switches);
 uint64_t henge_vm_dns(int which);          /* guest DNS queries answered through iOS's resolver (0), handed to libslirp (1), unanswered in time (2) */
 int henge_vm_cpus_on(void);
 /* Time the guest's CPUs have slept waiting for an interrupt, summed over them, in ns: 0 unless a Mac runs. Two

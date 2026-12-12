@@ -472,15 +472,17 @@ void henge_vm_net_offload(uint64_t *checksummed, uint64_t *joined, uint64_t *rec
     pthread_rwlock_unlock(&api_lock);
 }
 /* Efficiency cores (HvQos): milliseconds the Mac's CPUs wanted to be slow, fast for input, fast for load, in the
-   pointer class (HV_EFFICIENCY_POINTER); switches. */
-void henge_vm_efficiency(uint64_t *slow_ms, uint64_t *input_ms, uint64_t *load_ms, uint64_t *pointer_ms, uint64_t *switches) {
-    *slow_ms = *input_ms = *load_ms = *pointer_ms = *switches = 0;
+   pointer class (HV_EFFICIENCY_POINTER), fast for the start (a boot's, or a restore's shorter one); switches. */
+void henge_vm_efficiency(uint64_t *slow_ms, uint64_t *input_ms, uint64_t *load_ms, uint64_t *pointer_ms, uint64_t *start_ms,
+                         uint64_t *switches) {
+    *slow_ms = *input_ms = *load_ms = *pointer_ms = *start_ms = *switches = 0;
     if (!lock_running()) return;
     HvQos *q = &hv_vm_machine()->qos;
     *slow_ms = q->ticks[2] / 24000;
     *input_ms = q->ticks[0] / 24000;
     *load_ms = q->ticks[1] / 24000;
     *pointer_ms = q->ticks[3] / 24000;
+    *start_ms = q->ticks[4] / 24000;
     *switches = q->switches;
     pthread_rwlock_unlock(&api_lock);
 }

@@ -1274,6 +1274,7 @@ int main(int argc, char **argv) {
     }
     resume_go = dispatch_semaphore_create(0);
     if (resume_path) {
+        hv_snapshot_any_disk = getenv("HV_SNAPSHOT_ANY_DISK") != NULL;
         if (hv_snapshot_restore(resume_path, snapshot_ident(), err, sizeof err) != 0) {
             fprintf(stderr, "hengevm: resume: %s\n", err);
             return 1;

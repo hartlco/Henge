@@ -16,6 +16,7 @@
    most once, and never after the Mac has run on without it. */
 int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errlen);
 int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t errlen);
+extern int hv_snapshot_any_disk; /* lab: skip the disk identity check (a clone of the saved disk) */
 /* 0 if path holds a complete snapshot made with ident by a build with this machine; its size in bytes and when it was
    made. -2: another ident; -3: another machine; -1: no complete snapshot. */
 int hv_snapshot_check(const char *path, const char *ident, uint64_t *bytes, int64_t *saved_at);

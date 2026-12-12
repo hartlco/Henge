@@ -270,13 +270,15 @@ typedef struct HvQos {
     double up, down;             /* busy CPU threads (smoothed) above which they go fast without input, below which back */
     uint64_t input_at;           /* the last user input (hv_qos_input) */
     uint64_t grace, grace_until; /* fast for the start, whatever the load */
+    uint64_t grace_restored;     /* the start after a restore from a file (HV_EFFICIENCY_RESTORE_GRACE_S): ticks */
+    int restored;                /* hv_qos_restored: this machine started from a saved file */
     uint64_t eval_at, last_eval, low_since;
     uint64_t cpu_ns[8];          /* each CPU thread's CPU time at the last evaluation */
     double busy;                 /* busy CPU threads, smoothed over about half a second */
     int want;                    /* HV_QOS_FAST or HV_QOS_SLOW: the state hv_qos_decide keeps */
     int apply;                   /* what the CPU threads take: want, or HV_QOS_POINTER while slow and the pointer moves */
-    int why;                     /* while fast: 0 input (or the start), 1 load */
-    uint64_t ticks[4];           /* --stats: time fast for input, fast for load, slow, in the pointer class */
+    int why;                     /* while fast: 0 input, 1 load, 2 the start (grace) */
+    uint64_t ticks[5];           /* --stats: time fast for input, fast for load, slow, in the pointer class, fast for the start */
     uint64_t switches;
     /* Only foreground guest work counts as load: the kicker samples the QoS of the guest thread each running CPU
        has (hv_proc_sample_all), and busy is scaled by the smoothed share of samples at fg_qos or above. */
@@ -613,6 +615,7 @@ extern int hv_qos_base;
 uint64_t mach_absolute_time(void);
 void hv_qos_input(HvMachine *m);
 void hv_qos_pointer(HvMachine *m); /* a pointer move: hv_qos_input unless HV_EFFICIENCY_POINTER */
+void hv_qos_restored(HvMachine *m); /* before the CPUs start: the machine was restored from a file (its own start) */
 void hv_qos_follow(HvCpu *cpu, uint64_t now);
 static inline void hv_qos_check(HvCpu *cpu) {
     HvMachine *m = cpu->m;

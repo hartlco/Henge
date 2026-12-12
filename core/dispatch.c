@@ -1244,13 +1244,13 @@ static void print_stats(HvCpu *cpu) {
         }
         if (m->qos.on) {
             HvQos *q = &m->qos;
-            static uint64_t last_t[4], last_sw;
-            double t[4], all = 0;
-            for (int k = 0; k < 4; k++) all += t[k] = (double)(q->ticks[k] - last_t[k]), last_t[k] = q->ticks[k];
+            static uint64_t last_t[5], last_sw;
+            double t[5], all = 0;
+            for (int k = 0; k < 5; k++) all += t[k] = (double)(q->ticks[k] - last_t[k]), last_t[k] = q->ticks[k];
             if (all <= 0) all = 1;
             if (q->pointer_class) fprintf(stderr, "  pointer class: %.0f%% of the time\n", 100 * t[3] / all);
-            fprintf(stderr, "  efficiency cores: wanted %.0f%% of the time, fast for input %.0f%%, for load %.0f%%; busy CPU threads %.2f, in foreground work %.2f, busiest foreground thread %.0f%% of a CPU%s; switches %llu, thread moves %.0f/s\n",
-                    100 * t[2] / all, 100 * t[0] / all, 100 * t[1] / all, q->busy, q->busy_fg, q->top_pm / 10.0, q->held ? " (holding fast)" : "",
+            fprintf(stderr, "  efficiency cores: wanted %.0f%% of the time, fast for input %.0f%%, for load %.0f%%, for the start %.0f%%; busy CPU threads %.2f, in foreground work %.2f, busiest foreground thread %.0f%% of a CPU%s; switches %llu, thread moves %.0f/s\n",
+                    100 * t[2] / all, 100 * t[0] / all, 100 * t[1] / all, 100 * t[4] / all, q->busy, q->busy_fg, q->top_pm / 10.0, q->held ? " (holding fast)" : "",
                     (unsigned long long)(q->switches - last_sw), RATE(qos_moves));
             last_sw = q->switches;
         }
