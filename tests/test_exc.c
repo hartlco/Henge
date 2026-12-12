@@ -1,4 +1,5 @@
 #include "harness.h"
+#include "exception.h"
 #include "translate.h"
 
 #include <mach/mach_time.h>
@@ -210,6 +211,13 @@ int main(void) {
     if (!run(&sp, &c, 0)) {
         check("suspend", "halt reason", c.halted, HV_HALT_SLEEP);
         check("suspend", "wake entry", c.sleep_entry, 0x12345678);
+        /* The host requested a save as CPU 0 entered the suspend HVC. Only a wake-vector restart is safe. */
+        c.halted = HV_HALT_SAVE;
+        c.x[0] = 0xc400000e;
+        c.x[1] = 0x12340000;
+        hv_exception_insn(&c, 0xd4000002, c.pc);
+        check("suspend", "sleep wins over concurrent save", c.halted, HV_HALT_SLEEP);
+        check("suspend", "wake entry retained", c.sleep_entry, 0x12340000);
     }
 
     /* Self-modifying code runs from a writable copy. */

@@ -74,20 +74,18 @@ enum InstantResume {
 
     /// Henge stopped being active (the app switcher, a call, Control Center, going home): stop the Mac where it is
     /// while the GPU is still Henge's, so what only the GPU holds goes back into the Mac's memory.
-    static func pause() {
-        guard enabled, henge_vm_state() == 1 else { return }
-        queue.async {
-            var buffer = [CChar](repeating: 0, count: 256)
-            if henge_vm_pause(&buffer, buffer.count) != 0 { HengeLog.log("resume", "not paused: \(String(cString: buffer))") }
-        }
+    static func pause(autoSleep: Bool = false) {
+        guard enabled || autoSleep else { return }
+        pauseForBackground {}
     }
 
     /// The Mac worked on in the background (BackgroundWork) and is done, or iPadOS ends that: stop it where it is while
     /// the GPU is still lent, whether or not Instant Resume is on, so no GPU work of the Mac's meets a refusal. `done`
     /// runs on the main thread once it is paused (or could not be).
     static func pauseForBackground(done: @escaping () -> Void) {
+        let generation = henge_vm_generation()
         queue.async {
-            if henge_vm_state() == 1 {
+            if generation == henge_vm_generation(), henge_vm_state() == 1, henge_vm_sleeping() == 0 {
                 var buffer = [CChar](repeating: 0, count: 256)
                 if henge_vm_pause(&buffer, buffer.count) != 0 { HengeLog.log("resume", "not paused: \(String(cString: buffer))") }
             }
@@ -96,15 +94,17 @@ enum InstantResume {
     }
 
     /// Henge is in the background: write the paused Mac out, in case iOS closes Henge. It stays paused.
-    static func suspend(_ mac: VirtualMac, ramMB: UInt64, cpus: Int, sound: Bool) {
-        guard enabled, henge_vm_state() == 1 || henge_vm_state() == 4 else { return }
+    static func suspend(_ mac: VirtualMac, ramMB: UInt64, cpus: Int, sound: Bool, autoSleep: Bool = false) {
+        guard enabled || autoSleep, henge_vm_sleeping() == 0, henge_vm_state() == 1 || henge_vm_state() == 4 else { return }
+        let generation = henge_vm_generation()
         let path = file(for: mac).path, id = ident(for: mac, ramMB: ramMB, cpus: cpus, sound: sound)
         let time = BackgroundTime("Henge save")
         queue.async {
             let t0 = Date()
             var buffer = [CChar](repeating: 0, count: 256)
             /* Paused already, unless Henge went straight to the background; nothing to save if Pause closed it meanwhile. */
-            guard henge_vm_state() == 1 || henge_vm_state() == 4 else { return time.end() }
+            guard generation == henge_vm_generation(), henge_vm_sleeping() == 0,
+                  henge_vm_state() == 1 || henge_vm_state() == 4 else { return time.end() }
             var rc = henge_vm_state() == 4 ? 0 : henge_vm_pause(&buffer, buffer.count)
             if rc == 0 { rc = henge_vm_save(path, id, &buffer, buffer.count) }
             let took = String(format: "%.1f", Date().timeIntervalSince(t0))
@@ -129,9 +129,11 @@ enum InstantResume {
             var buffer = [CChar](repeating: 0, count: 256)
             let before = henge_vm_state()
             var reason: String? = "The Mac is not running."
-            if before == 1 || before == 4 {
+            if henge_vm_sleeping() != 0 {
+                reason = "The Mac is asleep"
+            } else if before == 1 || before == 4 {
                 /* Saved afresh even if Instant Resume saved it in the background: this is the Mac as it is now. */
-                var rc = henge_vm_pause(&buffer, buffer.count)
+                var rc = before == 4 ? 0 : henge_vm_pause(&buffer, buffer.count)
                 if rc == 0 { rc = henge_vm_save(path, id, &buffer, buffer.count) }
                 reason = rc == 0 ? nil : String(cString: buffer)
             }

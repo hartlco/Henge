@@ -72,6 +72,20 @@ enum Sharing {
     /// to end (the helper acts on each value once).
     @MainActor static var shutDownRequest: String?
 
+    @MainActor private static var sleepCheck: UInt64?
+
+    @MainActor static func checkSleep(allowSleep: Bool) {
+        let ticket = UInt64.random(in: 1...UInt64.max)
+        henge_share_sleep_check(ticket, allowSleep ? 1 : 0)
+        sleepCheck = ticket
+    }
+
+    @MainActor static func cancelSleepCheck() {
+        guard sleepCheck != nil else { return }
+        henge_share_cancel_sleep()
+        sleepCheck = nil
+    }
+
     /// Henge Helper can shut macOS down: it runs, and is this Henge's own version (an older one updates itself first).
     @MainActor static var helperCanShutDown: Bool {
         guard let running = helperVersion else { return false }
@@ -196,6 +210,7 @@ enum Sharing {
         status["controls"] = controlsHidden ? "hidden" : "shown"
         status["autoHide"] = UserDefaults.standard.bool(forKey: autoHideKey)
         if let shutDownRequest { status["shutDown"] = shutDownRequest }
+        if let sleepCheck { status["sleepCheck"] = sleepCheck }
         guard let data = try? JSONSerialization.data(withJSONObject: status, options: [.sortedKeys]) else { return "{}" }
         return String(decoding: data, as: UTF8.self)
     }

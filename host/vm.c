@@ -543,8 +543,16 @@ static void stop_kicker(void) {
     wake_kicker();
 }
 
+static void wake_display(void);
+static int wake_display_on_start; /* set while all CPUs and the previous kicker are stopped */
+
 static void *kicker_thread(void *unused) {
     (void)unused;
+    /* A user wake can land before macOS powers its USB keyboard back on. Retry the display
+       wake for a few seconds, never the user's key or click. An RTC wake stays dark. */
+    uint64_t start = wake_display_on_start ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+    wake_display_on_start = 0;
+    uint64_t next = NSEC_PER_SEC;
     while (!atomic_load(&kicker_stopped)) {
         if (!any_cpu_active()) {
             pthread_mutex_lock(&kicker_mu);
@@ -557,6 +565,14 @@ static void *kicker_thread(void *unused) {
             if (atomic_load(&kicker_stopped)) break;
         }
         usleep(1000);
+        if (start) {
+            uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
+            if (elapsed > 10 * NSEC_PER_SEC || !hv_vm_display_off()) start = 0;
+            else if (elapsed >= next) {
+                wake_display();
+                next = elapsed + NSEC_PER_SEC;
+            }
+        }
         if (any_cpu_active()) {
             hv_machine_kick_all(&m);
             static unsigned kicks;
@@ -758,12 +774,10 @@ static void start_sleep_monitor(void) {
         fprintf(stderr, "hengevm: sleep: PL031 MR %u (now %u); AVP RTC alarm %#llx control %#llx ints %#llx\n",
                 board.rtc->mr, (uint32_t)(time(NULL) + board.rtc->offset), (unsigned long long)board.avp_rtc[7],
                 (unsigned long long)board.avp_rtc[3], (unsigned long long)board.avp_rtc[4]);
-    atomic_store(&sleeping, 1);
     fprintf(stderr, "hengevm: asleep: the CPUs are stopped and the devices are held; waiting for a wake source\n");
     if (pthread_create(&t, NULL, sleep_monitor, NULL) == 0) pthread_detach(t);
     else {
         fprintf(stderr, "hengevm: sleep: cannot start the wake thread\n");
-        atomic_store(&sleeping, 0);
         hv_vm_continue();
     }
 }
@@ -792,6 +806,8 @@ int hv_vm_finish_pause(void) {
     if (!idle) fprintf(stderr, "hengevm: pause: disk or shared folder requests still in flight; it cannot be saved like this\n");
     pause_clean = idle;
     hv_vm_flush_disks();
+    /* A host save can already be waiting on pause_cv. Publish guest sleep before waking that waiter. */
+    if (atomic_load(&cpus[0].halted) == HV_HALT_SLEEP) atomic_store(&sleeping, 1);
     set_pause_state(2);
     return 0;
 }
@@ -818,6 +834,10 @@ int64_t hv_vm_paused_wall_ns(void) { return paused_wall_ns; }
 
 int hv_vm_pause(void) {
     pthread_mutex_lock(&pause_mu);
+    if (atomic_load(&sleeping)) {
+        pthread_mutex_unlock(&pause_mu);
+        return -1;
+    }
     if (pause_state == 2) {
         pthread_mutex_unlock(&pause_mu);
         return 0;
@@ -832,7 +852,7 @@ int hv_vm_pause(void) {
     hv_machine_halt(&m, HV_HALT_SAVE);
     pthread_mutex_lock(&pause_mu);
     while (pause_state == 1) pthread_cond_wait(&pause_cv, &pause_mu);
-    int r = pause_state == 2 ? 0 : -1;
+    int r = pause_state == 2 && !atomic_load(&sleeping) ? 0 : -1;
     pthread_mutex_unlock(&pause_mu);
     return r;
 }
@@ -881,10 +901,14 @@ int hv_vm_continue(void) {
         hv_audio_attach(board.snd);
         hv_virtio_snd_resume(board.snd);
     }
-    atomic_store(&sleeping, 0);
-    atomic_store(&wake_requested, 0);
+    int user_wake = atomic_exchange(&wake_requested, 0);
+    if (was_sleeping) {
+        wake_display_on_start = user_wake;
+        atomic_store(&nudge_after_start, user_wake);
+    }
     atomic_store(&input_stopping, 0);
     set_pause_state(0);
+    atomic_store(&sleeping, 0);
     int r = hv_vm_start(cpu0_ours, exit_cb);
     sleep_finish(r == 0 ? 1 : -1);
     return r;

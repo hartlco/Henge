@@ -63,7 +63,10 @@ struct SessionView: View {
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
     @State private var macDisplayOff = false // the Mac turned its display off: black here, as a sleeping display is
     @State private var guestAsleep = false /* the guest suspended itself: black, and let the screen lock */
-    @AppStorage("henge.guestSleep") private var guestSleep = true /* release the idle timer while the guest sleeps */
+    @AppStorage("henge.guestSleep") private var guestSleep = true
+    @AppStorage(GuestSleep.batteryKey) private var batteryMinutes = GuestSleep.defaultMinutes
+    @AppStorage(GuestSleep.pluggedKey) private var pluggedMinutes = 0
+    @State private var autoSleep = GuestSleep()
     @Environment(\.scenePhase) private var scenePhase
 
 
@@ -161,6 +164,16 @@ struct SessionView: View {
                     }
                 }
                 if shutDownAsked != nil && state == 1 && !pausing { shutDownBanner(full, insets) }
+                if let sleepMessage, state == 1 && !pausing && shutDownAsked == nil && !showRevealHint {
+                    Label(sleepMessage, systemImage: "moon.zzz")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 18).padding(.vertical, 12)
+                        .deskGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        .frame(maxWidth: min(full.width - 40, 480))
+                        .position(x: full.width / 2, y: insets.top + 52)
+                        .allowsHitTesting(false)
+                }
                 if state == 2 && !pausing {
                     StoppedMacView(outcome: henge_vm_exit_outcome(), reason: String(cString: henge_vm_exit_reason()),
                                    start: { bootAttempt += 1 }, close: close)
@@ -241,8 +254,12 @@ struct SessionView: View {
             zoomFollowing = on ? Task { await followPointer() } : nil
         }
         .onChange(of: pointerNeeded) { PointerLock.set(!$0) }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.batteryStateDidChangeNotification)) { _ in
+            if state == 1 && UIApplication.shared.applicationState == .active { resetAutoSleep() }
+        }
         .onChange(of: scenePhase) { phase in
             guard phase != .active else {
+                if state == 1 || state == 4 { resetAutoSleep() }
                 display.refresh()
                 BackgroundWork.shared.cameBack() /* it worked on in the background: it runs on here */
                 if !pauseWanted && !pausing { InstantResume.cameBack(mac) } /* Pause Mac: it is saved and closed instead */
@@ -257,19 +274,23 @@ struct SessionView: View {
                 }
                 return
             }
+            // Preserve the decision through inactive → background, including an early Auto-Lock.
+            Sharing.cancelSleepCheck()
             HardwareKeys.releaseAll()
             HardwareMouse.shared.releaseButtons()
             VolumeClicks.shared.releaseButtons()
-            if phase == .inactive && !pausing {
+            guard !pausing, !pauseWanted, henge_vm_sleeping() == 0 else { return }
+            let save = autoSleep.saveOnExit
+            if phase == .inactive {
                 /* A busy Mac (an export) works on in the background, and is paused and saved once done; else as before. */
                 let (mac, ram, cpus, sound) = (mac, bootRAM, bootCPUs, bootSound)
-                let working = ram > 0 && BackgroundWork.shared.begin(macName: mac.name) {
-                    InstantResume.suspend(mac, ramMB: ram, cpus: cpus, sound: sound)
+                let working = !autoSleep.allowLock && ram > 0 && BackgroundWork.shared.begin(macName: mac.name) {
+                    InstantResume.suspend(mac, ramMB: ram, cpus: cpus, sound: sound, autoSleep: save)
                 }
-                if !working { InstantResume.pause() }
+                if !working { InstantResume.pause(autoSleep: save) }
             }
-            if phase == .background && bootRAM > 0 && !pausing && !BackgroundWork.shared.active {
-                InstantResume.suspend(mac, ramMB: bootRAM, cpus: bootCPUs, sound: bootSound)
+            if phase == .background && bootRAM > 0 && !BackgroundWork.shared.active {
+                InstantResume.suspend(mac, ramMB: bootRAM, cpus: bootCPUs, sound: bootSound, autoSleep: save)
             }
         }
         .onChange(of: showDetails) { showing in
@@ -279,12 +300,14 @@ struct SessionView: View {
             if showing { HardwareKeys.releaseAll(); StickyKeys.shared.releaseAll() }
         }
         .onAppear {
-            UIApplication.shared.isIdleTimerDisabled = guestSleep ? !guestAsleep : true
+            UIDevice.current.isBatteryMonitoringEnabled = true
+            resetAutoSleep()
             BackgroundWork.shared.startSampling()
             HardwareMouse.shared.start()
             VolumeClicks.shared.start()
         }
         .onDisappear {
+            Sharing.cancelSleepCheck()
             UIApplication.shared.isIdleTimerDisabled = false
             BackgroundWork.shared.stopSampling()
             Sharing.shutDownRequest = nil
@@ -302,6 +325,58 @@ struct SessionView: View {
 
     /// When there is something of the app's to point at, iPadOS gets its own pointer back.
     private var pointerNeeded: Bool { state == 2 || showDetails || confirmStop || error != nil || pausing || pauseError != nil }
+
+    private var sleepMessage: String? {
+        switch autoSleep.blocker {
+        case .system: return "The Mac is busy. An app is keeping it awake."
+        case .display: return "The Mac is busy. An app is keeping the display on."
+        case .unknown: return "Auto-sleep is waiting for Henge Helper. Check its status in Details."
+        default: return nil
+        }
+    }
+
+    private func resetAutoSleep() {
+        Sharing.cancelSleepCheck()
+        autoSleep = GuestSleep()
+        updateIdleTimer()
+    }
+
+    private func updateIdleTimer() {
+        let keepAwake = !autoSleep.allowLock && !(guestAsleep && (guestSleep || pluggedMinutes > 0))
+        if UIApplication.shared.isIdleTimerDisabled != keepAwake { UIApplication.shared.isIdleTimerDisabled = keepAwake }
+    }
+
+    /// Runs on the session's existing one-second tick. A sleeping guest owns its own wake path.
+    private func updateAutoSleep() {
+        guard UIApplication.shared.applicationState == .active else { return }
+        guard !pointerNeeded, !pauseWanted, shutDownAsked == nil, !BackgroundWork.shared.active else {
+            resetAutoSleep()
+            return
+        }
+        let power: GuestSleep.Power
+        switch UIDevice.current.batteryState {
+        case .unplugged: power = .battery
+        case .charging, .full: power = .plugged
+        default: power = .unknown
+        }
+        let before = autoSleep.blocker, allowed = autoSleep.allowLock
+        let answer = autoSleep.checking ? GuestSleep.Answer(rawValue: henge_share_sleep_answer()) ?? .unknown : .waiting
+        let action = autoSleep.update(now: ProcessInfo.processInfo.systemUptime, input: henge_vm_input_serial(), power: power,
+                                      batteryMinutes: guestSleep ? batteryMinutes : 0, pluggedMinutes: pluggedMinutes, answer: answer)
+        if !autoSleep.checking { Sharing.cancelSleepCheck() }
+        if before != autoSleep.blocker, let sleepMessage { HengeLog.log("sleep", sleepMessage) }
+        if !allowed && autoSleep.allowLock { HengeLog.log("sleep", "no assertion, allowing Auto-Lock for macOS sleep") }
+        updateIdleTimer()
+        switch action {
+        case .askToSleep, .checkBeforeSave:
+            HengeLog.log("sleep", action == .askToSleep ? "idle on \(power), checking before sleep" : "still awake, checking before Pause")
+            Sharing.checkSleep(allowSleep: action == .askToSleep)
+        case .save:
+            HengeLog.log("sleep", "still awake without an assertion, pausing and saving")
+            pauseTapped()
+        case .none: break
+        }
+    }
 
     // MARK: Layout
 
@@ -441,6 +516,7 @@ struct SessionView: View {
     /// The system's paste button: iOS asks no permission for it, as it would if the app read the clipboard itself.
     private var pasteTool: some View {
         PasteButton(payloadType: String.self) { texts in
+            resetAutoSleep()
             if let text = texts.first { Sharing.paste(text) }
         }
         .labelStyle(.iconOnly)
@@ -459,7 +535,7 @@ struct SessionView: View {
     }
 
     private func tool(_ symbol: String, _ label: String, tint: Color = Desk.text, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button(action: { resetAutoSleep(); action() }) {
             Image(systemName: symbol)
                 .font(.system(size: 19, weight: .medium))
                 .foregroundStyle(tint)
@@ -630,6 +706,13 @@ struct SessionView: View {
                 }
                 Section("Henge Helper") {
                     LabeledContent("Menu bar helper", value: helperVersion != nil ? "On" : helperRunning ? "Clipboard only" : "Not set up")
+                    if let helperVersion {
+                        LabeledContent("Version", value: helperVersion)
+                        if helperVersion != Sharing.bundledHelperVersion {
+                            Text("The helper updates automatically. Auto-sleep needs the new version.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
                     if helperVersion == nil {
                         Button(helperRunning ? "Type the Update Command" : "Type the Set Up Command") {
                             typeDetailsCommand(Sharing.setUpCommand)
@@ -722,7 +805,8 @@ struct SessionView: View {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
         guard !Task.isCancelled else { return }
-        UIApplication.shared.isIdleTimerDisabled = guestSleep ? !guestAsleep : true
+        guestAsleep = false
+        resetAutoSleep()
         HardwareMouse.shared.start()
         let ram = GuestMemory.prepare(mac)
         HengeLog.log("session", "available memory \(henge_available_memory() >> 20) MB")
@@ -812,9 +896,16 @@ struct SessionView: View {
             let asleep = henge_vm_sleeping() != 0
             if asleep != guestAsleep {
                 guestAsleep = asleep
-                UIApplication.shared.isIdleTimerDisabled = guestSleep ? !asleep : true
+                resetAutoSleep()
                 HengeLog.log("session", asleep ? "macOS is asleep: the CPUs are stopped" : "macOS woke up")
+                if let percent = Battery.percent { HengeLog.log("sleep", "battery \(percent)%") }
             }
+            if state == 1 && asleep {
+                // Leave the quiesced display and devices alone, including the periodic Home preview.
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                continue
+            }
+            if state == 1 { updateAutoSleep() }
             if state == 3 || state == 4 { /* starting, stopping, or paused while Henge is in the background */
                 try? await Task.sleep(nanoseconds: 100_000_000)
                 continue
@@ -832,6 +923,7 @@ struct SessionView: View {
             }
             if state == 2 && pausing { break } /* paused and released: the session closes */
             if state == 2 {
+                Sharing.cancelSleepCheck()
                 QuickActions.clear()
                 typing = false
                 showDetails = false
@@ -909,7 +1001,8 @@ struct SessionView: View {
     private func pauseTapped() {
         pauseWanted = false
         let now = henge_vm_state()
-        guard (now == 1 || now == 4) && bootRAM > 0 && !pausing else { return }
+        guard (now == 1 || now == 4) && bootRAM > 0 && !pausing && henge_vm_sleeping() == 0 else { return }
+        resetAutoSleep()
         pausing = true
         typing = false
         showDetails = false
@@ -972,6 +1065,7 @@ struct SessionView: View {
     /// power button is pressed, and macOS 15 asks on the Mac (Shut Down is its default button). Apps can still ask to
     /// save, or stop it; Turn Off Now is the old way, at once.
     private func shutDown() {
+        resetAutoSleep()
         confirmStop = false
         guard state == 1 else { return finish() }
         MacPreview.saveNow(for: mac) /* the Mac as it was, before macOS closes its windows */

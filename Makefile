@@ -13,7 +13,8 @@ METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -frame
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_csr $(B)/test_shutdown $(B)/test_net_wait $(B)/test_share \
-        $(B)/test_pvg_hash $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm
+        $(B)/test_pvg_hash $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm \
+        $(B)/test_guest_sleep $(B)/test_guest_assertions
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -62,12 +63,12 @@ $(B)/henge-agent.gz: $(B)/henge-agent
 
 # Henge Helper, the menu bar app inside macOS (tools/henge-helper.m), as share.c serves it: Henge Helper.app in a
 # .tar.gz, ad hoc signed. Its version is a hash of its sources, so any change reaches each Mac (it updates itself).
-HELPER_SRC = tools/henge-helper.m tools/henge-helper-Info.plist tools/guest-quiet-mac.sh
+HELPER_SRC = tools/henge-helper.m tools/guest-sleep.h tools/henge-helper-Info.plist tools/guest-quiet-mac.sh
 HELPER_VERSION = 1.$(shell cat $(HELPER_SRC) | shasum | cut -c1-8)
 $(B)/henge-helper.tar.gz: $(HELPER_SRC)
 	@rm -rf $(B)/helper && mkdir -p "$(B)/helper/Henge Helper.app/Contents/MacOS" "$(B)/helper/Henge Helper.app/Contents/Resources"
 	env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=13.0 -fobjc-arc -Wall -Wextra -O2 \
-		-DHENGE_HELPER_VERSION='"$(HELPER_VERSION)"' -framework AppKit tools/henge-helper.m -o "$(B)/helper/Henge Helper.app/Contents/MacOS/Henge Helper"
+		-DHENGE_HELPER_VERSION='"$(HELPER_VERSION)"' -framework AppKit -framework IOKit tools/henge-helper.m -o "$(B)/helper/Henge Helper.app/Contents/MacOS/Henge Helper"
 	sed 's/@VERSION@/$(HELPER_VERSION)/g' tools/henge-helper-Info.plist > "$(B)/helper/Henge Helper.app/Contents/Info.plist"
 	cp tools/guest-quiet-mac.sh "$(B)/helper/Henge Helper.app/Contents/Resources/quiet-mac.sh"
 	codesign -f -s - "$(B)/helper/Henge Helper.app"
@@ -119,6 +120,12 @@ $(B)/test_net_wait: tests/test_net_wait.c $(B)/net_wait.o
 
 $(B)/test_share: tests/test_share.c $(B)/share.o
 	$(CC) $(CFLAGS) $^ -o $@
+
+$(B)/test_guest_sleep: ios/Henge/GuestSleep.swift tests/test_guest_sleep.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
+
+$(B)/test_guest_assertions: tests/test_guest_assertions.m tools/guest-sleep.h | $(B)
+	$(CC) -fobjc-arc -framework Foundation -framework IOKit $< -o $@
 
 $(B)/test_vm_lifecycle: tests/test_vm_lifecycle.c ios/Henge/Native/henge-vm.c $(ENGINE) $(DEV) $(B)/vm.o $(B)/dt_fixup.o $(B)/snapshot.o $(B)/audio_mac.o $(B)/net_slirp.o $(B)/net_wait.o $(B)/dns_proxy.o $(B)/share.o $(B)/usb_host.o
 	$(CC) $(CFLAGS) -Iios/Henge/Native $^ $(SLIRP_LIBS) $(METAL_LIBS) -framework AudioToolbox -lcompression -o $@

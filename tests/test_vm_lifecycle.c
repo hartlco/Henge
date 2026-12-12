@@ -179,6 +179,37 @@ int main(void) {
         henge_vm_set_account_compat(0);
         henge_vm_set_identity(NULL, NULL, NULL);
     }
+    /* A real SYSTEM_SUSPEND, then input wakes the same machine at the spin loop. */
+    {
+        uint32_t suspend[] = {0x10000081, 0xd28001c0, 0xf2b08000, 0xd4000002, 0x14000000}; /* adr x1, .+16; PSCI; b . */
+        write_file(rom, suspend, sizeof suspend);
+        check("sleep boot", henge_vm_boot(rom, disk, aux, 1, 0, 64, 2, error, sizeof error) == 0);
+        uint64_t generation = henge_vm_generation();
+        for (int n = 0; n < 3000 && !henge_vm_sleeping(); n++) usleep(1000);
+        check("guest asleep", henge_vm_sleeping() && henge_vm_state() == 1);
+        check("cannot pause sleeping CPUs", hv_vm_pause() != 0 && henge_vm_pause(error, sizeof error) != 0);
+        char snap[300];
+        snprintf(snap, sizeof snap, "%s/sleep.hsnap", dir);
+        check("no file for a sleeping Mac", henge_vm_suspend(snap, "test", error, sizeof error) != 0 && access(snap, F_OK) != 0);
+        uint64_t serial = henge_vm_input_serial();
+        henge_vm_key_hid(4, 1);
+        for (int n = 0; n < 3000 && henge_vm_sleeping(); n++) usleep(1000);
+        check("key woke same guest", !henge_vm_sleeping() && henge_vm_state() == 1 && henge_vm_generation() == generation);
+        henge_vm_key_hid(4, 0);
+        henge_vm_key(30, 1);
+        henge_vm_key(30, 0);
+        henge_vm_mouse_move(1, 0);
+        henge_vm_mouse_scroll(0, 1);
+        henge_vm_pointer_at(0.5, 0.5);
+        henge_vm_touch(1, 0, 50, 50, 1);
+        henge_vm_touch(1, 2, 0, 0, 2);
+        check("all input counts", henge_vm_input_serial() == serial + 9);
+        usleep(300000); /* the engine's own nudge after resume */
+        check("resume nudge is not user input", henge_vm_input_serial() == serial + 9);
+        henge_vm_stop();
+        for (int n = 0; n < 3000 && henge_vm_state() != 2; n++) usleep(1000);
+        check("woken Mac stops", henge_vm_state() == 2);
+    }
     /* Instant resume: a counter in RAM goes on from where it was saved, in this machine and in a new one. */
     {
         char snap[300];

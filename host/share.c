@@ -19,6 +19,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <removefile.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,6 +61,9 @@ static char helper_seen_version[32];
 static char *status_json; /* the device's status for the helper's menu */
 static unsigned long status_seq;
 static unsigned requests; /* from the helper: HV_SHARE_PAUSE */
+static _Atomic uint64_t sleep_ticket;
+static int sleep_allowed, sleep_answer;
+static uint64_t sleep_deadline;
 
 /* The next item at *at, or 0 at the end; -1 if the list is malformed. */
 static int clip_next(const char *items, size_t n, size_t *at, const char **type, const char **data, size_t *len) {
@@ -213,6 +217,27 @@ unsigned hv_share_take_requests(void) {
     requests = 0;
     pthread_mutex_unlock(&clip_mu);
     return r;
+}
+
+void hv_share_sleep_check(uint64_t ticket, int allow_sleep) {
+    pthread_mutex_lock(&clip_mu);
+    sleep_answer = HV_SLEEP_WAITING;
+    sleep_allowed = allow_sleep;
+    sleep_deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 10ull * 1000000000;
+    atomic_store(&sleep_ticket, ticket);
+    pthread_mutex_unlock(&clip_mu);
+}
+
+void hv_share_cancel_sleep(void) {
+    // Called even for each pointer move. Never wait for the clipboard lock on the input path.
+    if (atomic_load(&sleep_ticket)) atomic_store(&sleep_ticket, 0);
+}
+
+int hv_share_sleep_answer(void) {
+    pthread_mutex_lock(&clip_mu);
+    int answer = sleep_answer;
+    pthread_mutex_unlock(&clip_mu);
+    return answer;
 }
 
 void hv_share_set_helper(const char *path, const char *version) {
@@ -976,6 +1001,26 @@ static int request_post(Conn *c, Request *r, unsigned what) {
     return respond_empty(c, r, 204, "No Content");
 }
 
+/* A delayed status poll (or a restored helper) must never put a newly active Mac to sleep. */
+static int sleep_post(Conn *c, Request *r) {
+    if (body_discard(c, r) != 0) return -1;
+    uint64_t ticket;
+    char result[16], extra;
+    if (!r->helper[0] || sscanf(r->query, "id=%llu&result=%15[a-z]%c", &ticket, result, &extra) != 2 || !ticket)
+        return respond_empty(c, r, 400, "Bad Request");
+    int answer = !strcmp(result, "clear") ? HV_SLEEP_CLEAR : !strcmp(result, "system") ? HV_SLEEP_SYSTEM
+               : !strcmp(result, "display") ? HV_SLEEP_DISPLAY : !strcmp(result, "unknown") ? HV_SLEEP_UNKNOWN : 0;
+    if (!answer) return respond_empty(c, r, 400, "Bad Request");
+    pthread_mutex_lock(&clip_mu);
+    int valid = clock_gettime_nsec_np(CLOCK_MONOTONIC) < sleep_deadline &&
+                atomic_compare_exchange_strong(&sleep_ticket, &ticket, 0);
+    if (valid) sleep_answer = answer;
+    int sleep = valid && sleep_allowed && answer == HV_SLEEP_CLEAR;
+    pthread_mutex_unlock(&clip_mu);
+    if (!valid) return respond_empty(c, r, 409, "Conflict");
+    return sleep ? respond_empty(c, r, 200, "OK") : respond_empty(c, r, 204, "No Content");
+}
+
 static int serve_henge(Conn *c, Request *r) {
     const char *what = r->path + strlen("/.henge/");
     if (!strcmp(what, "install") && !strcmp(r->method, "GET")) {
@@ -995,6 +1040,7 @@ static int serve_henge(Conn *c, Request *r) {
         return respond(c, r, 200, "OK", "Content-Type: text/plain\r\n", helper_version, strlen(helper_version));
     }
     if (!strcmp(what, "status") && !strcmp(r->method, "GET")) return status_get(c, r);
+    if (!strcmp(what, "sleep") && !strcmp(r->method, "POST")) return sleep_post(c, r);
     if (!strcmp(what, "pause") && (!strcmp(r->method, "POST") || !strcmp(r->method, "PUT"))) return request_post(c, r, HV_SHARE_PAUSE);
     if (!strcmp(what, "controls") && (!strcmp(r->method, "POST") || !strcmp(r->method, "PUT"))) { /* ?do=show|hide|autohide-on|autohide-off */
         const char *d = strstr(r->query, "do=");

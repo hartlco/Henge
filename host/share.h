@@ -2,6 +2,7 @@
 #define HENGEVM_SHARE_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 /* What the Mac and the device share: a folder and the clipboard (see share.c). The guest reaches this
    at HV_SHARE_ADDR, port 80, which the network hands to the Unix socket. Returns 0, or -1 if the socket
@@ -29,6 +30,12 @@ long hv_share_helper_seen(char *version, size_t n);
 
 /* The device's status for the helper's menu: a JSON object, sent to it when it changes. */
 void hv_share_set_status(const char *json);
+/* "sleepCheck" in the status JSON: one answer per nonzero ticket. Only the initial check
+   can tell the helper to request sleep. Input withdraws that permission immediately. */
+void hv_share_sleep_check(uint64_t ticket, int allow_sleep);
+void hv_share_cancel_sleep(void);
+enum { HV_SLEEP_WAITING, HV_SLEEP_CLEAR, HV_SLEEP_SYSTEM, HV_SLEEP_DISPLAY, HV_SLEEP_UNKNOWN };
+int hv_share_sleep_answer(void);
 /* What the helper asked for since the last call (bits), once: pause the Mac; show or hide Henge's controls on the
    device; hide them by themselves whenever the helper runs, or not. */
 #define HV_SHARE_PAUSE 1u

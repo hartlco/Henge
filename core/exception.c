@@ -1,6 +1,7 @@
 #include "exception.h"
 
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -162,6 +163,10 @@ static uint64_t psci(HvCpu *cpu, uint64_t fn) {
         if (cpu->m->log) fprintf(stderr, "hengevm: guest requested sleep on cpu %u (wake entry %#llx)\n", cpu->index,
                                  (unsigned long long)cpu->sleep_entry);
         hv_machine_halt(cpu->m, HV_HALT_SLEEP);
+        /* A host pause can have set SAVE while this HVC was executing. CPU 0 must still restart at
+           the wake vector: saving the instruction after the HVC would resume in XNU's infinite loop. */
+        int saving = HV_HALT_SAVE;
+        atomic_compare_exchange_strong(&cpu->halted, &saving, HV_HALT_SLEEP);
         return 0;
     case 0x84000002:                                         /* CPU_OFF: until another CPU_ON */
         cpu->off = 1;

@@ -65,7 +65,7 @@ import UIKit
     }
 
     private static func reading() -> Reading? {
-        guard henge_vm_state() == 1 else { return nil }
+        guard henge_vm_state() == 1, henge_vm_sleeping() == 0 else { return nil }
         let cpus = Int(henge_vm_cpus_on())
         guard cpus > 0 else { return nil }
         return Reading(time: DispatchTime.now().uptimeNanoseconds, idle: henge_vm_idle_ns(), cpus: cpus)
@@ -83,7 +83,7 @@ import UIKit
     /// Henge stops being active. If the Mac is busy and iPadOS lends the GPU in the background, the Mac works on and
     /// this returns true; `paused` runs once it is paused in the background (to save it). False: pause it as before.
     func begin(macName: String, paused: @escaping () -> Void) -> Bool {
-        if active { return !ending }
+        if active { return true } // even while ending, this task still owns the pause
         guard let now = Self.reading() else { return false }
         let tenAgo = readings.last(where: { now.time - $0.time >= 8_000_000_000 }) ?? readings.first
         guard let then = tenAgo, let busy = Self.busy(then, now) else { return false }

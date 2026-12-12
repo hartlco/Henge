@@ -46,6 +46,7 @@ int henge_vm_state(void);
 /* 1 while the guest itself is suspended (PSCI SYSTEM_SUSPEND): its CPUs are stopped and no work runs until input,
    the RTC alarm or the safety timeout wakes it. The screen can be black and the idle timer released. */
 int henge_vm_sleeping(void);
+uint64_t henge_vm_input_serial(void); /* advances on keys, pointer, touch and scroll input */
 /* A new generation starts with each successful boot, even in the same view. */
 uint64_t henge_vm_generation(void);
 int henge_vm_can_start(void);
@@ -102,6 +103,9 @@ int henge_vm_share_folder(const char *name, const char *path);
 void henge_vm_unshare_folder(const char *name);
 long henge_share_helper_seen(char *version, size_t n);
 void henge_share_set_status(const char *json);
+void henge_share_sleep_check(uint64_t ticket, int allow_sleep);
+void henge_share_cancel_sleep(void);
+int henge_share_sleep_answer(void); /* host/share.h: waiting, clear, system, display, unknown */
 unsigned henge_share_take_requests(void);
 void henge_share_set_clipboard_items(const void *items, size_t n);
 void *henge_share_take_clipboard_items(size_t *n);

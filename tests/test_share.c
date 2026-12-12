@@ -60,6 +60,12 @@ static int http(const char *method, const char *path, const char *headers, const
     return status;
 }
 
+static int sleep_reply(const char *query) {
+    char path[128];
+    snprintf(path, sizeof path, "/.henge/sleep?%s", query);
+    return http("POST", path, "X-Henge-Helper: 1.test\r\n", NULL, 0, NULL, 0, NULL, NULL);
+}
+
 int main(void) {
     char dir[] = "/tmp/hv-share-test-XXXXXX";
     if (!mkdtemp(dir)) return 1;
@@ -131,6 +137,23 @@ int main(void) {
     check("auto-hide on posted", http("POST", "/.henge/controls?do=autohide-on", NULL, NULL, 0, NULL, 0, NULL, NULL) == 204);
     check("controls requests taken", hv_share_take_requests() == (HV_SHARE_SHOW_CONTROLS | HV_SHARE_AUTOHIDE_ON));
     check("unknown controls request refused", http("POST", "/.henge/controls?do=dance", NULL, NULL, 0, NULL, 0, NULL, NULL) == 400);
+
+    hv_share_sleep_check(21, 1);
+    check("stale clear ignored", sleep_reply("id=20&result=clear") == 409 && hv_share_sleep_answer() == HV_SLEEP_WAITING);
+    check("malformed result ignored", sleep_reply("id=21&result=clearer") == 400 && hv_share_sleep_answer() == HV_SLEEP_WAITING);
+    check("system assertion denies sleep", sleep_reply("id=21&result=system") == 204 && hv_share_sleep_answer() == HV_SLEEP_SYSTEM);
+    check("replay denied", sleep_reply("id=21&result=clear") == 409 && hv_share_sleep_answer() == HV_SLEEP_SYSTEM);
+    hv_share_sleep_check(22, 1);
+    hv_share_cancel_sleep();
+    check("input cancels permission", sleep_reply("id=22&result=clear") == 409);
+    hv_share_sleep_check(23, 1);
+    check("display assertion denies sleep", sleep_reply("id=23&result=display") == 204 && hv_share_sleep_answer() == HV_SLEEP_DISPLAY);
+    hv_share_sleep_check(24, 1);
+    check("initial clear allows sleep", sleep_reply("id=24&result=clear") == 200 && hv_share_sleep_answer() == HV_SLEEP_CLEAR);
+    hv_share_sleep_check(25, 0);
+    check("pre-save check cannot put the guest to sleep", sleep_reply("id=25&result=clear") == 204 && hv_share_sleep_answer() == HV_SLEEP_CLEAR);
+    hv_share_sleep_check(26, 1);
+    check("failed assertion lookup denies sleep", sleep_reply("id=26&result=unknown") == 204 && hv_share_sleep_answer() == HV_SLEEP_UNKNOWN);
 
     /* The helper's download, its version, and the install script that fetches it. */
     s = http("GET", "/.henge/helper-version", NULL, NULL, 0, NULL, 0, &body, &blen);

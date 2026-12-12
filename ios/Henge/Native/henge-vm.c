@@ -183,7 +183,7 @@ int henge_vm_pause(char *err, size_t errlen) {
     if (hv_vm_pause() != 0) {
         /* It stopped by itself at the same moment: on_exit takes it from here once the lock is free. */
         pthread_rwlock_unlock(&api_lock);
-        snprintf(err, errlen, "The Mac stopped by itself.");
+        snprintf(err, errlen, "%s", hv_vm_sleeping() ? "The Mac fell asleep." : "The Mac stopped by itself.");
         return -1;
     }
     state = 4;
@@ -378,8 +378,20 @@ void henge_vm_stop(void) {
     pthread_rwlock_unlock(&api_lock);
 }
 
+/* Only actual input advances this serial. Display refreshes, the emulated pointer nudge on resume
+   and the helper's network traffic must not keep an idle Mac awake. */
+static _Atomic uint64_t input_serial;
+uint64_t henge_vm_input_serial(void) { return atomic_load(&input_serial); }
+
+static int lock_input(void) {
+    if (!lock_running()) return 0;
+    atomic_fetch_add_explicit(&input_serial, 1, memory_order_relaxed);
+    hv_share_cancel_sleep();
+    return 1;
+}
+
 void henge_vm_power_button(void) {
-    if (!lock_running()) return;
+    if (!lock_input()) return;
     hv_vm_power_button(100); /* the running lock held meanwhile: the Mac is not released under the press */
     pthread_rwlock_unlock(&api_lock);
 }
@@ -512,6 +524,9 @@ void *henge_share_take_clipboard_items(size_t *n) { return hv_share_take_clipboa
 long henge_share_agent_seen(void) { return hv_share_agent_seen(); }
 long henge_share_helper_seen(char *version, size_t n) { return hv_share_helper_seen(version, n); }
 void henge_share_set_status(const char *json) { hv_share_set_status(json); }
+void henge_share_sleep_check(uint64_t ticket, int allow_sleep) { hv_share_sleep_check(ticket, allow_sleep); }
+void henge_share_cancel_sleep(void) { hv_share_cancel_sleep(); }
+int henge_share_sleep_answer(void) { return hv_share_sleep_answer(); }
 unsigned henge_share_take_requests(void) { return hv_share_take_requests(); }
 void henge_vm_set_battery(double percent, int plugged, int charging, int full) { hv_power_set(percent, plugged, charging, full); }
 
@@ -530,33 +545,33 @@ void henge_vm_display_size(uint32_t *width, uint32_t *height) { hv_pvg_lite_mode
 void henge_vm_set_display_mm(uint32_t width_mm, uint32_t height_mm) { hv_pvg_lite_set_size_mm(width_mm, height_mm); }
 
 void henge_vm_key(uint16_t code, int down) {
-    if (!lock_running()) return;
+    if (!lock_input()) return;
     hv_vm_key(code, down);
     pthread_rwlock_unlock(&api_lock);
 }
 void henge_vm_key_hid(uint8_t usage, int down) {
-    if (!lock_running()) return;
+    if (!lock_input()) return;
     hv_vm_key_hid(usage, down);
     pthread_rwlock_unlock(&api_lock);
 }
 void henge_vm_mouse_move(int dx, int dy) {
-    if (!lock_running()) return;
+    if (!lock_input()) return;
     hv_vm_mouse_move(dx, dy);
     pthread_rwlock_unlock(&api_lock);
 }
 void henge_vm_mouse_button(int button, int down) {
-    if (!lock_running()) return;
+    if (!lock_input()) return;
     hv_vm_mouse_button(button, down);
     pthread_rwlock_unlock(&api_lock);
 }
 void henge_vm_mouse_scroll(int dx, int dy) {
-    if (!lock_running()) return;
+    if (!lock_input()) return;
     if (dy) hv_vm_mouse_wheel(dy);
     if (dx) hv_vm_mouse_hwheel(dx);
     pthread_rwlock_unlock(&api_lock);
 }
 void henge_vm_scroll_step(int dx, int dy) {
-    if (!lock_running()) return;
+    if (!lock_input()) return;
     hv_vm_scroll_step(dx, dy);
     pthread_rwlock_unlock(&api_lock);
 }
@@ -573,28 +588,28 @@ int henge_vm_snapshot(uint8_t *bgra, int width, int height) {
     return result;
 }
 void henge_vm_touch(int finger, int phase, int x, int y, uint32_t ts_ms) {
-    if (!lock_running()) return;
+    if (!lock_input()) return;
     hv_vm_touch(finger, phase, x, y, ts_ms);
     pthread_rwlock_unlock(&api_lock);
 }
 void henge_vm_touch_frame(uint32_t ts_ms) {
-    if (!lock_running()) return;
+    if (!lock_input()) return;
     hv_vm_touch_frame(ts_ms);
     pthread_rwlock_unlock(&api_lock);
 }
 void henge_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms) {
-    if (!lock_running()) return;
+    if (!lock_input()) return;
     hv_vm_scroll_pair(id, phase, left, right, y, ts_ms);
     pthread_rwlock_unlock(&api_lock);
 }
 
 void henge_vm_touch_button(int down) {
-    if (!lock_running()) return;
+    if (!lock_input()) return;
     hv_vm_touch_button(down);
     pthread_rwlock_unlock(&api_lock);
 }
 void henge_vm_pointer_at(double x, double y) {
-    if (!lock_running()) return;
+    if (!lock_input()) return;
     hv_vm_pointer_at(x, y);
     pthread_rwlock_unlock(&api_lock);
 }

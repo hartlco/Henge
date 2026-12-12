@@ -34,6 +34,8 @@ struct SettingsView: View {
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @AppStorage(InstantResume.key) private var instantResume = false
     @AppStorage("henge.guestSleep") private var guestSleep = true
+    @AppStorage(GuestSleep.batteryKey) private var batteryMinutes = GuestSleep.defaultMinutes
+    @AppStorage(GuestSleep.pluggedKey) private var pluggedMinutes = 0
 
     /// The second footer paragraph: how you click, given the selected input mode.
     private var inputDescription: String {
@@ -174,7 +176,17 @@ struct SettingsView: View {
                 .listRowBackground(Desk.card)
                 Section("Sleep") {
                     Toggle("Let the Mac sleep on battery", isOn: $guestSleep)
-                    Text("macOS sleeps on its own idle timer (System Settings > Battery > Options). When it does, its CPUs stop and the screen can lock, so Henge uses almost no battery. Henge Helper's display-off notice also releases the screen. A key or a touch wakes the Mac where it was; if it cannot sleep, Pause and Resume where you left off still save it when Henge leaves the foreground.")
+                    if guestSleep {
+                        Picker("On Battery", selection: $batteryMinutes) {
+                            Text("1 minute").tag(1)
+                            ForEach([5, 10, 15, 30], id: \.self) { Text("\($0) minutes").tag($0) }
+                        }
+                    }
+                    Picker("When Plugged In", selection: $pluggedMinutes) {
+                        Text("Never").tag(0)
+                        ForEach([15, 30, 60], id: \.self) { Text("\($0) minutes").tag($0) }
+                    }
+                    Text("After this long without input, Henge Helper checks whether an app needs the Mac awake. If it’s free, the Mac can sleep and this device can lock. Tap or press a key to wake it. If it’s still awake a minute later, Henge checks again before pausing and saving it. macOS can also sleep on its own.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)

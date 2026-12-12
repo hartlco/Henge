@@ -67,16 +67,98 @@ and the CPU number; a non-boot CPU takes the `CPU_OFF` branch, and CPU 0 takes
 - The app's `henge_vm_pause` refuses to snapshot a machine that is asleep; a sleeping
   Mac stays in memory and wakes where it is.
 
-## The app
+## Automatic sleep (issue #48)
 
-`henge_vm_sleeping()` exposes the engine's state. While it is true, the session
-draws a black screen over the Mac's last frame and, with Settings > Sleep > "Let the
-Mac sleep on battery" on, sets `isIdleTimerDisabled = false` so iPadOS can lock the
-screen. The first key or touch goes through the engine's input path, which sets the
-wake request; the Mac resumes and the app restores the screen and the idle timer.
-macOS's own idle timer (System Settings > Battery) decides when to sleep; the
-setting only stops Henge from keeping the iPad awake. If the guest cannot sleep,
-Pause / Instant Resume still save it when Henge leaves the foreground.
+Settings → Sleep defaults to five minutes on battery and Never when plugged
+in. These deadlines belong to Henge. macOS can still put itself to sleep
+earlier. Turning off the battery switch leaves its timer alone.
+
+The session checks a monotonic clock once a second. Guest input (including
+hardware keys, pointer motion, scrolling and touch), using the session
+controls, returning to the foreground, a wake or a power-source change starts
+a new interval. Turning off just the guest display does not count as sleep.
+Henge leaves the iPad awake until the guest sleeps or the helper clears the
+idle check. iPadOS decides exactly when to lock.
+
+At the deadline the app sends Henge Helper a one-use ticket on its existing
+status connection. The helper checks macOS power assertions with IOKit.
+A display or system sleep blocker keeps the session awake and shows “The Mac
+is busy” with a reason. Henge checks again after 15 seconds. An absent or old
+helper, a failed lookup or an expired reply cannot authorize sleep or a
+foreground save. The helper sends only the type of blocker.
+
+A clear reply allows the helper to request sleep as the logged-in user. Henge
+releases the iPad idle timer. If the Mac is still awake 60 seconds later,
+Henge checks assertions again. Only a fresh clear reply allows Pause to save
+and close the Mac. Start it again with Resume. This fallback works even with
+“Resume where you left off” off. If the iPad locks first, Henge uses the
+background save path. A busy Mac sent to the background can continue under
+BackgroundWork until that task ends. A Mac already in guest sleep stays in
+memory and never gets a snapshot. Closing Henge from the app switcher or
+losing it to memory pressure can therefore lose that session.
+
+### Test on an iPad
+
+1. Save important work first. Start a Mac and check Details → Henge Helper.
+   The menu bar helper should say On. Give an older helper a minute to update.
+   If necessary, open Terminal in the Mac and use the setup button in Details.
+   Allow local network access. Close Details to start the idle timer.
+   Leave a recognizable window open and record `sysctl -n kern.boottime`
+   in the Mac.
+2. On battery with the default timeout, leave Henge in front. Move the
+   pointer, tap or type near minute four. Check that five more idle minutes
+   pass before Henge requests sleep. For a faster repeat use one minute.
+   If macOS sleeps first, temporarily set its Lock Screen display timeout on
+   battery to a longer interval. Unlock the iPad, then tap or press a key once.
+   Allow up to ten seconds for the Mac to turn its display back on.
+   Check the window and boot time. The log should show “macOS is asleep”
+   and a wake with no save in between.
+3. For the busy case, set one minute and run `caffeinate -di -t 120` in
+   the Mac. At one minute the busy message should appear, with no pause.
+   After two minutes the assertion expires and Henge should retry. Repeat
+   with a video or export. Use `pmset -g assertions` to check the app
+   actually holds a sleep assertion. Send Henge to the background during
+   a busy interval and return. Look for at most one pause and one save.
+4. To reproduce a Mac that stays awake, run
+   `defaults write com.henge.helper SkipSleepRequest -bool true` in the Mac.
+   This skips only the helper’s sleep call. Leave the guest display timeout
+   longer than the test and set iPad Auto-Lock to five minutes or longer.
+   After one idle minute plus a minute of grace, expect Pause, then Resume
+   on the home screen. Check the same window and boot time. **Undo the test**
+   with `defaults delete com.henge.helper SkipSleepRequest` and restore the
+   original display settings.
+5. Plug in with When Plugged In set to Never. Wait beyond the battery timeout.
+   Henge should make no sleep request. Check that unplugging starts a fresh
+   interval. With the Mac already asleep, lock and unlock the iPad. No save
+   should appear.
+
+### Battery comparison for #48
+
+Use the same physical iPad, Mac, brightness, radios, screen settings and
+similar starting charge and temperature. Start each 30-minute interval at
+the last input after login has settled. Use five minutes for the Henge timer.
+Keep the iPad Auto-Lock interval the same for all three runs. Record the
+charge before and after each run and the actual sleep, lock or save time.
+A run in which the guest sleeps on its own before the intended condition
+doesn't measure that condition.
+
+- **Guest display off only.** Turn off the battery switch. Run
+  `caffeinate -i -t 1860` to keep the system awake while allowing its
+  display to turn off. Confirm the guest display turns off and no sleep
+  or save occurs. Let the assertion expire before the next run.
+- **Guest sleep.** Enable the battery switch with the regular helper.
+  Confirm the guest enters sleep and no snapshot is written.
+- **Fallback.** Use the temporary SkipSleepRequest preference above.
+  Keep the guest display timeout above six minutes to prevent early sleep.
+  Confirm the save completed. Remove the preference after resuming and
+  restore any settings you changed.
+
+In Settings → Log, share henge.log. Include the three start and end
+percentages, elapsed times, build, device and any unexpected wakes.
+Look for `[sleep]`, `[session]`, `[background]`, `[resume]` and the
+battery readings under `[sharing]`. Record the battery loss in percentage
+points on the issue. A simulated battery or host CPU time cannot establish
+the iPad battery result.
 
 ## Lab
 

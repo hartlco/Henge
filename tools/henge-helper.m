@@ -5,6 +5,7 @@
 // offered when the iPad runs hot), and shuts macOS down when the iPad's Shut Down asks. It talks to host/share.c at 10.0.2.4, which only exists inside Henge, and updates
 // itself when the Henge app brings a newer version. Installed by "curl -s http://10.0.2.4/.henge/install | sh".
 #import <AppKit/AppKit.h>
+#import "guest-sleep.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/mount.h>
@@ -183,6 +184,7 @@ static NSString *const QuietOfferedKey = @"QuietMacOffered";
 - (void)followStatus {
     unsigned long seq = 0;
     NSString *shutDownDone = nil; /* the iPad's request, once acted on */
+    NSNumber *checked = nil;
     for (;;) {
         int status = 0;
         unsigned long now = seq;
@@ -204,6 +206,18 @@ static NSString *const QuietOfferedKey = @"QuietMacOffered";
                 if (self.status) self.statusAt = [NSDate date];
             });
             continue;
+        }
+        NSNumber *check = json[@"sleepCheck"];
+        if (!shut && [check isKindOfClass:NSNumber.class] && ![check isEqual:checked]) {
+            checked = check;
+            NSString *result = checkSleepAssertions();
+            NSString *path = [NSString stringWithFormat:@"/.henge/sleep?id=%llu&result=%@", check.unsignedLongLongValue, result];
+            int reply = 0;
+            NSTimeInterval start = NSProcessInfo.processInfo.systemUptime;
+            request(@"POST", path, nil, nil, &reply, NULL);
+            // Only a live, one-shot request can authorize sleep. The second check before a save never does.
+            if (reply == 200 && [result isEqual:@"clear"] && NSProcessInfo.processInfo.systemUptime - start < 5)
+                requestMacSleep();
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             self.status = json;
