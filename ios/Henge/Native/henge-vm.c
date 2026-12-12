@@ -47,9 +47,6 @@ static char identity_soc[32], identity_name[32], identity_model[32];
 static char identity_board[32], identity_serial[32], identity_mlb[32];
 static uint8_t identity_mac[6];
 static int identity_has_mac;
-/* 1 once henge_vm_set_hardware_identity chose a Mac identity for the next boot; henge_vm_set_identity (the stock
-   identity, or the device's) clears it. */
-static int identity_platform;
 
 static int account_compat;
 
@@ -66,7 +63,6 @@ void henge_vm_set_identity(const char *soc_name, const char *product_name, const
     identity_serial[0] = 0;
     identity_mlb[0] = 0;
     identity_has_mac = 0;
-    identity_platform = 0;
 }
 
 void henge_vm_set_hardware_identity(const char *soc_name, const char *product_name, const char *model_id,
@@ -78,7 +74,6 @@ void henge_vm_set_hardware_identity(const char *soc_name, const char *product_na
     snprintf(identity_board, sizeof identity_board, "%s", board_id ? board_id : "");
     snprintf(identity_serial, sizeof identity_serial, "%s", serial ? serial : "");
     snprintf(identity_mlb, sizeof identity_mlb, "%s", mlb ? mlb : "");
-    identity_platform = 1;
     identity_has_mac = 0;
     if (mac_en0 && *mac_en0) {
         unsigned int b[6] = {0};
@@ -252,7 +247,6 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
     }
     HvVmConfig c = {.rom = rom, .disk = disk, .aux = aux, .ecid = ecid, .seed = seed, .ram_mb = ram_mb, .ncpus = cpus, .log = 1,
                     .omit_sound_device = omit_sound_device, .account_compat = account_compat,
-                    .platform_identity = identity_platform,
                     .soc_name = identity_soc[0] ? identity_soc : NULL,
                     .product_name = identity_name[0] ? identity_name : NULL,
                     .model_id = identity_model[0] ? identity_model : NULL,

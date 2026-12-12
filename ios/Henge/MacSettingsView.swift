@@ -95,7 +95,6 @@ struct MacSettingsView: View {
                     Toggle(isOn: Binding(get: { mac.reportHostIdentity ?? false }, set: {
                         mac.reportHostIdentity = $0
                         if !$0 { mac.reportHostModelID = false }
-                        if $0 { mac.useHardwareIdentity = false }
                         save()
                     })) {
                         Text("Report this \(Device.name)").font(.system(size: 16))
@@ -115,22 +114,6 @@ struct MacSettingsView: View {
 
                 DeskHeading("Mac Hardware Identity")
                 VStack(alignment: .leading, spacing: 12) {
-                    Toggle(isOn: Binding(get: { mac.useHardwareIdentity ?? false }, set: { on in
-                        mac.useHardwareIdentity = on
-                        if on {
-                            mac.reportHostIdentity = false
-                            mac.reportHostModelID = false
-                            mac.ensureHardwareIdentity()
-                        }
-                        save()
-                    })) {
-                        Text("Report a Mac identity").font(.system(size: 16))
-                    }
-                    Text(mac.useHardwareIdentity == true
-                         ? "This Mac reports the model, serial number, board serial and network address below instead of \"Apple Virtual Machine 1\". Changes apply the next time this Mac starts."
-                         : "Off: this Mac keeps the virtual machine's own identity. Turning it on changes the model, serial number and network address macOS sees, so apps licensed to this Mac may ask to be activated again.")
-                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
-                    if mac.useHardwareIdentity == true {
                     HStack(spacing: 8) {
                         ForEach(MacHardwareIdentity.presets) { preset in
                             let selected = mac.resolvedModelID == preset.modelID && mac.resolvedProductName == preset.productName
@@ -139,7 +122,8 @@ struct MacSettingsView: View {
                                 mac.hardwareModelID = preset.modelID
                                 mac.hardwareBoardID = preset.boardID
                                 mac.hardwareChipName = preset.chipName
-                                mac.hardwareMLB = MacHardwareIdentity.generateMLB(serial: mac.resolvedSerial, boardID: preset.boardID)
+                                // A board serial follows a saved serial; with none, the engine derives both from the ECID.
+                                mac.hardwareMLB = mac.resolvedSerial.isEmpty ? nil : MacHardwareIdentity.generateMLB(serial: mac.resolvedSerial, boardID: preset.boardID)
                                 save()
                             }
                             .font(.system(size: 13, weight: .semibold))
@@ -169,15 +153,18 @@ struct MacSettingsView: View {
 
                     identityField(title: "Serial Number", text: Binding(
                         get: { mac.hardwareSerial ?? mac.resolvedSerial },
-                        set: { mac.hardwareSerial = String($0.uppercased().prefix(20)); save() }), monospaced: true)
+                        set: { mac.hardwareSerial = String($0.uppercased().prefix(20)); save() }), monospaced: true,
+                        placeholder: "From the ECID")
 
                     identityField(title: "Board Serial (MLB)", text: Binding(
                         get: { mac.hardwareMLB ?? mac.resolvedMLB },
-                        set: { mac.hardwareMLB = String($0.uppercased().prefix(24)); save() }), monospaced: true)
+                        set: { mac.hardwareMLB = String($0.uppercased().prefix(24)); save() }), monospaced: true,
+                        placeholder: "From the ECID")
 
                     identityField(title: "Ethernet MAC (en0)", text: Binding(
                         get: { mac.hardwareMacAddress ?? mac.resolvedMacAddress },
-                        set: { mac.hardwareMacAddress = String($0.uppercased().prefix(17)); save() }), monospaced: true)
+                        set: { mac.hardwareMacAddress = String($0.uppercased().prefix(17)); save() }), monospaced: true,
+                        placeholder: "From the ECID")
 
                     HStack {
                         Text("ECID (Boot Signature)").font(.system(size: 13)).foregroundStyle(Desk.dim)
@@ -198,32 +185,29 @@ struct MacSettingsView: View {
                             .font(.system(size: 15, weight: .semibold)).foregroundStyle(Desk.accentLight)
                     }
 
-                    Text("Apple's servers read these as one machine. The ECID is left alone: it is the one the disk was installed under. Changes apply the next time this Mac starts.")
+                    Text("A Mac reports these instead of \"Apple Virtual Machine 1\", and Apple's servers read them as one machine. The ECID is left alone: it is the one the disk was installed under. Changes apply the next time this Mac starts.")
                         .font(.system(size: 13)).foregroundStyle(Desk.dim)
-                    }
                 }
                 .padding(17)
                 .deskCard()
 
-                if mac.useHardwareIdentity == true {
-                    DeskHeading("Apple Account")
-                    VStack(alignment: .leading, spacing: 12) {
-                        Toggle(isOn: Binding(get: { AccountCompatibility.isAccepted }, set: { wantsAccount in
-                            if wantsAccount { askingAboutAccount = true } else { AccountCompatibility.isAccepted = false }
-                        })) {
-                            Text("Sign in to iCloud inside this Mac").font(.system(size: 16))
-                        }
-                        Text(AccountCompatibility.isAccepted
-                             ? "On. Apple's account services see this Mac as a real Mac. May breach Apple's terms and put the account at risk."
-                             : "Off. iCloud, the App Store and Family Sharing will not sign in from inside this Mac.")
-                            .font(.system(size: 13)).foregroundStyle(Desk.dim)
-                        if AccountCompatibility.isAccepted {
-                            Text("Applies to Macs that report a Mac identity, the next time they start.").font(.system(size: 13)).foregroundStyle(Desk.dim)
-                        }
+                DeskHeading("Apple Account")
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle(isOn: Binding(get: { AccountCompatibility.isAccepted }, set: { wantsAccount in
+                        if wantsAccount { askingAboutAccount = true } else { AccountCompatibility.isAccepted = false }
+                    })) {
+                        Text("Sign in to iCloud inside this Mac").font(.system(size: 16))
                     }
-                    .padding(17)
-                    .deskCard()
+                    Text(AccountCompatibility.isAccepted
+                         ? "On. Apple's account services see this Mac as a real Mac. May breach Apple's terms and put the account at risk."
+                         : "Off. iCloud, the App Store and Family Sharing will not sign in from inside this Mac.")
+                        .font(.system(size: 13)).foregroundStyle(Desk.dim)
+                    if AccountCompatibility.isAccepted {
+                        Text("Changes apply the next time this Mac starts.").font(.system(size: 13)).foregroundStyle(Desk.dim)
+                    }
                 }
+                .padding(17)
+                .deskCard()
 
                 if Device.fittingScreen.height != 1080 {
                     DeskHeading("Screen")
@@ -346,10 +330,10 @@ struct MacSettingsView: View {
         .deskCard()
     }
 
-    private func identityField(title: String, text: Binding<String>, monospaced: Bool) -> some View {
+    private func identityField(title: String, text: Binding<String>, monospaced: Bool, placeholder: String? = nil) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title).font(.system(size: 12)).foregroundStyle(Desk.dim)
-            TextField(title, text: text)
+            TextField(placeholder ?? title, text: text)
                 .font(.system(size: 15, design: monospaced ? .monospaced : .default))
                 .textInputAutocapitalization(.characters)
                 .autocorrectionDisabled()

@@ -25,9 +25,9 @@ enum InstantResume {
     }
 
     /// A Mac that reports a Mac identity was started with that serial, model and en0 address; one that changed it
-    /// since starts from cold. Nothing for a Mac with the stock identity, so its saves from earlier builds still fit.
+    /// since starts from cold (and so does a Mac saved by a build before every Mac had one).
     private static func identity(of mac: VirtualMac) -> String {
-        guard mac.useHardwareIdentity == true && mac.reportHostIdentity != true else { return "" }
+        guard mac.reportHostIdentity != true else { return "" }
         return " identity \(mac.resolvedModelID) \(mac.resolvedSerial) \(mac.resolvedMacAddress)"
     }
 

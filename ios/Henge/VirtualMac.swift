@@ -151,11 +151,6 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     /// Experimental — it may bring the device's icon, and may confuse macOS.
     var reportHostModelID: Bool?
 
-    /// Report the identity below to macOS instead of the virtual machine's own (VirtualMac2,1, serial 1234).
-    /// nil/false for every Mac that has not chosen it: a Mac in use that changes identity changes its model,
-    /// serial and en0 address, which per-machine licences notice.
-    var useHardwareIdentity: Bool?
-
     var hardwareProductName: String?
     var hardwareModelID: String?
     var hardwareBoardID: String?
