@@ -352,6 +352,14 @@ typedef struct HvMachine {
     uint64_t (*icc_read)(struct HvMachine *m, HvCpu *cpu, uint32_t reg);
     void (*icc_write)(struct HvMachine *m, HvCpu *cpu, uint32_t reg, uint64_t v);
 
+    /* Account compatibility (host/legacy_vmm.c): the one instruction in XNU's
+       vmm-present sysctl handler whose answer account/activation/cloud processes
+       receive. Set before CPUs start and never changed while they run. */
+    int (*compat_match)(HvCpu *cpu, uint64_t pc);
+    void (*compat_apply)(HvCpu *cpu);
+    uint64_t compat_pc;          /* verified handler site, 0 until seen */
+    uint32_t compat_proc_comm;   /* kernel profile's proc command offset */
+
     uint64_t stop_pc;    /* tests: leave the dispatcher when pc reaches this */
     void (*stop_hook)(HvCpu *cpu); /* debugging: call this there instead of leaving */
     uint64_t stop_pc2;   /* debugging: a second such place */

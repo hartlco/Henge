@@ -24,7 +24,9 @@
 #include "dispatch.h"
 #include "dt_fixup.h"
 #include "mmu.h"
+#include "legacy_vmm.h"
 #include "net_slirp.h"
+#include "platform.h"
 #include "sysreg.h"
 #include "scroll_trace.h"
 
@@ -420,22 +422,59 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     if (getenv("HV_SLOW_MEM")) m.slow_mem = 1; /* debugging: every load and store through the helper */
     ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
     m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK"); /* debugging: one CPU in guest code at a time */
-    HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed, .mac_en0 = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01},
-                       .omit_sound_device = c->omit_sound_device, .serial = c->serial, .model = c->model, .soc_name = c->soc_name};
+    /* The Mac's identity. Stock (the firmware's VirtualMac2,1, serial 1234 and locally administered en0) unless it
+       chose one: Henge's Apple identity (devices/platform.c, upstream's iDream port) changes a Mac's serial,
+       hardware UUID, en0 address and model, which per-machine licences and the keychain's Local Items (kept under
+       the hardware UUID) notice on a Mac that has been in use. So it is opt-in per Mac. Apple Account compatibility
+       needs it and implies it. HV_IDENTITY=1 and HV_ACCOUNT_COMPAT are for lab boots. */
+    int account_compat = (c->account_compat || getenv("HV_ACCOUNT_COMPAT")) && !c->installer;
+    const char *idv = getenv("HV_IDENTITY");
+    int platform_identity = (c->platform_identity || account_compat || (idv && atoi(idv))) && !c->installer;
+    uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
+    HvPlatformId id;
+    memset(&id, 0, sizeof id);
+    HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .ecid = c->ecid, .seed = c->seed, .omit_sound_device = c->omit_sound_device,
+                       .serial = c->serial && *c->serial ? c->serial : "1234", .model = c->model, .soc_name = c->soc_name};
+    if (platform_identity) {
+        if (c->has_mac_en0) memcpy(mac, c->mac_en0, 6);
+        else hv_platform_mac_from_ecid(c->ecid, mac);
+        hv_platform_from_ecid(&id, c->ecid, mac, c->serial);
+        if (c->model && *c->model) hv_platform_model(&id, c->model);
+        if (c->model_id && *c->model_id) hv_platform_model(&id, c->model_id); /* the picker's model: the profile follows it */
+        if (c->product_name && *c->product_name) snprintf(id.product_name, sizeof id.product_name, "%s", c->product_name);
+        if (c->soc_name && *c->soc_name) snprintf(id.soc_name, sizeof id.soc_name, "%s", c->soc_name);
+        if (c->mlb && hv_platform_mlb_valid(c->mlb) && strncmp(c->mlb, id.serial, 5) == 0)
+            snprintf(id.mlb, sizeof id.mlb, "%s", c->mlb);
+        cfg.serial = id.serial, cfg.model = id.model, cfg.mlb = id.mlb, cfg.soc_name = id.soc_name;
+        if (c->has_mac_en0) {
+            memcpy(cfg.mac_en1, mac, 6);
+            cfg.mac_en1[5] = (uint8_t)(mac[5] + 1);
+            memcpy(cfg.mac_wifi0, mac, 6);
+            cfg.mac_wifi0[5] = (uint8_t)(mac[5] + 2);
+            memcpy(cfg.mac_bt0, mac, 6);
+            cfg.mac_bt0[5] = (uint8_t)(mac[5] + 3);
+        }
+        fprintf(stderr, "hengevm: Mac identity: %s (%s), serial %s%s\n", id.product_name, id.model, id.serial,
+                account_compat ? ", Apple Account compatibility on" : "");
+    }
+    memcpy(cfg.mac_en0, mac, 6);
     if (c->installer) cfg.run_installer1 = cfg.run_installer2 = 1;
     if (getenv("HV_RUN_INSTALLER")) { /* experiment: "a,b" for the two installer words */
         unsigned a = 0, b2 = 0;
         sscanf(getenv("HV_RUN_INSTALLER"), "%u,%u", &a, &b2);
         cfg.run_installer1 = a, cfg.run_installer2 = b2;
     }
-    static const uint8_t mac[6] = {0x02, 0x48, 0x56, 0x4d, 0x00, 0x01};
     if (hv_vmapple_create(&board, &m, cpus, (c->ram_mb ? c->ram_mb : 2048) << 20, &disk, &aux, &cfg, mac) != 0)
         return fail(err, errlen, "Cannot build the machine (not enough memory for the guest's RAM?).");
     if (hv_vmapple_load_rom(&board, c->rom) != 0) return fail(err, errlen, "Cannot read the ROM (AVPBooter.vmapple2.bin).");
     hv_vmapple_reset_cpu(&board);
+    if (account_compat) hv_legacy_vmm_configure(&m);
+    hv_dt_fixup_set_identity(platform_identity ? &id : NULL);
     hv_dt_fixup_untouched_zero(board.ram_fd < 0);
     kernel_vectors_seen = 0;
-    dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, c->product_name, c->model_id);
+    const char *dt_name = c->product_name && *c->product_name ? c->product_name : platform_identity ? id.product_name : NULL;
+    const char *dt_model = c->model_id && *c->model_id ? c->model_id : platform_identity ? id.model : NULL;
+    dt_fixup_on = !c->installer && hv_dt_fixup_start(board.ram, board.ram_size, VMAPPLE_MEM, dt_name, dt_model);
     if (dt_fixup_on) hv_dt_fixup_run();
     const char *sv = getenv("HV_SIP");
     /* HV_SIP_NO_LIVE (lab): set the value in the boot tree only (with HV_SIP_DT=1), leaving the kernel's live

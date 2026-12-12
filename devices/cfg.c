@@ -4,6 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "serial.h"
+
 #define CFG_SIZE 0x10000
 /* iBootStage2 writes up to 0x500000 (seen as a data abort at 0x4ffff8 with the
    64 KB QEMU uses), so the guest treats the whole megabyte from the config base
@@ -35,7 +37,7 @@ typedef struct VMAppleCfg {
     char serial[32];          /* 0x500 */
     char unk8[32];            /* 0x520 */
     char model[32];           /* 0x540 */
-    uint8_t unk9[32];         /* 0x560 */
+    char mlb[32];             /* 0x560 */
     uint32_t unk10;           /* 0x580 */
     char soc_name[32];        /* 0x584 */
 } __attribute__((packed)) VMAppleCfg;
@@ -106,9 +108,11 @@ uint8_t *hv_cfg_create(HvMachine *m, uint64_t pa, const HvCfgParams *p) {
     memcpy(c->mac_wifi0, p->mac_wifi0, 6);
     memcpy(c->mac_bt0, p->mac_bt0, 6);
     for (uint32_t i = 0; i < c->nr_cpus && i < 0x80; i++) c->cpu_ids[i] = i;
-    put_str(c->serial, p->serial ? p->serial : "1234");
+    if (p->serial && *p->serial) put_str(c->serial, p->serial);
+    else hv_serial_from_ecid(c->serial, p->ecid);
     put_str(c->unk8, "D/A");
     put_str(c->model, p->model ? p->model : "VM0001");
+    if (p->mlb && *p->mlb) put_str(c->mlb, p->mlb);
     c->unk10 = 1;
     put_str(c->soc_name, p->soc_name ? p->soc_name : "Apple M1 (Virtual)");
     /* Experiment (HV_CFG_POKE="0x8=0,0x2c=0"): override 32-bit words, to find

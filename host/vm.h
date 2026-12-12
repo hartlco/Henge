@@ -26,7 +26,19 @@ typedef struct HvVmConfig {
        up in the device tree while iBoot runs, which hardcodes them (dt_fixup.c).
        model_id changes hw.model: experimental. Not applied to installer boots. */
     const char *serial, *model, *soc_name;
-    const char *product_name, *model_id;
+    const char *product_name, *model_id, *mlb;
+    uint8_t mac_en0[6];
+    int has_mac_en0;
+    /* Report a real Mac's identity (devices/platform.c): a serial, board serial, hardware UUID, model number and en0
+       address derived from the ECID (or given above), and one of Apple's models instead of VirtualMac2,1. 0 (the
+       default): the firmware's stock identity, as every Mac had before. A Mac that has been in use changes identity
+       with it, so the app turns it on only for a Mac that chose it; account_compat implies it. */
+    int platform_identity;
+    /* Answer Apple's account, activation and cloud services as a real Mac instead of
+       a virtual one (host/legacy_vmm.c). Off unless the person has accepted the
+       warning that goes with it: it defeats a platform integrity signal and it is
+       plausibly a terms violation. Never on for an installer boot. */
+    int account_compat;
     /* JIT memory the host already has (iOS: granted by a debugger), or NULL to map it here. */
     void *jit_rx, *jit_rw;
     size_t jit_bytes;         /* 0: 768 MB */

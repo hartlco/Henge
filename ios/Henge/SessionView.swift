@@ -741,7 +741,17 @@ struct SessionView: View {
             henge_vm_set_display_mm(0, 0)
         }
         HengeLog.log("session", "screen \(mac.screen.width)x\(mac.screen.height) retina \(mac.isRetina)")
-        if mac.reportHostIdentity == true {
+        // A Mac identity only for a Mac that chose one (Mac settings saves its values when it is turned on; a part
+        // left empty is derived from the ECID by the engine, the same every boot). Apple Account compatibility
+        // needs it, so it goes with it.
+        let useIdentity = mac.useHardwareIdentity == true && mac.reportHostIdentity != true
+        henge_vm_set_account_compat(useIdentity ? AccountCompatibility.engineFlag : 0)
+        if useIdentity {
+            henge_vm_set_hardware_identity(mac.resolvedChipName, mac.resolvedProductName, mac.resolvedModelID,
+                                           mac.resolvedBoardID, mac.resolvedSerial, mac.resolvedMacAddress,
+                                           mac.resolvedMLB)
+            HengeLog.log("session", "Mac identity \(mac.resolvedProductName) (\(mac.resolvedModelID)), serial \(mac.resolvedSerial.isEmpty ? "from the ECID" : mac.resolvedSerial)")
+        } else if mac.reportHostIdentity == true {
             let modelID = Device.snappedModelIdentifier(forOS: mac.osName)
             henge_vm_set_identity(Device.chipName, Device.marketingName,
                                   mac.reportHostModelID == true ? modelID : nil)

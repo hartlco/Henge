@@ -120,6 +120,16 @@ void henge_vm_set_sound_device(int enabled);
    identifier (hw.model). The chip goes through the config region; the other two
    are fixed up in the guest's device tree while iBoot runs (host/dt_fixup.c). */
 void henge_vm_set_identity(const char *soc_name, const char *product_name, const char *model_id);
+/* Apple Account compatibility for the next boot: 0 (the default) leaves the guest
+   reporting itself as a virtual machine, which Apple's account services refuse. 1 is
+   only reached after the person accepts AccountCompatibility's warning. */
+void henge_vm_set_account_compat(int on);
+/* The whole identity, for the next boot (VirtualMac.swift): chip, product name, model
+   identifier, board id, serial, en0 MAC ("aa:bb:cc:dd:ee:ff") and board serial. NULL or empty
+   leaves that part to the engine, which derives it from the ECID. */
+void henge_vm_set_hardware_identity(const char *soc_name, const char *product_name, const char *model_id,
+                                    const char *board_id, const char *serial, const char *mac_en0,
+                                    const char *mlb);
 /* The panel's physical size; 0, 0 for the default (a ~122 ppi, 1x screen). Before boot. */
 void henge_vm_set_display_mm(uint32_t width_mm, uint32_t height_mm);
 void henge_vm_key(uint16_t code, int down);

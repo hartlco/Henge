@@ -21,6 +21,14 @@ enum InstantResume {
     private static func ident(for mac: VirtualMac, ramMB: UInt64, cpus: Int, sound: Bool) -> String {
         "Henge mac \(mac.id.uuidString) ram \(ramMB) cpus \(cpus) "
             + "screen \(mac.screen.width)x\(mac.screen.height) retina \(mac.isRetina)" + (sound ? "" : " sound off")
+            + identity(of: mac)
+    }
+
+    /// A Mac that reports a Mac identity was started with that serial, model and en0 address; one that changed it
+    /// since starts from cold. Nothing for a Mac with the stock identity, so its saves from earlier builds still fit.
+    private static func identity(of mac: VirtualMac) -> String {
+        guard mac.useHardwareIdentity == true && mac.reportHostIdentity != true else { return "" }
+        return " identity \(mac.resolvedModelID) \(mac.resolvedSerial) \(mac.resolvedMacAddress)"
     }
 
     /// Why a saved Mac that is there does not fit this start: its memory size or other settings, or a build of Henge

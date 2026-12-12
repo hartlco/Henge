@@ -1814,6 +1814,14 @@ static int is_fp_insn(uint32_t insn) {
 
 /* Returns 1 if the instruction ends the block. */
 static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
+    /* One verified CSET in EL1: the helper lets the policy replace only the
+       answer observed by selected account/activation/cloud processes. */
+    if (insn == 0x1a9f07e8 && (e->flags & HV_BLOCK_EL1) && e->m->cpus[0] &&
+        e->m->compat_match && e->m->compat_match(e->m->cpus[0], pc)) {
+        e->mem_live = e->copy_live = 0; /* a helper call: x6, x7 and x15 no longer hold the guest's values */
+        put_helper(e, pc, insn, HV_OP_COMPAT);
+        return 0;
+    }
     HvInsnKind kind = hv_classify(insn);
     e->mem_live = e->copy_live;
     if (kind != HV_INSN_COPY) e->copy_live = 0;

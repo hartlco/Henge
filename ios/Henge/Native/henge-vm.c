@@ -44,11 +44,49 @@ void henge_vm_set_sound_device(int enabled) { omit_sound_device = !enabled; }
 
 /* What About This Mac reports (DeviceIdentity.swift): the device Henge runs on, as the guest sees it. */
 static char identity_soc[32], identity_name[32], identity_model[32];
+static char identity_board[32], identity_serial[32], identity_mlb[32];
+static uint8_t identity_mac[6];
+static int identity_has_mac;
+/* 1 once henge_vm_set_hardware_identity chose a Mac identity for the next boot; henge_vm_set_identity (the stock
+   identity, or the device's) clears it. */
+static int identity_platform;
+
+static int account_compat;
+
+void henge_vm_set_account_compat(int on) {
+    account_compat = on ? 1 : 0;
+    if (account_compat) fprintf(stderr, "henge: Apple Account compatibility is on for the next boot\n");
+}
 
 void henge_vm_set_identity(const char *soc_name, const char *product_name, const char *model_id) {
     snprintf(identity_soc, sizeof identity_soc, "%s", soc_name ? soc_name : "");
     snprintf(identity_name, sizeof identity_name, "%s", product_name ? product_name : "");
     snprintf(identity_model, sizeof identity_model, "%s", model_id ? model_id : "");
+    identity_board[0] = 0;
+    identity_serial[0] = 0;
+    identity_mlb[0] = 0;
+    identity_has_mac = 0;
+    identity_platform = 0;
+}
+
+void henge_vm_set_hardware_identity(const char *soc_name, const char *product_name, const char *model_id,
+                                    const char *board_id, const char *serial, const char *mac_en0,
+                                    const char *mlb) {
+    snprintf(identity_soc, sizeof identity_soc, "%s", soc_name ? soc_name : "");
+    snprintf(identity_name, sizeof identity_name, "%s", product_name ? product_name : "");
+    snprintf(identity_model, sizeof identity_model, "%s", model_id ? model_id : "");
+    snprintf(identity_board, sizeof identity_board, "%s", board_id ? board_id : "");
+    snprintf(identity_serial, sizeof identity_serial, "%s", serial ? serial : "");
+    snprintf(identity_mlb, sizeof identity_mlb, "%s", mlb ? mlb : "");
+    identity_platform = 1;
+    identity_has_mac = 0;
+    if (mac_en0 && *mac_en0) {
+        unsigned int b[6] = {0};
+        if (sscanf(mac_en0, "%2x:%2x:%2x:%2x:%2x:%2x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
+            for (int i = 0; i < 6; i++) identity_mac[i] = (uint8_t)b[i];
+            identity_has_mac = 1;
+        }
+    }
 }
 
 static void on_exit(int reason) {
@@ -213,10 +251,16 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
         return failed_start();
     }
     HvVmConfig c = {.rom = rom, .disk = disk, .aux = aux, .ecid = ecid, .seed = seed, .ram_mb = ram_mb, .ncpus = cpus, .log = 1,
-                    .omit_sound_device = omit_sound_device, .soc_name = identity_soc[0] ? identity_soc : NULL,
+                    .omit_sound_device = omit_sound_device, .account_compat = account_compat,
+                    .platform_identity = identity_platform,
+                    .soc_name = identity_soc[0] ? identity_soc : NULL,
                     .product_name = identity_name[0] ? identity_name : NULL,
                     .model_id = identity_model[0] ? identity_model : NULL,
+                    .serial = identity_serial[0] ? identity_serial : NULL,
+                    .mlb = identity_mlb[0] ? identity_mlb : NULL,
+                    .has_mac_en0 = identity_has_mac,
                     .jit_rx = jit->rx_addr, .jit_rw = jit->rw_addr, .jit_bytes = jit->size};
+    if (identity_has_mac) memcpy(c.mac_en0, identity_mac, 6);
     fprintf(stderr, "henge: booting with %d CPUs, %llu MB RAM, a %zu MB JIT region\n", cpus, (unsigned long long)ram_mb,
             jit->size >> 20);
     if (hv_vm_create(&c, err, errlen) != 0) return failed_start();

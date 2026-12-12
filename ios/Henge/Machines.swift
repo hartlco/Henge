@@ -1,40 +1,6 @@
 import Foundation
 import UIKit
 
-/// A Mac made on the Mac (HengeVM or Henge) and brought over: its boot ROM,
-/// disk and auxiliary storage, and the identity it was installed with.
-struct VirtualMac: Identifiable, Codable, Hashable {
-    var id = UUID()
-    var name: String
-    var ecid: UInt64
-    var seed: UInt64
-    var ramMB: Int
-    var diskBytes: Int64
-    var added = Date()
-    var osName: String?
-    var lastUsed: Date?
-    var soundEnabled: Bool?
-    /// The size macOS is told its screen is. Macs made before this was a choice have none: 16:9.
-    var screenWidth: Int?
-    var screenHeight: Int?
-    /// Use the iPad's native panel resolution and Retina density.
-    var retina: Bool?
-    /// About This Mac reports the device Henge runs on (its name and chip) instead of the
-    /// virtual Mac. nil/false: the vmapple identity. Applied at the next boot.
-    var reportHostIdentity: Bool?
-    /// With reportHostIdentity: also report the device's model identifier (hw.model).
-    /// Experimental — it may bring the device's icon, and may confuse macOS.
-    var reportHostModelID: Bool?
-    var isRetina: Bool { Device.isPad && (retina ?? false) }
-    var screen: (width: Int, height: Int) { isRetina ? Device.retinaScreen : (screenWidth ?? 1920, screenHeight ?? 1080) }
-    var aspect: CGFloat { CGFloat(screen.width) / CGFloat(screen.height) }
-
-    var directory: URL { Machines.directory(for: id) }
-    var rom: URL { directory.appendingPathComponent("AVPBooter.vmapple2.bin") }
-    var disk: URL { directory.appendingPathComponent("disk.img") }
-    var aux: URL { directory.appendingPathComponent("auxiliary.bin") }
-}
-
 /// How much RAM a Mac gets. The engine first asks the kernel to leave it out of Henge's footprint,
 /// which is allowed once a debugger has attached (how JIT is turned on). If that is refused it uses
 /// a file beside the disk: iOS's memory limit does not count a mapped file's pages either.

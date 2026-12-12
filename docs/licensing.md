@@ -17,6 +17,7 @@ the App Store.
 | libzip | BSD | `third_party/libzip` |
 | Mbed TLS | Apache-2.0 or GPL-2.0-or-later | `third_party/mbedtls` |
 | StikJIT (the Bitrise build applies `ci/stikjit-high-address.patch`) | MPL-2.0 | `ios/Henge/Resources/legal/` |
+| Code ported from JacobSalih/iDream (GPL-2.0), itself an aggregation of the community forks of this repository; per-file provenance is in the commit message | GPL-2.0 | `devices/platform.*`, `devices/serial.*`, `host/legacy_vmm*`, `host/dt_fixup.*` |
 | idevice | MIT | `ios/Henge/Resources/legal/` |
 | Pairing library's Rust crates | Listed per crate | `ios/Henge/Resources/legal/LICENSES-rppairing-crates.txt` |
 | libslirp, pcre2 | BSD | Prebuilt from Husk |

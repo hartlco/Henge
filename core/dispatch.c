@@ -924,6 +924,10 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     case HV_OP_EXCEPTION: {
         return hv_exception_insn(cpu, info->insn, info->pc); /* SVC: see hv_helper */
     }
+    case HV_OP_COMPAT:
+        cpu->x[8] = (cpu->nzcv & (1u << 30)) == 0;
+        if (cpu->m->compat_apply) cpu->m->compat_apply(cpu);
+        return 0;
     case HV_OP_ERET: {
         hv_eret(cpu);
         void *code = fast_resume(cpu);
