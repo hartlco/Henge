@@ -785,6 +785,13 @@ int hv_vm_sleep_wait(void) {
 
 static void start_sleep_monitor(void) {
     pthread_t t;
+    /* The tree watcher re-patches every millisecond until the first frame shown on a display layer, or for 120 s. A
+       Mac asleep took its tree long ago; without this, a sleep within two minutes of a boot with no layer (the lab's
+       CLI, issue #47) cost about 2 % of a core until the watcher gave up. */
+    if (dt_fixup_on) {
+        hv_dt_fixup_stop_asleep();
+        dt_fixup_on = 0;
+    }
     if (getenv("HV_SLEEP_LOG") && board.rtc)
         fprintf(stderr, "hengevm: sleep: PL031 MR %u (now %u); AVP RTC alarm %#llx control %#llx ints %#llx\n",
                 board.rtc->mr, (uint32_t)(time(NULL) + board.rtc->offset), (unsigned long long)board.avp_rtc[7],

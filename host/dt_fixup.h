@@ -58,6 +58,9 @@ int hv_dt_fixup_tree(uint64_t offset, uint64_t len);
 /* The guest's GPU has drawn: the kernel has the tree in its registry now.
    Logs what became of the rewrite. Does not wait for the scan thread (it runs on a guest CPU thread). */
 void hv_dt_fixup_stop(void);
+/* The Mac went to sleep: its kernel took the tree long ago. Ends the scan like hv_dt_fixup_stop, with its own log line,
+   so the 1 ms re-patch doesn't run on through the sleep. */
+void hv_dt_fixup_stop_asleep(void);
 /* Stops the scan and waits for its thread to end. Before the guest's RAM is freed: the thread reads and writes it,
    and a Mac stopped before its GPU drew (or within the vmm-present wait) still has it running. hv_dt_fixup_start
    calls it too, so a new machine never shares state with an old scan. Safe to call any number of times. */

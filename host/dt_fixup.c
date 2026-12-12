@@ -1614,6 +1614,13 @@ void hv_dt_fixup_stop(void) {
     active = 0;
 }
 
+void hv_dt_fixup_stop_asleep(void) {
+    if (!active) return;
+    fprintf(stderr, "hengevm: device tree: the Mac went to sleep %.0f s into the watch; it ends (%d string%s rewritten)\n",
+            now() - started, total_changed, total_changed == 1 ? "" : "s");
+    active = 0;
+}
+
 void hv_dt_fixup_join(void) {
     active = 0; /* quietly: the scan loops check it, so the thread leaves within a step */
     pthread_mutex_lock(&nap_mu);

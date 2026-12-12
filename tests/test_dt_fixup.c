@@ -232,6 +232,27 @@ static void test_final_tree(void) {
     free(ram);
 }
 
+/* A Mac that went to sleep ends the watch: its final tree is not re-patched any more. */
+static void test_stop_asleep(void) {
+    uint64_t size = 2 << 20;
+    uint8_t *ram = calloc(1, size);
+    CHECK(ram != NULL);
+    if (!ram) return;
+    b_vmapple("Apple Virtual Machine 1", NULL);
+    uint32_t total = get32(blob + 4);
+    memcpy(ram + 0x8000, blob, total);
+    CHECK(hv_dt_fixup_start(ram, size, 0, "iPhone 17 Pro", NULL) == 1);
+    CHECK(hv_dt_fixup_tree(0x8000, total) == 1);
+    hv_dt_fixup_poll();
+    CHECK(memmem(ram, size, "iPhone 17 Pro", 13));
+    hv_dt_fixup_stop_asleep();
+    memcpy(ram + 0x8000, blob, total); /* the stock tree again */
+    hv_dt_fixup_poll();
+    CHECK(!memmem(ram, size, "iPhone 17 Pro", 13));
+    hv_dt_fixup_stop_asleep(); /* a second time: nothing to end */
+    free(ram);
+}
+
 static void test_string_fallback(void) {
     uint64_t size = 2 << 20;
     uint8_t *ram = calloc(1, size);
@@ -1110,6 +1131,7 @@ int main(void) {
     test_scan();
     test_oversized_slot();
     test_final_tree();
+    test_stop_asleep();
     test_string_fallback();
     test_header_snapshot();
     test_name_at_block_end();
