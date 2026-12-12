@@ -39,6 +39,12 @@ void hv_eret(HvCpu *cpu);
 /* SVC, HVC (PSCI), SMC, BRK, HLT at pc. Returns 1: the block always leaves. */
 int hv_exception_insn(HvCpu *cpu, uint32_t insn, uint64_t pc);
 
+/* A wake from guest sleep can hold back the time asleep (counter ticks) until the guest's next PSCI CPU_ON, when its
+   kernel has restarted its timebase and starts the other CPUs; the virtual counter then steps forward by that much
+   on every CPU. hv_psci_take_held_jump returns what is still held and drops it. See host/vm.c, hv_vm_continue. */
+void hv_psci_hold_counter_jump(uint64_t ticks);
+uint64_t hv_psci_take_held_jump(void);
+
 /* Prints x0-x3 and the strings they point to (bring-up aid). */
 void hv_debug_args(HvCpu *cpu);
 

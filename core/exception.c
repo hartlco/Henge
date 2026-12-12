@@ -9,6 +9,7 @@
 #include "machine.h"
 #include "dispatch.h"
 #include "mmu.h"
+#include "sysreg.h"
 
 /* Only EL0 and EL1 exist for the guest; HengeVM plays EL2 (PSCI over HVC, as
    QEMU's vmapple machine sets up) and there is no EL3. */
@@ -129,6 +130,16 @@ static HvCpu *cpu_by_mpidr(HvMachine *m, uint64_t mpidr) {
     return NULL;
 }
 
+static _Atomic uint64_t held_jump;
+
+void hv_psci_hold_counter_jump(uint64_t ticks) {
+    atomic_fetch_add(&held_jump, ticks);
+}
+
+uint64_t hv_psci_take_held_jump(void) {
+    return atomic_exchange(&held_jump, 0);
+}
+
 /* PSCI 1.0. */
 static uint64_t psci(HvCpu *cpu, uint64_t fn) {
     static int log = -1;
@@ -181,6 +192,17 @@ static uint64_t psci(HvCpu *cpu, uint64_t fn) {
         }
         uint64_t mpidr = t->mpidr, entry = cpu->x[2], context = cpu->x[3];
         if ((uint32_t)fn == 0x84000003) entry = (uint32_t)entry, context = (uint32_t)context;
+        uint64_t jump = hv_psci_take_held_jump();
+        if (jump) {
+            /* The other CPUs are off (the kernel stopped them for sleep), so they all start from m->cntvoff. */
+            HvMachine *m = cpu->m;
+            m->cntvoff -= jump;
+            for (int i = 0; i < m->ncpus; i++)
+                if (m->cpus[i]) m->cpus[i]->cntvoff = m->cntvoff;
+            if (m->log)
+                fprintf(stderr, "hengevm: wake: the guest's counter steps %.1f s forward at its first CPU_ON (time asleep)\n",
+                        (double)jump / HV_CNTFRQ);
+        }
         /* As at reset: EL1h, MMU and caches off, everything masked. Its thread
            waits on wake_mu, so it cannot see the CPU half reset. */
         pthread_mutex_lock(&t->pc_state->wake_mu);

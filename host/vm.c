@@ -23,6 +23,7 @@
 #include "csr.h"
 #include "dispatch.h"
 #include "dt_fixup.h"
+#include "exception.h"
 #include "mmu.h"
 #include "legacy_vmm.h"
 #include "net_slirp.h"
@@ -812,6 +813,9 @@ int hv_vm_finish_pause(void) {
     kicker_started = 0;
     memset(secondary_started, 0, sizeof secondary_started);
     if (!all_saving()) return -1;
+    /* A wake's time asleep the guest has not collected yet (no CPU_ON since): a save keeps it in the counter; another
+       guest sleep keeps holding it for the next wake. */
+    if (atomic_load(&cpus[0].halted) != HV_HALT_SLEEP) m.cntvoff -= hv_psci_take_held_jump();
     paused_counter = hv_counter() - m.cntvoff;
     struct timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
@@ -903,7 +907,19 @@ int hv_vm_continue(void) {
         primary_started = 0;
     }
     int was_sleeping = atomic_load(&sleeping);
-    m.cntvoff = hv_counter() - hv_vm_resume_counter(paused_counter, paused_wall_ns);
+    uint64_t resume_at = hv_vm_resume_counter(paused_counter, paused_wall_ns);
+    if (was_sleeping && ncpus > 1 && !board.avp_rtc[3] && !board.avp_rtc[4]) {
+        /* A kernel that never set up the AVP RTC (13.x, with ApplePL031RTC) counts no time asleep: on wake it
+           restarts mach_absolute_time where it stopped, and takes the time slept from the RTC driver's monotonic
+           clock, which ApplePL031RTC derives from that same timebase, so it is always 0 ("defaulting sleep time to
+           zero"); the calendar fell behind by every sleep (issue #47 lab). 14.6.1 and later read the counter
+           itself. So the counter resumes where it stopped and steps forward by the time asleep at the kernel's
+           first CPU_ON, after its timebase restart: mach_absolute_time then carries the time asleep, as after a
+           pause, and the calendar with it. */
+        hv_psci_hold_counter_jump(resume_at - paused_counter);
+        resume_at = paused_counter;
+    }
+    m.cntvoff = hv_counter() - resume_at;
     for (int i = 0; i < ncpus; i++) {
         cpus[i].cntvoff = m.cntvoff;
         atomic_store(&cpus[i].halted, HV_HALT_NONE);

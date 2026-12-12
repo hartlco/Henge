@@ -220,6 +220,35 @@ int main(void) {
         check("suspend", "wake entry retained", c.sleep_entry, 0x12340000);
     }
 
+    /* A wake's held time asleep: the first CPU_ON steps every CPU's counter forward once (issue #47, 13.x). */
+    {
+        static HvCpu sec;
+        c.halted = HV_HALT_NONE;
+        c.mpidr = 0x80000000;
+        hv_cpu_reset_index(&sec, &m, 1);
+        sec.mpidr = 0x80000001;
+        sec.off = sec.parked_off = 1;
+        uint64_t before = m.cntvoff;
+        c.cntvoff = m.cntvoff;
+        hv_psci_hold_counter_jump(30 * 24000000ull);
+        c.x[0] = 0xc4000003, c.x[1] = 0x80000001, c.x[2] = 0x1000, c.x[3] = 7;
+        hv_exception_insn(&c, 0xd4000002, c.pc);
+        check("held jump", "CPU_ON succeeded", c.x[0], 0);
+        check("held jump", "machine counter 30 s later", before - m.cntvoff, 30 * 24000000ull);
+        check("held jump", "calling CPU stepped too", c.cntvoff, m.cntvoff);
+        check("held jump", "started CPU starts from it", sec.cntvoff, m.cntvoff);
+        check("held jump", "started CPU entry and context", sec.pc == 0x1000 && sec.x[0] == 7, 1);
+        sec.off = sec.parked_off = 1;
+        c.x[0] = 0xc4000003, c.x[1] = 0x80000001, c.x[2] = 0x1000, c.x[3] = 7;
+        hv_exception_insn(&c, 0xd4000002, c.pc);
+        check("held jump", "second CPU_ON steps nothing", before - m.cntvoff, 30 * 24000000ull);
+        check("held jump", "nothing left held", hv_psci_take_held_jump(), 0);
+        hv_psci_hold_counter_jump(5);
+        check("held jump", "take returns and drops", hv_psci_take_held_jump() + hv_psci_take_held_jump(), 5);
+        m.cntvoff = before;
+        c.cntvoff = before;
+    }
+
     /* Self-modifying code runs from a writable copy. */
     const TestProgram *smc_progs[2];
     static const TestProgram smc1 = TEST_PROGRAM(p_smc), smc2 = TEST_PROGRAM(p_smc_nomaint);
