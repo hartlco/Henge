@@ -59,9 +59,10 @@ and the CPU number; a non-boot CPU takes the `CPU_OFF` branch, and CPU 0 takes
 - The wake thread polls every 100 ms for input (`hv_vm_wake_input`, called by every
   input function), a pending PL031 alarm (`hv_pl031_alarm_pending`), or
   `HV_SLEEP_TIMEOUT` (lab safety net). It then calls `hv_vm_continue`.
-- `hv_vm_continue` advances `cntvoff` by the wall time asleep, resets CPU 0 with
-  `hv_cpu_reset_index` (MMU and caches off, MPIDR kept) and sets its PC to
-  `sleep_entry`. The kernel's low reset vector finds the boot CPU's sleep token and
+- `hv_vm_continue` moves the guest's counter on by the wall time asleep (for a
+  13.x kernel it holds that step until the kernel's first `CPU_ON`; see Kernels
+  and installers below), resets CPU 0 with `hv_cpu_reset_index` (MMU and caches
+  off, MPIDR kept) and sets its PC to `sleep_entry`. The kernel's low reset vector finds the boot CPU's sleep token and
   restores the context there. The secondary threads are created again and wait for
   the kernel's `PSCI CPU_ON`, exactly as at boot.
 - To macOS every wake from `SYSTEM_SUSPEND` is a **dark wake**. The platform gives
@@ -83,20 +84,116 @@ and the CPU number; a non-boot CPU takes the `CPU_OFF` branch, and CPU 0 takes
   re-enumerates the keyboard, trackpad and pointer. A port reset in
   `devices/xhci.c` reads PR set for 10 ms and then ends with one port event, as on a
   real root port. It used to end inside the write that started it, and macOS then
-  reset the same port about 5,000 times in a row (13.6 and 14.6.1 in the lab, at
-  every boot and every wake). Each reset posted an event, and the event ring
-  overflowed. The model wrote on past the driver's dequeue pointer, so the driver's
-  next TRB carried the wrong cycle bit and it missed every later event. The Enable
+  reset the same port thousands of times in a row (14.6.1 in the lab, at every
+  boot and every wake; 10,000 resets in about 4 s after one wake). Each reset
+  posted an event, and the event ring overflowed. The model wrote on past the
+  driver's dequeue pointer, so the driver's next TRB carried the wrong cycle bit
+  and it missed every later event. The Enable
   Slot or Stop Endpoint after the storm then timed out after 2 s
   (`AppleUSBXHCICommandRing … timeout`), and the driver aborted the command ring
-  and reset the controller, up to three times in one boot. On 14.6.1 the keyboard
-  took its first report 10.4 s after a wake. Now a full ring takes an Event Ring
-  Full Error in its last free slot and nothing more until the driver moves ERDP
-  (`interrupter N's event ring is full` in the log). With the reset fix, the same
-  boot does five resets per port, no controller reset and no command timeout, and
-  the keyboard answers 1 s after a key wake.
+  and reset the controller again: five or six times in a boot and once or twice
+  after a wake, on top of the one reset the driver always does when it starts. On
+  14.6.1 the keyboard took its first report 10.4 s after a wake. Now a full ring
+  takes an Event Ring Full Error in its last free slot and nothing more until the
+  driver moves ERDP (`interrupter N's event ring is full` in the log). With the
+  reset fix, 13.6 and 14.6.1 do five resets per port at each boot and wake, one
+  controller reset (the start) and no command timeout, and the keyboard answers
+  1 s after a key wake.
+- The device-tree watcher (`host/dt_fixup.c`) re-patches the guest's tree every
+  millisecond until the first frame reaches a display, for at most 120 s. A Mac
+  that went to sleep before that kept it polling, at about 2 % of a host core
+  (issue #47 lab, where the CLI shows no display). The watch now ends when the
+  guest sleeps (`device tree: the Mac went to sleep N s into the watch`); the
+  kernel has read the tree long before it can sleep.
 - The app's `henge_vm_pause` refuses to snapshot a machine that is asleep; a sleeping
   Mac stays in memory and wakes where it is.
+
+## Kernels and installers (issue #47)
+
+Each kernel was installed with the engine, set up in Setup Assistant (the Lab
+account, no Apple Account) and run through three sleep cycles: one in the first
+boot, two after a restart. A cycle runs `pmset sleepnow`, waits until the engine
+logs `asleep`, measures the engine's host CPU for 20 s and sends a key 30 s
+after the sleep (110 s in the cycle that first schedules a wake). A guest daemon
+records the boot time, a marker file, the wake reason, the kernel and powerd
+logs, network and disk after the wake, and whether the Mac is still awake 35 s
+later. The host takes screenshots before and after. The runs are in
+`build/ipad-efficiency/kernels47/runs` (see Lab).
+
+| | 13.6 (22G120) | 14.6.1 (23G93) | 15.6.1 (24G90) | 26.6.2 (25G83) | 27.2 (26B123) |
+|---|---|---|---|---|---|
+| `PSCI_FEATURES(0xc400000e)` | 0 | 0 | 0 | 0 | 0 |
+| `SYSTEM_SUSPEND` with a wake entry | yes | yes | yes | yes | yes |
+| Same boot, desktop, network, disk after a key wake | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 |
+| Stayed awake (dark wake became a full wake) | 3/3 | 3/3 | 3/3 | 3/3 | 3/3 |
+| Keyboard answers after the wake | 1.0 s | 1.0 s | 1.0 s | 0.4–1.0 s | 0.4–1.0 s |
+| Host CPU asleep (20 s) | 0.00 % | 0.00 %* | 0.00–0.05 % | 0.00–0.05 % | 0.05–0.10 % |
+| `IOCPUSleepKernel` enter → exit | 9–20 ms | 15–67 ms | 34–48 ms | 13–26 ms | 8–91 ms |
+| Sleep notifications over 1 s | none | systemstats, powerd 9.1 s (once) | wifip2pd timed out, 30 s (once) | wifip2pd timed out, 30 s (once); timed, powerd 3.3 s | wifip2pd timed out, 30 s (once); seld 3.6–8.4 s |
+| `hostBridge` preventSleep cancels | none | none | none | none | none |
+| RTC driver | `ApplePL031RTC` | `AppleVirtualPlatformRTC` | `AppleVirtualPlatformRTC` | `AppleVirtualPlatformRTC` | `AppleVirtualPlatformRTC` |
+| PL031 MR programmed | no (LR, IMSC only) | no (no PL031 driver loads) | no (same) | no (same) | no (no PL031 access at all) |
+| Wake reason | DarkWake from Invalid | DarkWake from Invalid | DarkWake from Invalid | DarkWake from Invalid | DarkWake from Invalid |
+| Clock right after a wake | yes, with the fix below (was: no) | yes | yes | yes | yes |
+| Installer: time, suspend | 35 min alone, 56 min next to another, none | 33 min, none | 38 min, none | ~80 min (two at once), none | 118 min (two at once), none |
+
+\* 1.8–2.2 % in sleeps that began within 120 s of a boot: the device-tree watcher
+(above), fixed.
+
+Per kernel:
+
+- **13.6 (22G120)** counted no time asleep: after each wake its calendar was
+  behind by the time slept (`kern.sleeptime` equals `kern.waketime`; two sleeps
+  left it 144 s behind, and network time had not corrected it a minute later).
+  The cause is in the guest kernel. 13.6 has no continuous hardware clock: at a
+  wake it restarts `mach_absolute_time` where it stopped and takes the time
+  asleep from the RTC driver's monotonic clock (`kern.monotonicclock_usecs`).
+  `ApplePL031RTC` computes that clock as the RTC's reading at boot plus
+  `mach_continuous_time()` since, and on 13.6 `mach_continuous_time()` is
+  `mach_absolute_time()` plus the very time asleep being computed, so it always
+  finds zero (the kernel logs `WARNING: last wake monotonic-sys time … is
+  greater then current monotonic-sys time …, defaulting sleep time to zero`).
+  The PL031 isn't read at a wake. 14.6.1 and later read the counter itself and
+  get it right. Henge now handles it in `hv_vm_continue`: for a kernel that
+  never set up the AVP RTC (13.x) the counter resumes where it stopped and
+  steps forward by the time asleep at the kernel's first `CPU_ON`, after its
+  timebase restart (`wake: the guest's counter steps N s forward at its first
+  CPU_ON`). `mach_absolute_time` then carries the sleep as after a pause, and
+  the calendar with it. In the lab the clock was then 0 s off the host's after
+  31, 110 and 31 s sleeps (before: −31, −114, −144 s), and every wake still
+  stayed awake. On 13.6 `IOCPUSleepKernel` enter → exit now spans the sleep.
+  13.6 also reports AC power at 0 % (it doesn't read Henge's battery).
+- **14.6.1 (23G93)** is where the xHCI reset storm showed (see above): before the
+  fix the keyboard took its first report 10.4 s after one wake and the driver
+  reset the controller five or six extra times per boot. On that engine one
+  `pmset sleepnow` in a slow first boot (7 minutes) returned `0xe00002e2` after
+  107 s; the retry slept, and it was not seen again.
+- **15.6.1 (24G90)** went back to sleep after display-on key wakes before the
+  dark-wake fix (see above). With it, five of five wakes stayed awake.
+- **15.6.1, 26.6.2 and 27.2**: one sleep in three began about 30 s after `pmset
+  sleepnow`, because `wifip2pd` (Wi-Fi peer-to-peer) let its sleep notification
+  time out (`wifip2pd timed out(30000 ms)` in `pmset -g log`). The VM has no
+  Wi-Fi. The sleep still happened, and app auto-sleep's 60 s check (issue #48)
+  covers the delay.
+- **26.6.2 (25G83)** asks for the full wake 160–990 ms after the wake. A `sync
+  timed out: 5 sec` line before one sleep (also once on 15.6.1) did not stop it.
+- **27.2 (26B123)**: behaves like 26.6.2. It loads no PL031 driver and never
+  touches the PL031 (`HV_RTC_LOG=2` logged no access).
+
+Installers: every restore OS queries `PSCI_FEATURES` for `0x84000002` and
+`0xc400000e` (supported), starts three secondaries with `CPU_ON` and ends with
+`SYSTEM_RESET` (13.6's was stopped by the host right after "Restore Finished");
+none calls `SYSTEM_SUSPEND`. Henge's device-tree fixup is off for installs, so
+`sleep-disabled` stays set in the restore OS. App auto-sleep (issue #48) can't
+act during an install: it needs a Henge Helper answer, and an install never
+snapshots. The first 13.6 install (old xHCI model) failed 31 minutes in when the
+usbmux stream from the host to the restore OS lost a packet (`detected duplicate
+packet`); the second try installed.
+
+Setup Assistant in the lab: "Creating account…" hung with the guest's clock
+stopped on 14.6.1 and 26.6.2 (8 minutes and more). 13.6 took seconds, and 27.2
+about 3 minutes with its clock running. Stopping the VM and booting again
+worked; the account existed and Setup Assistant went on at the Terms.
 
 ## Automatic sleep (issue #48)
 
@@ -208,18 +305,46 @@ macOS VM, `run.py`, and a guest script that runs at login. The useful runs:
 - Three sleep/wake cycles ran in one session; each `SYSTEM_SUSPEND` logged the same
   wake entry and each key woke the Mac.
 
-The scheduled-wake (`pmset schedule wake`) test is still open on this kernel
-(24G90): the guest's `ApplePL031RTC::setAlarmEnable` and
-`AppleVirtualPlatformRTC::setAlarmEnable` are no-ops, so `pmset schedule wake`
-does not program the PL031 match register; the AVP RTC plugin message the PM sends
-would need the host-side identity service. The PL031 path is implemented and is
-covered by the input/timeout tests; the five-kernel/installer matrix from the issue
-is still to run.
+The five-kernel matrix of issue #47 is in `build/ipad-efficiency/kernels47`
+(local, not committed):
+
+- `install.py VER` restores `ipsw/VER.ipsw` onto a fresh 64 GB disk with the
+  engine and `HV_PSCI_LOG=1`. That boot of the restore OS is the installer test.
+- `rec/boot.py` and `rec/step.sh` drive Setup Assistant by screenshots and clicks
+  (the Lab account, no Apple Account, analytics off). The guest's volumes are
+  encrypted with the VM's own SEP key and stay locked to the host, so the lab
+  daemon goes in from the guest: `curl -s http://10.0.2.4/k47-install.sh | sudo sh`
+  in Terminal.
+- `matrix.py VER TAG` boots a clone with `share/`, where `k47.sh` runs as root at
+  every boot, and plays the iPad: it waits for `asleep`, measures the engine's
+  host CPU for 20 s, and sends a key 30 s later (100 s in the cycle that
+  schedules a wake). `chain.sh` adds a `sample` of the engine at the first sleep.
+  `HV_RTC_LOG=1` logs every guest write to the PL031 (`=2` also its DR reads), and
+  `HV_XHCI_LOG=1` every xHCI register write and command. Before and after each
+  cycle the daemon uploads `results/clock-…-GUESTDATE.txt`; the file's host time
+  less the guest date in its name is the guest clock's error.
+
+`pmset schedule wake` is accepted on every kernel, but no kernel arms an alarm
+Henge can see. 13.6 (`ApplePL031RTC`) writes LR and IMSC but never MR. 14.6.1
+and later use `AppleVirtualPlatformRTC`: they leave the PL031 alone, and the AVP
+RTC alarm stays disabled (`0xffffffffffffff`). Their PM hands the wake time to
+the host's AVP RTC plugin, which Henge doesn't implement, so a scheduled wake
+never fires. That is issue #46. The matrix's scheduled-wake cycle ends with its
+key after 100 s.
 
 ## Tests
 
 - `tests/test_exc.c`: `PSCI_FEATURES` for both `SYSTEM_SUSPEND` IDs and
   `NODE_HW_STATE`, an unknown ID returns `-1`, and `SYSTEM_SUSPEND` stores x1 in
-  `sleep_entry` and halts with `HV_HALT_SLEEP`.
+  `sleep_entry` and halts with `HV_HALT_SLEEP`. A held counter step moves every
+  CPU's counter at the first `CPU_ON` and not at the second, and the started CPU
+  starts from it.
 - `tests/test_dt_fixup.c`: a `/defaults/sleep-disabled` property is cleared in place
   (4-byte value, second pass no-op), and that fixup alone keeps the tree scan active.
+  After `hv_dt_fixup_stop_asleep` a fresh copy of the tree stays unpatched, and a
+  second call is harmless (`test_stop_asleep`).
+- `tests/test_devices.c`: a key for a keyboard whose port is in U3 moves only that
+  port to Resume with a link change, once (`test_xhci_remote_wake`). A port reset
+  reads PR set, then ends 10 ms later enabled in U0 with one port event, and a
+  four-TRB event ring takes two events and an Event Ring Full Error, drops the
+  next, and takes events again once ERDP moves (`test_xhci_port_reset`).
