@@ -21,10 +21,13 @@ enum {
     TRB_NORMAL = 1, TRB_SETUP = 2, TRB_DATA = 3, TRB_STATUS = 4, TRB_LINK = 6, TRB_EVENT_DATA = 7, TRB_NOOP = 8,
     TRB_ENABLE_SLOT = 9, TRB_DISABLE_SLOT = 10, TRB_ADDRESS_DEVICE = 11, TRB_CONFIGURE_EP = 12, TRB_EVALUATE_CTX = 13,
     TRB_RESET_EP = 14, TRB_STOP_EP = 15, TRB_SET_TR_DEQUEUE = 16, TRB_RESET_DEVICE = 17, TRB_NOOP_CMD = 23,
-    TRB_TRANSFER_EVENT = 32, TRB_CMD_COMPLETION = 33, TRB_PORT_STATUS = 34,
+    TRB_TRANSFER_EVENT = 32, TRB_CMD_COMPLETION = 33, TRB_PORT_STATUS = 34, TRB_HOST_CONTROLLER = 37,
 };
 /* Completion codes. */
-enum { CC_SUCCESS = 1, CC_TRB_ERROR = 5, CC_STALL = 6, CC_SLOTS_FULL = 9, CC_SLOT_NOT_ENABLED = 11, CC_SHORT_PACKET = 13, CC_CONTEXT_STATE = 19 };
+enum {
+    CC_SUCCESS = 1, CC_TRB_ERROR = 5, CC_STALL = 6, CC_SLOTS_FULL = 9, CC_SLOT_NOT_ENABLED = 11, CC_SHORT_PACKET = 13,
+    CC_CONTEXT_STATE = 19, CC_EVENT_RING_FULL = 21,
+};
 
 /* PORTSC bits. */
 #define PORT_CCS (1u << 0)
@@ -208,9 +211,31 @@ static void load_segment(HvXhci *x, struct HvXhciIntr *it) {
     it->index = 0;
 }
 
+/* Free slots before a one-segment event ring is full: the driver reads next at ERDP, and the slot just before it stays
+   empty, as an empty ring is one whose enqueue slot is ERDP. -1 if this can't tell (several segments, ERDP elsewhere). */
+static int64_t ring_room(struct HvXhciIntr *it) {
+    uint64_t dq = it->erdp & ~0xfull;
+    if (it->erstsz != 1 || dq < it->seg_base || dq >= it->seg_base + 16ull * it->seg_size) return -1;
+    int64_t n = it->seg_size, d = (int64_t)((dq - it->seg_base) / 16);
+    return ((d - (int64_t)it->index - 1) % n + n) % n;
+}
+
 static void event_to(HvXhci *x, int target, uint64_t param, uint32_t status, uint32_t control) {
     struct HvXhciIntr *it = &x->intr[target < HV_XHCI_INTRS ? target : 0];
     if (!it->erstsz || !it->seg_size) return;
+    /* A full ring takes an Event Ring Full Error in its last free slot and nothing more until the driver reads on
+       (xHCI 4.9.4). Writing on would lap the driver: the TRB it reads next would carry the wrong cycle bit, and every
+       later event, command completions too, went unseen until it reset the controller (issue #47 lab: thousands of
+       port events from a reset loop, then an Enable Slot that timed out after 2 s, three times in one boot). */
+    int64_t room = ring_room(it);
+    if (room == 0) return;
+    if (room == 1) {
+        fprintf(stderr, "hengevm: xhci: interrupter %d's event ring is full; events are dropped until the guest reads on\n",
+                (int)(it - x->intr));
+        param = 0;
+        status = (uint32_t)CC_EVENT_RING_FULL << 24;
+        control = TRB_HOST_CONTROLLER << 10;
+    }
     uint32_t trb[4] = {(uint32_t)param, (uint32_t)(param >> 32), status, (control & ~1u) | (uint32_t)it->pcs};
     wr(x, it->seg_base + 16ull * it->index, trb, 16);
     if (++it->index == it->seg_size) { /* next segment, or wrap and flip the cycle */
@@ -766,15 +791,36 @@ static void port_connect(HvXhci *x) {
     for (int p = 0; p < HV_XHCI_PORTS; p++) port_set(x, p, 1);
 }
 
+/* A USB 2 port reset ends 10 ms after the driver starts it: the port is enabled, in U0, with the reset change and an
+   event (xHCI 4.19.1.2; a real root port drives reset for 50 ms). Ending it at once, in the write that starts it, sent
+   macOS into a loop (issue #47 lab, 14.6.1): it reset the same port thousands of times in a row, each with an event,
+   at every boot and every wake. Run from the PORTSC read and the poll, so a driver that waits on either sees it end. */
+#define PORT_RESET_NS 10000000ull
+
+/* When each port's reset began (CLOCK_UPTIME_RAW ns). Kept out of HvXhci, whose layout a saved Mac's file records:
+   a new field there would refuse every paused Mac saved by an earlier build. One controller a process; a Mac
+   restored in the middle of a reset (PR set) ends it at the first poll. */
+static uint64_t port_reset_at[HV_XHCI_PORTS];
+
+static void port_resets(HvXhci *x) {
+    uint64_t now = 0;
+    for (int p = 0; p < HV_XHCI_PORTS; p++) {
+        if (!(x->portsc[p] & PORT_PR)) continue;
+        if (!now) now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now - port_reset_at[p] < PORT_RESET_NS) continue;
+        x->portsc[p] = (x->portsc[p] & ~(PORT_PR | 0xfu << PORT_PLS_SHIFT)) | PORT_PED | PORT_PRC;
+        port_event(x, p);
+    }
+}
+
 static void port_write(HvXhci *x, int p, uint32_t v) {
     if (xlog()) fprintf(stderr, "xhci: portsc write %08x (was %08x)\n", v, x->portsc[p]);
     uint32_t s = x->portsc[p];
     s &= ~(v & PORT_CHANGES); /* write 1 to clear */
     if (v & PORT_PED) s &= ~PORT_PED;
-    if (v & PORT_PR) { /* reset: enabled, in U0 */
-        s = (s & ~(0xfu << PORT_PLS_SHIFT)) | PORT_PED | PORT_PRC;
-        x->portsc[p] = s;
-        port_event(x, p);
+    if (v & PORT_PR) { /* reset: PR reads set, the port disabled, until port_resets() ends it */
+        x->portsc[p] = (s & ~PORT_PED) | PORT_PR;
+        port_reset_at[p] = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         return;
     }
     if ((v & PORT_LWS) && (s & PORT_CCS)) {
@@ -871,6 +917,7 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
         }
     } else if (off >= PORTREGS && off < PORTREGS + 16u * HV_XHCI_PORTS) {
         int p = (int)(off - PORTREGS) / 16;
+        port_resets(x);
         v = (off - PORTREGS) % 16 == 0 ? x->portsc[p] : 0;
     } else if (off >= RT && off < RT + 0x20 + 32u * HV_XHCI_INTRS) {
         if (off - RT < 0x20) return 0; /* MFINDEX */
@@ -1245,6 +1292,7 @@ static void remote_wake(HvXhci *x) {
 
 void hv_xhci_poll(HvXhci *x) {
     if (!x) return;
+    port_resets(x);
     remote_wake(x);
     for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++)
         if (x->slots[slot].dev >= 0) run_ep_in(x, slot);

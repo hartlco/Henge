@@ -142,6 +142,50 @@ static void wr8(uint64_t pa, uint8_t v) { hv_phys_write(&m, pa, &v, 1); }
 static void wr64(uint64_t pa, uint64_t v) { hv_phys_write(&m, pa, &v, 8); }
 static uint8_t *ram(uint64_t pa) { return hv_phys_ptr(&m, pa, 1); }
 
+/* A port reset reads PR set for 10 ms, then ends with the port enabled in U0 and one port event. A full event ring
+   takes an Event Ring Full Error in its last free slot and nothing more until the driver moves ERDP. */
+static void test_xhci_port_reset(void) {
+    HvXhci *x = board.usb;
+    struct HvXhciIntr saved_intr = x->intr[0];
+    uint32_t saved_port = x->portsc[0];
+    uint64_t seg = VMAPPLE_MEM + 0x5000000, erst = seg + 0x1000;
+    memset(ram(seg), 0, 4 * 16);
+    wr64(erst, seg);
+    wr64(erst + 8, 4); /* a four-TRB segment */
+    x->intr[0] = (struct HvXhciIntr){.erstsz = 1, .erstba = erst, .erdp = seg, .seg_base = seg, .seg_size = 4, .pcs = 1};
+    const uint64_t portsc = 0x440;
+    x->portsc[0] = 1u << 9 | 1u | 1u << 10 | 7u << 5; /* powered, connected, full speed, Polling */
+    x->pci.bar_write(&x->pci, 0, portsc, 1u << 9 | 1u << 4, 4);
+    uint32_t s = (uint32_t)x->pci.bar_read(&x->pci, 0, portsc, 4);
+    check("xhci: a port reset reads PR set at first", s >> 4 & 1, 1);
+    check("xhci: with no reset change yet", s >> 21 & 1, 0);
+    check("xhci: no event yet", rd32(seg + 12) & 1, 0);
+    usleep(12000);
+    s = (uint32_t)x->pci.bar_read(&x->pci, 0, portsc, 4);
+    check("xhci: 10 ms later the reset has ended", s >> 4 & 1, 0);
+    check("xhci: the port is enabled", s >> 1 & 1, 1);
+    check("xhci: in U0", s >> 5 & 0xf, 0);
+    check("xhci: with the reset change", s >> 21 & 1, 1);
+    check("xhci: and one port status event", rd32(seg + 12) >> 10 & 0x3f, 34);
+    check("xhci: for port 1", rd8(seg + 3), 1);
+    x->pci.bar_read(&x->pci, 0, portsc, 4);
+    check("xhci: only one", rd32(seg + 16 + 12) & 1, 0);
+    /* Two more events fill the four-TRB ring: the second of them becomes the Event Ring Full Error. */
+    x->pci.bar_write(&x->pci, 0, portsc, 0, 4); /* power off: an event */
+    x->pci.bar_write(&x->pci, 0, portsc, 1u << 9, 4); /* power on: the ring is full */
+    check("xhci: the second port event is written", rd32(seg + 16 + 12) >> 10 & 0x3f, 34);
+    check("xhci: the last free slot takes Event Ring Full", rd32(seg + 32 + 12) >> 10 & 0x3f, 37);
+    check("xhci: with its completion code", rd32(seg + 32 + 8) >> 24, 21);
+    x->pci.bar_write(&x->pci, 0, portsc, 0, 4);
+    check("xhci: a full ring takes nothing more", rd32(seg + 48 + 12) & 1, 0);
+    check("xhci: and the driver's next TRB is untouched", rd32(seg + 12) >> 10 & 0x3f, 34);
+    x->intr[0].erdp = seg + 48; /* the driver read three */
+    x->pci.bar_write(&x->pci, 0, portsc, 1u << 9, 4);
+    check("xhci: once the driver reads on, events go in again", rd32(seg + 48 + 12) >> 10 & 0x3f, 34);
+    x->intr[0] = saved_intr;
+    x->portsc[0] = saved_port;
+}
+
 #define ICC(op0, op1, crn, crm, op2) ((op0) << 14 | (op1) << 11 | (crn) << 7 | (crm) << 3 | (op2))
 #define ICC_IAR1 ICC(3, 0, 12, 12, 0)
 #define ICC_EOIR1 ICC(3, 0, 12, 12, 1)
@@ -1737,6 +1781,7 @@ int main(void) {
     test_gpu_task_pages();
     test_scroll_pair();
     test_xhci_remote_wake();
+    test_xhci_port_reset();
     test_sound_wakes();
 
     hv_disk_close(&root);

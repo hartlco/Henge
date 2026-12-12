@@ -79,6 +79,22 @@ and the CPU number; a non-boot CPU takes the `CPU_OFF` branch, and CPU 0 takes
   with the display on (`pmset sleepnow`, Apple menu → Sleep) went back to sleep
   20 s later, and the old display-off retry never ran because no display-off had
   come. Whether the user's own key promoted a wake was down to timing.
+- After a wake macOS powers the xHCI ports up again and resets each one before it
+  re-enumerates the keyboard, trackpad and pointer. A port reset in
+  `devices/xhci.c` reads PR set for 10 ms and then ends with one port event, as on a
+  real root port. It used to end inside the write that started it, and macOS then
+  reset the same port about 5,000 times in a row (13.6 and 14.6.1 in the lab, at
+  every boot and every wake). Each reset posted an event, and the event ring
+  overflowed. The model wrote on past the driver's dequeue pointer, so the driver's
+  next TRB carried the wrong cycle bit and it missed every later event. The Enable
+  Slot or Stop Endpoint after the storm then timed out after 2 s
+  (`AppleUSBXHCICommandRing … timeout`), and the driver aborted the command ring
+  and reset the controller, up to three times in one boot. On 14.6.1 the keyboard
+  took its first report 10.4 s after a wake. Now a full ring takes an Event Ring
+  Full Error in its last free slot and nothing more until the driver moves ERDP
+  (`interrupter N's event ring is full` in the log). With the reset fix, the same
+  boot does five resets per port, no controller reset and no command timeout, and
+  the keyboard answers 1 s after a key wake.
 - The app's `henge_vm_pause` refuses to snapshot a machine that is asleep; a sleeping
   Mac stays in memory and wakes where it is.
 
