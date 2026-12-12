@@ -41,6 +41,34 @@ static void check(const char *what, uint64_t got, uint64_t want) {
     }
 }
 
+/* A key for a keyboard the Mac suspended (its port in U3, as through guest sleep) signals remote wakeup: the port
+   goes to Resume with a link change. Halted, the controller only latches it (no event ring here). */
+static void test_xhci_remote_wake(void) {
+    HvXhci *x = board.usb;
+    uint32_t saved[HV_XHCI_PORTS], cmd = x->usbcmd;
+    memcpy(saved, x->portsc, sizeof saved);
+    x->usbcmd = 0;
+    for (int p = 0; p < HV_XHCI_PORTS; p++) x->portsc[p] = 1u << 9 | 1u | 3u << 5; /* powered, connected, U3 */
+    hv_xhci_poll(x);
+    check("xhci: a suspended keyboard with no input stays in U3", x->portsc[0] >> 5 & 0xf, 3);
+    uint64_t taken = hv_xhci_keys_delivered(x);
+    hv_xhci_key(x, 0x6f, 1);
+    hv_xhci_key(x, 0x6f, 0);
+    hv_xhci_poll(x);
+    check("xhci: a key for it moves its port to Resume", x->portsc[0] >> 5 & 0xf, 15);
+    check("xhci: with a port link change", x->portsc[0] >> 22 & 1, 1);
+    check("xhci: the trackpad's port stays in U3", x->portsc[1] >> 5 & 0xf, 3);
+    check("xhci: the pointer's port stays in U3", x->portsc[2] >> 5 & 0xf, 3);
+    check("xhci: no report taken while the port resumes", hv_xhci_keys_delivered(x), taken);
+    hv_xhci_poll(x);
+    check("xhci: no second wakeup while resuming", x->portsc[0] >> 5 & 0xf, 15);
+    pthread_mutex_lock(&x->mu);
+    x->rhead = x->rtail;
+    pthread_mutex_unlock(&x->mu);
+    memcpy(x->portsc, saved, sizeof saved);
+    x->usbcmd = cmd;
+}
+
 static void test_scroll_pair(void) {
     HvXhci *x = board.usb;
     hv_xhci_touch(x, 1, 0, 500, 500, 100); /* touchscreen contact throughout the scroll */
@@ -1708,6 +1736,7 @@ int main(void) {
     test_gic_private_sources();
     test_gpu_task_pages();
     test_scroll_pair();
+    test_xhci_remote_wake();
     test_sound_wakes();
 
     hv_disk_close(&root);

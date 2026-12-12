@@ -64,6 +64,21 @@ and the CPU number; a non-boot CPU takes the `CPU_OFF` branch, and CPU 0 takes
   `sleep_entry`. The kernel's low reset vector finds the boot CPU's sleep token and
   restores the context there. The secondary threads are created again and wait for
   the kernel's `PSCI CPU_ON`, exactly as at boot.
+- To macOS every wake from `SYSTEM_SUSPEND` is a **dark wake**. The platform gives
+  no wake reason (`DarkWake from Invalid [CDNP]` in `pmset -g log`), and macOS
+  sleeps again about 20 s later unless HID activity promotes the wake (`DarkWake to
+  FullWake … due to HID Activity` or `UserActivity Assertion`). The user's own key
+  isn't enough. macOS keeps the USB keyboard's port suspended (U3) through sleep and
+  resumes it on its own schedule, 0.4–8 s after the wake in the lab, and a burst of
+  reports read while it is still waking can go unnoticed. So `devices/xhci.c` signals
+  USB remote wakeup when input waits on a suspended port. After a user wake, the
+  kicker in `host/vm.c` taps F20 (a key nothing uses) once a second until 5 s after
+  the Mac first takes a key report, for at most 15 s, and logs `wake: N wake keys;
+  the Mac took key reports from T s`. An RTC or `HV_SLEEP_TIMEOUT` wake gets no taps
+  and stays dark. Before this fix (issue #47 lab, 24G90), a key wake after a sleep
+  with the display on (`pmset sleepnow`, Apple menu → Sleep) went back to sleep
+  20 s later, and the old display-off retry never ran because no display-off had
+  come. Whether the user's own key promoted a wake was down to timing.
 - The app's `henge_vm_pause` refuses to snapshot a machine that is asleep; a sleeping
   Mac stays in memory and wakes where it is.
 

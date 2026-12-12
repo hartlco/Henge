@@ -543,16 +543,23 @@ static void stop_kicker(void) {
     wake_kicker();
 }
 
+#define HID_F20 0x6f /* the wake key: nothing in macOS uses F20 */
 static void wake_display(void);
 static int wake_display_on_start; /* set while all CPUs and the previous kicker are stopped */
 
 static void *kicker_thread(void *unused) {
     (void)unused;
-    /* A user wake can land before macOS powers its USB keyboard back on. Retry the display
-       wake for a few seconds, never the user's key or click. An RTC wake stays dark. */
+    /* A user wake from guest sleep comes back as a dark wake: this platform gives macOS no wake reason ("DarkWake
+       from Invalid"), and the Mac sleeps again about 20 s later unless HID activity promotes it to a full wake.
+       The user's own key or click is not enough (issue #47 lab, 24G90): reports that reach macOS in one burst while
+       it is still waking can go unnoticed, and a `pmset sleepnow` with the display on never sets the display-off
+       flag (pvg op 9) that wake_display() waits for. So tap F20 once a second, whatever that flag says, until 5 s
+       after the Mac first takes a key report, for at most 15 s; never the user's key or click. In the lab the wake
+       turned full within a second of the reports that kept coming. An RTC wake stays dark. */
     uint64_t start = wake_display_on_start ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
     wake_display_on_start = 0;
-    uint64_t next = NSEC_PER_SEC;
+    uint64_t next = NSEC_PER_SEC, keys_at_start = start ? hv_xhci_keys_delivered(board.usb) : 0, first_taken = 0;
+    int taps = 0;
     while (!atomic_load(&kicker_stopped)) {
         if (!any_cpu_active()) {
             pthread_mutex_lock(&kicker_mu);
@@ -566,10 +573,18 @@ static void *kicker_thread(void *unused) {
         }
         usleep(1000);
         if (start) {
-            uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
-            if (elapsed > 10 * NSEC_PER_SEC || !hv_vm_display_off()) start = 0;
-            else if (elapsed >= next) {
-                wake_display();
+            uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start, keys = hv_xhci_keys_delivered(board.usb);
+            if (!first_taken && keys > keys_at_start) first_taken = elapsed;
+            if ((first_taken && elapsed > first_taken + 5 * NSEC_PER_SEC) || elapsed > 15 * NSEC_PER_SEC) {
+                if (first_taken)
+                    fprintf(stderr, "hengevm: wake: %d wake keys; the Mac took key reports from %.1f s (%llu in all)\n", taps,
+                            first_taken / 1e9, (unsigned long long)(keys - keys_at_start));
+                else fprintf(stderr, "hengevm: wake: the Mac took none of %d wake keys in 15 s\n", taps);
+                start = 0;
+            } else if (elapsed >= next) {
+                taps++;
+                hv_xhci_key(board.usb, HID_F20, 1); /* two reports, read in turn */
+                hv_xhci_key(board.usb, HID_F20, 0);
                 next = elapsed + NSEC_PER_SEC;
             }
         }
@@ -1022,7 +1037,6 @@ static int left_user, left_click, left_sent; /* only the pointer queue touches t
    or a key as activity that turns it on again, but not the virtio mouse's moves nor the trackpad's scrolling, which
    is what the iPad's pointer and two-finger scrolling send: so while the display is off, input from here first taps
    F20 on the USB keyboard (a key nothing uses), at most twice a second. */
-#define HID_F20 0x6f
 static void wake_display(void) {
     HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
     if (!pvg || !hv_pvg_lite_display_off(pvg)) return;

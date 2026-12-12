@@ -1026,6 +1026,14 @@ void hv_xhci_key(HvXhci *x, uint8_t usage, int down) {
     hv_machine_wake(x->m);
 }
 
+uint64_t hv_xhci_keys_delivered(HvXhci *x) {
+    if (!x) return 0;
+    pthread_mutex_lock(&x->mu);
+    uint64_t n = x->delivered;
+    pthread_mutex_unlock(&x->mu);
+    return n;
+}
+
 /* Linux input key codes to HID keyboard usages (the same table macOS's virtio
    keyboard driver uses), modifiers included. */
 static const uint8_t linux_to_hid[256] = {
@@ -1217,8 +1225,27 @@ void hv_xhci_pointer(HvXhci *x, int px, int py) {
     hv_machine_wake(x->m);
 }
 
+/* A device the guest suspended (its port in U3) signals remote wakeup once it has input waiting, as a USB 2 device
+   does (each configuration offers it): the port goes to Resume with a link change, and the driver brings it back to
+   U0 and polls it again (xHCI 4.15.2.2). Without this, input waited until macOS resumed the port by itself, if ever: a
+   key that woke the Mac from guest sleep sat unread for 15 s and more, and the wake stayed dark. A halted controller
+   only latches the change; the driver reads the port when it runs again. */
+static void remote_wake(HvXhci *x) {
+    pthread_mutex_lock(&x->mu);
+    const int waiting[HV_XHCI_PORTS] = {x->rhead != x->rtail, x->tp_rhead != x->tp_rtail, x->ptr_pending};
+    pthread_mutex_unlock(&x->mu);
+    for (int p = 0; p < HV_XHCI_PORTS; p++) {
+        uint32_t s = x->portsc[p];
+        if (!waiting[p] || !(s & PORT_CCS) || ((s >> PORT_PLS_SHIFT) & 0xf) != 3) continue;
+        x->portsc[p] = (s & ~(0xfu << PORT_PLS_SHIFT)) | 15u << PORT_PLS_SHIFT | PORT_PLC;
+        if (xlog() || x->m->log) fprintf(stderr, "hengevm: xhci: port %d: remote wakeup (input waiting in U3)\n", p + 1);
+        if (x->usbcmd & 1) port_event(x, p);
+    }
+}
+
 void hv_xhci_poll(HvXhci *x) {
     if (!x) return;
+    remote_wake(x);
     for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++)
         if (x->slots[slot].dev >= 0) run_ep_in(x, slot);
 }
