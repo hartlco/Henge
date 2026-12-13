@@ -182,7 +182,6 @@ static pthread_mutex_t pause_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t pause_cv = PTHREAD_COND_INITIALIZER;
 static int pause_state; /* 0 running, 1 pausing, 2 paused, 3 it stopped instead */
 static int pause_clean; /* paused with nothing in flight: it can be saved */
-static int run_ended;   /* CPU 0's thread is on its way out for good: nothing will finish a pause */
 static uint64_t paused_counter; /* the guest's virtual counter when its CPUs stopped */
 static int64_t paused_wall_ns;  /* and the wall clock then */
 static _Atomic int nudge_after_start; /* resumed: tell the guest someone is here as soon as it runs */
@@ -777,6 +776,7 @@ int hv_vm_sleep_save_cancelled(void) {
    must release the bridge too. Never run on after a failed attempt to retire a save. */
 static void sleep_stopped(int requested) {
     if (requested) atomic_store(&cpus[0].halted, HV_HALT_HOST);
+    set_pause_state(3); /* no CPU remains to service a racing background Pause */
     atomic_store(&sleeping, 0);
     sleep_finish(-1);
     if (exit_cb) exit_cb(HV_EXIT_HALT);
@@ -944,7 +944,7 @@ int hv_vm_pause(void) {
         pthread_mutex_unlock(&pause_mu);
         return 0;
     }
-    if (run_ended) {
+    if (pause_state == 3) {
         pthread_mutex_unlock(&pause_mu);
         return -1;
     }
@@ -1025,9 +1025,6 @@ int hv_vm_continue(const char *consume_save) {
         hv_audio_attach(board.snd);
         hv_virtio_snd_resume(board.snd);
     }
-    atomic_store(&input_stopping, 0);
-    set_pause_state(0);
-    atomic_store(&sleeping, 0);
     int r = hv_vm_start(cpu0_ours, exit_cb, consume_save);
     if (!r && was_sleeping) sleep_finish(1);
     return r;
@@ -1043,10 +1040,7 @@ static void *cpu0_thread(void *unused) {
         if (halted == HV_HALT_SLEEP) start_sleep_monitor();
         return NULL;
     }
-    pthread_mutex_lock(&pause_mu);
-    run_ended = 1;
-    if (pause_state == 1) pause_state = 3, pthread_cond_broadcast(&pause_cv);
-    pthread_mutex_unlock(&pause_mu);
+    set_pause_state(3);
     /* Finish CPU activity before flushing or telling the UI the Mac stopped.
        CPU 0 can also leave for a fatal execution error. */
     hv_machine_halt(&m, HV_HALT_HOST);
@@ -1071,7 +1065,6 @@ int hv_vm_start(int cpu0, void (*on_exit)(int reason), const char *consume_save)
     cpu0_ours = cpu0;
     int failure = -1;
     pthread_mutex_lock(&pause_mu);
-    run_ended = 0;
     start_ok = 0;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
@@ -1089,17 +1082,24 @@ int hv_vm_start(int cpu0, void (*on_exit)(int reason), const char *consume_save)
         primary_started = pthread_create(&primary_thread, &attr, cpu0_thread, NULL) == 0;
         if (!primary_started) goto failed;
     }
+    /* A stop now targets the new CPUs. Keep Pause behind the worker gate until
+       the wake has committed or failed, so it can never wait on a missing CPU. */
+    atomic_store(&sleeping, 0);
     if (atomic_load(&host_stop)) goto failed;
     if (consume_save && unlink(consume_save) != 0) {
         perror("hengevm: cannot retire the saved Mac");
         failure = -2;
         goto failed;
     }
+    pause_state = 0;
+    atomic_store(&input_stopping, 0);
     start_ok = 1;
     pthread_mutex_unlock(&pause_mu);
     pthread_attr_destroy(&attr);
     return 0;
 failed:
+    pause_state = 3;
+    pthread_cond_broadcast(&pause_cv);
     pthread_mutex_unlock(&pause_mu);
     pthread_attr_destroy(&attr);
     if (primary_started) pthread_join(primary_thread, NULL);

@@ -254,6 +254,8 @@ int main(void) {
                 if (mode == failed_wake) {
                     check("deny removing the sleeping Mac's save", chmod(dir, 0500) == 0);
                     henge_vm_key_hid(4, 1);
+                    for (int n = 0; n < 3000 && henge_vm_sleeping(); n++) usleep(100);
+                    check("background Pause cannot wait on a failed wake", henge_vm_pause(error, sizeof error) != 0);
                 } else henge_vm_stop();
                 for (int n = 0; n < 3000 && henge_vm_state() != 2; n++) usleep(1000);
                 if (mode == failed_wake) {
