@@ -1,5 +1,6 @@
 #include "machine.h"
 #include "dispatch.h"
+#include "lookup_profile.h"
 
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -27,7 +28,7 @@ static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
 int hv_xjump_call;
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_EARLY_READ"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -295,6 +296,7 @@ static void proc_sample(HvCpu *cpu, uint64_t w) {
             }
         }
     }
+    if (cpu->m->lookups) hv_lookup_sample(cpu, thread, name);
     if (name[0] == '?') proc = 0;
     int el1 = cpu->el != 0, low = qos >= 1 && qos <= 3;
     uint32_t slot = (uint32_t)((proc >> 4) * 0x9e3779b97f4a7c15ull >> 59);
@@ -324,6 +326,7 @@ void hv_proc_sample_all(HvMachine *m) {
     q->sampled_at = now;
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i] && __atomic_load_n(&m->percpu[i].active, __ATOMIC_RELAXED)) proc_sample(m->cpus[i], w);
+    if (m->lookups) hv_lookup_report(m, 0);
     if (!q->win_start) q->win_start = now;
     if (now - q->win_start >= 24000000) { /* a second: publish its busiest foreground thread, start the next */
         uint64_t top = 0;
@@ -471,6 +474,8 @@ static int init_rest(HvMachine *m) {
             if (!p->stash[k].slot || !p->stash[k].ent) return -1;
         }
     }
+    const char *profile = getenv("HV_PROF_LOOKUPS");
+    if (profile && !strcmp(profile, "1")) hv_lookup_start(m);
     return 0;
 }
 
@@ -766,6 +771,11 @@ uint64_t hv_stats_blocks(const HvMachine *m) {
 
 void hv_machine_free(HvMachine *m) {
     hv_evict_ahead_stop(m); /* it reads the tables freed below */
+    if (m->lookups) {
+        hv_lookup_report(m, 1);
+        free(m->lookups);
+        m->lookups = NULL;
+    }
     hv_jit_region_close(&m->jit);
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages);

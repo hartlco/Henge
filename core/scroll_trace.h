@@ -32,6 +32,8 @@ void hv_scroll_trace_cancel(void);
 uint64_t hv_scroll_trace_now(void);
 void hv_scroll_trace_range(uint64_t capture, uint64_t since);
 void hv_scroll_trace_batch(uint64_t capture, uint64_t first_fallback);
+/* A guest scanout reached the presenter, before any drawable wait. */
+void hv_scroll_trace_swap(void);
 /* A frame going to the display (wait_ns: how long the presenter waited for a drawable): its slot, or -1. */
 int hv_scroll_trace_commit(uint64_t capture, uint64_t wait_ns);
 /* That frame on screen (MTLDrawable.presentedTime, in hv_scroll_trace_now's clock). */

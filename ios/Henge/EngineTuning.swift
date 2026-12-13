@@ -9,6 +9,10 @@ enum EngineTuning {
     static let wfiSpinKey = "henge.perf.wfiSpin"
     static let fastFlushKey = "henge.perf.fastFlush"
     static let groupsKey = "henge.perf.groups"
+    static let earlyReadKey = "henge.perf.earlyRead"
+    static let earlyReadDefault = Bundle.main.object(forInfoDictionaryKey: "HengeEarlyRead") as? Bool ?? false
+    static let lookupProfileKey = "henge.perf.lookupProfile"
+    static let lookupProfileDefault = Bundle.main.object(forInfoDictionaryKey: "HengeProfileLookups") as? Bool ?? false
     static let sipKey = "henge.perf.sip"
 
     /// System Integrity Protection as the next Mac boots (docs/sip-off.md): the engine holds the kernel's live
@@ -71,6 +75,10 @@ enum EngineTuning {
         // Superblocks default ON (ship posture): only an explicit stored off turns it off.
         if d.object(forKey: superblocksKey) == nil || d.bool(forKey: superblocksKey) { env["HV_SUPERBLOCKS"] = "1" } else { unsetenv("HV_SUPERBLOCKS") }
         if d.object(forKey: groupsKey) as? Bool == false { env["HV_GROUPS"] = "0" }
+        let earlyRead = d.object(forKey: earlyReadKey) as? Bool ?? earlyReadDefault
+        env["HV_EARLY_READ"] = earlyRead ? "1" : "0"
+        let profile = d.object(forKey: lookupProfileKey) as? Bool ?? lookupProfileDefault
+        env["HV_PROF_LOOKUPS"] = profile ? "1" : "0"
         if d.bool(forKey: wfiSpinKey) { env["HV_WFI_SPIN"] = "50" }
         if d.object(forKey: fastFlushKey) as? Bool == false { env["HV_FLUSH"] = "0" }
         // SIP: off by default, so the tree's own configuration stays; henge-env.txt can still override it below.

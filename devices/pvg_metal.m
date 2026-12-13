@@ -3029,7 +3029,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
     BOOL resized = !screen_tex || surface->surface_w != screen_w || surface->surface_h != screen_h;
     screen_tex = surface->scanout, screen_half = half, screen_w = surface->surface_w, screen_h = surface->surface_h;
     screen_dirty = YES;
-    hv_scroll_trace_add(HV_ST_SWAPS, 1);
+    hv_scroll_trace_swap();
     [self queueCursorLocked:resized];
     [self kickPresenter:YES];
     os_unfair_lock_unlock(&screen_lock);

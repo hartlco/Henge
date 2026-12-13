@@ -1,4 +1,5 @@
 #include "dispatch.h"
+#include "lookup_profile.h"
 
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -31,6 +32,7 @@ static uint64_t seen_va[1 << 18], seen_vapa[1 << 18];
 static void reset_retrans(void) { memset(seen_va, 0, sizeof seen_va); memset(seen_vapa, 0, sizeof seen_vapa); }
 
 void hv_flush_blocks(HvMachine *m) {
+    if (m->lookups) hv_lookup_invalidate(m->lookups);
     /* Every other CPU is parked (stop_the_world): the one moment the TLB layout can change. */
     if ((hv_knob[HV_K_TLBT] != 0) != hv_tlb_tmajor) {
         hv_tlb_tmajor = hv_knob[HV_K_TLBT] != 0;
@@ -99,6 +101,7 @@ void hv_evict_blocks(HvMachine *m) {
         return;
     }
     uint64_t t0 = mach_absolute_time(), faults0 = task_faults(NULL);
+    if (m->lookups) hv_lookup_invalidate(m->lookups);
     uint32_t seg = hv_jit_evict_next(r);
     m->stats.evictions++;
     reset_retrans();

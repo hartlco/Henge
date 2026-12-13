@@ -35,6 +35,8 @@ typedef struct {
 
 _Atomic uint64_t hv_scroll_trace_start_ns;
 _Atomic uint64_t hv_scroll_trace_counts[HV_ST_N];
+/* The capture timestamp until the first guest swap, then its absolute time. */
+static _Atomic uint64_t first_swap;
 static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
 static ScrollSample sample;
 static int enabled;
@@ -87,6 +89,18 @@ void hv_scroll_trace_input(void) {
         sample.inputs++;
     }
     os_unfair_lock_unlock(&lock);
+}
+
+void hv_scroll_trace_swap(void) {
+    uint64_t capture = hv_scroll_trace_active();
+    if (!capture) return;
+    atomic_fetch_add_explicit(&hv_scroll_trace_counts[HV_ST_SWAPS], 1, memory_order_relaxed);
+    /* Called with the screen lock held. Record just the first handoff without
+       taking the trace lock or letting a late swap overwrite a newer trace. */
+    if (atomic_load_explicit(&first_swap, memory_order_relaxed) == capture) {
+        uint64_t now = hv_scroll_trace_now();
+        if (now - capture < window_ns) atomic_compare_exchange_strong(&first_swap, &capture, now);
+    }
 }
 
 /* The counters, read outside the lock (two system calls). */
@@ -163,6 +177,25 @@ static void report_gap(const Frame *a, const Frame *b, uint64_t waited, uint64_t
 }
 #undef D
 
+/* Independent milestones. A cursor update can be submitted before the first
+   guest swap, and presentation callbacks may be missing or out of order. */
+static void report_first(const ScrollSample *s, uint64_t swap_ns) {
+    char swap[32] = "none", submit[80] = "none", shown[48] = "unavailable";
+    if (swap_ns) snprintf(swap, sizeof swap, "%.1f ms", swap_ns / 1e6);
+    if (s->frames) {
+        const Frame *f = &s->frame[0];
+        snprintf(submit, sizeof submit, "%.1f ms (drawable wait %.1f ms)", f->commit / 1e6, f->wait / 1e6);
+        const Frame *first = NULL;
+        for (unsigned i = 0; i < s->frames; i++) {
+            f = &s->frame[i];
+            if (f->shown && (!first || f->shown < first->shown)) first = f;
+        }
+        if (first) snprintf(shown, sizeof shown, "%.1f ms (submitted %.1f ms)", first->shown / 1e6, first->commit / 1e6);
+    }
+    fprintf(stderr, "hengevm: scroll-trace first after input: guest swap %s, Metal submit %s, earliest reported presentation %s\n",
+            swap, submit, shown);
+}
+
 static void report(void *context) {
     uint64_t capture = (uintptr_t)context;
     os_unfair_lock_lock(&lock);
@@ -172,10 +205,12 @@ static void report(void *context) {
     }
     ScrollSample *s = malloc(sizeof *s);
     if (s) *s = sample;
+    uint64_t swap = atomic_load(&first_swap);
     atomic_store(&hv_scroll_trace_start_ns, 0);
     os_unfair_lock_unlock(&lock);
     if (!s) return;
 
+    report_first(s, swap > capture ? swap - capture : 0);
     /* No on-screen times at all (a layer nothing displays, as in the lab): the times frames went to the display. */
     int sent_only = 1;
     for (unsigned f = 0; f < s->frames && sent_only; f++) sent_only = !s->frame[f].shown;
@@ -251,6 +286,7 @@ void hv_scroll_trace_begin(void) {
     sample.cpus = m && m->qos.on ? __atomic_load_n(&m->qos.apply, __ATOMIC_RELAXED) : -1;
     sample.why = m ? m->qos.why : 0;
     for (int k = 0; k < HV_ST_N; k++) atomic_store_explicit(&hv_scroll_trace_counts[k], 0, memory_order_relaxed);
+    atomic_store(&first_swap, start);
     atomic_store(&hv_scroll_trace_start_ns, start);
     os_unfair_lock_unlock(&lock);
     /* A presentation handler can arrive after its on-screen timestamp. */

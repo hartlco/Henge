@@ -29,6 +29,8 @@ struct SettingsView: View {
     @AppStorage(EngineTuning.wfiSpinKey) private var wfiSpin = false
     @AppStorage(EngineTuning.superblocksKey) private var superblocks = true
     @AppStorage(EngineTuning.groupsKey) private var groups = true
+    @AppStorage(EngineTuning.earlyReadKey) private var earlyRead = EngineTuning.earlyReadDefault
+    @AppStorage(EngineTuning.lookupProfileKey) private var profileLookups = EngineTuning.lookupProfileDefault
     @AppStorage(JITBootstrap.codeCacheKey) private var codeCacheMB = JITBootstrap.defaultCodeCacheMB
     @AppStorage(EngineTuning.sipKey) private var sip = EngineTuning.SIPMode.standard
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
@@ -147,6 +149,14 @@ struct SettingsView: View {
                     Toggle("Faster disk writes", isOn: $fastFlush)
                     Toggle("Quicker wake from idle", isOn: $wfiSpin)
                     Toggle("Grouped memory accesses", isOn: $groups)
+                    Toggle("Parallel JIT lookups", isOn: $earlyRead)
+                    Text("Tests reading the page permissions and address mapping together. Turn off profiling when comparing performance. Changes apply at the next Mac start.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Toggle("Profile JIT lookups", isOn: $profileLookups)
+                    if profileLookups {
+                        Text("Logs guest process names and memory lookup counts for testing. Sampling can slow down the Mac and use extra memory. Changes apply the next time you start the Mac.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                     Toggle("Superblocks (experimental)", isOn: $superblocks)
                     Picker("Code cache", selection: $codeCacheMB) {
                         Text("512 MB").tag(512)

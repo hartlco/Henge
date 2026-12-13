@@ -16,6 +16,8 @@ DECLARE_PROGRAM(loops);
 DECLARE_PROGRAM(epilogue);
 DECLARE_PROGRAM(dczva);
 DECLARE_PROGRAM(pageend);
+DECLARE_PROGRAM(read_edges);
+DECLARE_PROGRAM(read_mapping);
 DECLARE_PROGRAM(groups);
 DECLARE_PROGRAM(mmio);
 extern const char mem_programs_begin[], mem_programs_finish[];
@@ -23,7 +25,7 @@ extern const char mem_programs_begin[], mem_programs_finish[];
 static const TestProgram programs[] = {
     TEST_PROGRAM(single), TEST_PROGRAM(stolen_mem), TEST_PROGRAM(pairs),   TEST_PROGRAM(simd_mem),
     TEST_PROGRAM(exclusive), TEST_PROGRAM(atomics),  TEST_PROGRAM(literal), TEST_PROGRAM(loops), TEST_PROGRAM(epilogue),
-    TEST_PROGRAM(dczva), TEST_PROGRAM(pageend), TEST_PROGRAM(groups),
+    TEST_PROGRAM(dczva), TEST_PROGRAM(pageend), TEST_PROGRAM(groups), TEST_PROGRAM(read_edges),
 };
 
 #define DATA_SIZE 65536
@@ -160,6 +162,45 @@ static int test_mmio(HvMachine *m) {
     return bad;
 }
 
+/* Run the same translated read across a remote remap and then a permission
+   downgrade. Exercise both the inline hit and the last eight bytes of a page. */
+static int test_read_mapping(HvMachine *m, unsigned offset) {
+    static const TestProgram p = TEST_PROGRAM(read_mapping);
+    static HvCpu cpu;
+    const uint64_t va = (uintptr_t)data, root = ttbr0;
+    const uint64_t sentinel = 0x1234567887654321ull;
+    hv_cpu_reset(&cpu, m);
+    mmu_on_el0(&cpu);
+    cpu.sp = (uintptr_t)stack + STACK_SIZE / 2;
+    m->stop_pc = (uintptr_t)p.end;
+    for (unsigned step = 0; step < 3; step++) {
+        unsigned page = step == 0 ? 0 : 2;
+        uint64_t value = 42 + step;
+        memcpy(data + page * 16384 + offset, &value, sizeof value);
+        ttbr0 = ttbr0_el0;
+        map_ap = step == 2 ? 0 : 3u << 6; /* user read-only, then EL1 only */
+        map_page(va, DATA_PA + page * 16384);
+        ttbr0 = root;
+        map_ap = 0;
+        if (step && hv_tlbi_drop_remote_va(&cpu, va, -1) != 1) return 1;
+        /* Warm the first mapping even when the tested address is near the end. */
+        if (!step && hv_tlb_refill(&cpu, va, 1u << 9)) return 1;
+        cpu.x[0] = va + offset;
+        cpu.x[1] = sentinel;
+        cpu.pc = (uintptr_t)p.start;
+        for (int i = 0; i < 8 && cpu.pc != m->stop_pc; i++) {
+            hv_run_one(&cpu);
+            if (cpu.exit_reason == HV_EXIT_EXCEPTION) break;
+        }
+        if (step < 2) {
+            if (cpu.pc != m->stop_pc || cpu.x[1] != value) return 1;
+        } else if (cpu.exit_reason != HV_EXIT_EXCEPTION || cpu.elr_el1 != (uintptr_t)p.start ||
+                   cpu.far_el1 != va + offset || (cpu.esr_el1 & 0x7f) != HV_FSC_PERMISSION(3) ||
+                   cpu.x[1] != sentinel) return 1;
+    }
+    return 0;
+}
+
 int main(void) {
     setenv("HV_GROUPS", "1", 0); /* grouped accesses are off by default: test them here */
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -218,7 +259,14 @@ int main(void) {
     hv_machine_add_mmio(&m, 0x20000000, 0x1000, NULL, dev_read, dev_write, "test device");
     m.slow_mem = 0;
     failed += test_mmio(&m);
-    printf("%zu programs x 4 modes + mmio, %d failures, %llu chained exits\n", count, failed,
+    for (int early = 0; early < 2; early++) {
+        hv_knob[HV_K_EARLY_READ] = early;
+        hv_flush_blocks(&m);
+        int bad = test_read_mapping(&m, 32) + test_read_mapping(&m, 16384 - 8);
+        printf("EL0 remap and revoke, early read %d: %s\n", early, bad ? "FAIL" : "ok");
+        failed += bad;
+    }
+    printf("%zu programs x 4 modes + mmio and remapping, %d failures, %llu chained exits\n", count, failed,
            (unsigned long long)m.stats.chained);
     return failed != 0;
 }

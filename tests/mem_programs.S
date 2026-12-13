@@ -340,6 +340,32 @@ PROGRAM pageend
     ldr x13, [x1, #64]
 END pageend
 
+// Exercise the exact end-of-page check with a direct base. A different
+// register for each address keeps these accesses out of a group.
+PROGRAM read_edges
+    add x1, x0, #4, lsl #12
+    sub x2, x1, #1
+    sub x3, x1, #2
+    sub x4, x1, #4
+    sub x5, x1, #8
+    sub x8, x1, #16
+    sub x9, x1, #7
+    sub x10, x1, #15
+    sub x11, x1, #8
+    ldrsb x2, [x2]
+    ldrh w3, [x3]
+    ldrsw x4, [x4]
+    ldr x5, [x5]
+    ldr q8, [x8]
+    ldr x9, [x9]
+    ldr q10, [x10]
+    ldr x12, [x11], #8
+END read_edges
+
+PROGRAM read_mapping
+    ldr x1, [x0]
+END read_mapping
+
 PROGRAM groups
     // Accesses grouped on one base (one TLB check for all): SP with writeback,
     // negative and unscaled offsets, sign-extending, pairs of q registers.

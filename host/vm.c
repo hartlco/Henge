@@ -620,7 +620,7 @@ static void *kicker_thread(void *unused) {
             hv_machine_kick_all(&m);
             static unsigned kicks;
             /* Which guest processes and QoS the CPUs run: --stats, and the efficiency cores' load (HvQos). */
-            if ((m.stats_interval || m.qos.on) && !(++kicks & 3)) hv_proc_sample_all(&m);
+            if ((m.stats_interval || m.qos.on || m.lookups) && !(++kicks & 3)) hv_proc_sample_all(&m);
         }
     }
     return NULL;

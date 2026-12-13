@@ -5,6 +5,7 @@
 
 #include "chain_layout.h"
 #include "classify.h"
+#include "lookup_profile.h"
 #include "memop.h"
 #include "mmu.h"
 #include "operands.h"
@@ -48,11 +49,14 @@ typedef struct {
     /* Loads and stores: redo the TLB check exactly (the fast one rejects an
        access in a page's last HV_TLB_ADJ bytes) and go back if it passes. */
     uint8_t recheck, addr, t, u, bytes;
+    uint8_t compact_read, early_read; /* short EL0 tail check, and whether U still has the full difference */
     uint32_t tag_off;
     uint64_t site;      /* guest PC of the instruction that branches out of line */
     uint32_t retry;     /* loads and stores: where their translation starts, to run again after a refill */
     uint32_t rflags;    /* hv_tlb_refill's flags for it (0: no refill, straight to the helper) */
     uint8_t plain;      /* exits: an ordinary branch (see put_branch_exit); 2: one whose exit_req check is done already */
+    uint8_t loop;       /* HV_PROF_LOOKUPS: enclosing backwards conditional branch, if any */
+    uint16_t tag;       /* hot word of the TLB tag load */
     uint8_t reload;     /* loads and stores: register + 1 whose load from the HvCpu the hot part left out (0: none) */
     uint32_t reload_slot; /* its HvCpu offset: the refill's way back loads it before running the access again */
 } Ool;
@@ -1076,12 +1080,14 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             ch = op.rn;
         }
         uint32_t gtlb = put_tlb_slot(e, T, ch, g_el);
+        uint16_t tag = (uint16_t)e->n;
         put(e, LDR_X(U, T, gtlb + (grp->store ? 8 : 0)));
         put(e, SUB_X(U, ch, U));
         if (len > HV_TLB_ADJ + 1) put_add_imm(e, U, U, len - 1 - HV_TLB_ADJ);
         put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
         put(e, CBNZ_X(U));
-        put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .nrestore = 3, .restore = {A, T, U}});
+        put_ool(e, (Ool){.kind = OOL_GROUP, .pc = (uint64_t)(grp - e->grp), .nrestore = 3, .restore = {A, T, U},
+                         .tag = tag, .addr = (uint8_t)ch});
         put(e, LDR_X(U, T, gtlb + 24));
         if (!consecutive) put(e, STR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
         put(e, ADD_LSL(A, ch, U, 0)); /* host address of base + lo */
@@ -1134,9 +1140,24 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
        makes an access that runs into the next page miss. Uses no flags. */
     int el_idx = g_el;
     uint32_t slow = ~0u;
+    int addend = U;
     if (!role) {
+    /* With a plain base, A is free to read the addend alongside the tag,
+       leaving T for the shift and U for an exact page-end check on a miss.
+       Only the owning CPU fills an entry. Remote invalidation can revoke
+       the tag but cannot change the addend. Guest data is read after the
+       permission check. Computed addresses need A, so keep their load order. */
+    int compact = hv_knob[HV_K_EARLY_READ] && !(e->flags & HV_BLOCK_EL1) && op.kind == HV_MEM_SINGLE &&
+                  op.load && !op.align && !op.unpriv && (op.vec || !is_stolen(op.rt));
+    int early = compact && direct;
+    int check = early ? T : U;
     uint32_t tlb = put_tlb_slot(e, T, addr, el_idx);
+    uint16_t tag = (uint16_t)e->n;
     put(e, LDR_X(U, T, tlb + (op.store ? 8 : 0)));
+    if (early) {
+        addend = A;
+        put(e, LDR_X(addend, T, tlb + 24));
+    }
     put(e, SUB_X(U, addr, U));
     if (op.align && op.bytes > 1) {
         /* and U, U, #~(0x3fff & ~(bytes-1)) after taking the adjustment back off:
@@ -1146,23 +1167,25 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
         put(e, 0x92400000u | 50u << 16 | (49u + k) << 10 | U << 5 | U);
     } else {
         if (op.bytes > HV_TLB_ADJ + 1) put_add_imm(e, U, U, op.bytes - 1 - HV_TLB_ADJ);
-        put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
+        put(e, UBFM_X(check, U, HV_TLB_PAGE_BITS, 63));
     }
-    put(e, CBNZ_X(U));
+    put(e, CBNZ_X(check));
     /* Writeback forms change their base, and the retry recomputes it: those
        (and RMW, exclusive and vector forms) go straight to the helper. */
     int can_refill = !vec_kind && !rmw && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64 && !e->slow_mem;
     /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
     uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
-    put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
-                     /* The exact recheck for a page's last 15 bytes costs 6 words in every access's slow path (on by default,
-                        see machine.c); with HV_RECHECK=0 such an access takes the refill, which sends it to the helper. */
-                     .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= HV_TLB_ADJ + 1, .addr = (uint8_t)addr,
+    put_ool(e, (Ool){.kind = OOL_SLOW, .tag = tag, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
+                     /* For 16 bytes the first check is already exact. Keep the
+                        original slow path in the control configuration. */
+                     .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) &&
+                                (op.bytes <= HV_TLB_ADJ || (!compact && op.bytes == HV_TLB_ADJ + 1)),
+                     .compact_read = compact, .early_read = early, .addr = (uint8_t)addr,
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
                      .tag_off = tlb + (op.store ? 8 : 0), .retry = retry, .rflags = rflags,
                      .reload = (uint8_t)(live_base && !role ? A + 1 : 0), .reload_slot = slot_of(op.rn)});
     slow = e->nool - 1;
-    put(e, LDR_X(U, T, tlb + 24));
+    if (!early) put(e, LDR_X(U, T, tlb + 24));
     }
     /* Single loads and stores take [addr, addend] directly; the rest want the host address in A. */
     int reg_offset = op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_LITERAL || op.kind == HV_MEM_LDRA;
@@ -1220,8 +1243,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
             out = size << 30 | 0x39000000u | (uint32_t)op.vec << 26 | opc << 22 | (uint32_t)(gimm >> op.size) << 10 | (uint32_t)A << 5 | rt;
         else if (role) /* LDUR/STUR [A, #gimm] */
             out = size << 30 | 0x38000000u | (uint32_t)op.vec << 26 | opc << 22 | ((uint32_t)gimm & 0x1ff) << 12 | (uint32_t)A << 5 | rt;
-        else /* LDR/STR (register), LSL #0: [addr, U] */
-            out = size << 30 | 0x38206800u | (uint32_t)op.vec << 26 | opc << 22 | (uint32_t)U << 16 | (uint32_t)addr << 5 | rt;
+        else /* LDR/STR (register), LSL #0: [addr, addend] */
+            out = size << 30 | 0x38206800u | (uint32_t)op.vec << 26 | opc << 22 | (uint32_t)addend << 16 | (uint32_t)addr << 5 | rt;
         break;
     }
     case HV_MEM_VEC_MULTI:
@@ -2033,12 +2056,19 @@ static void emit_ool(Emit *e) {
         }
         uint32_t site_at = link_site(e, o->at);
         if (o->recheck) { /* the fast check refuses a page's last 15 bytes: check exactly, and go back if it fits */
-            put(e, LDR_X(o->u, o->t, o->tag_off));
-            put(e, SUB_X(o->u, o->addr, o->u));
+            if (!o->early_read) {
+                put(e, LDR_X(o->u, o->t, o->tag_off));
+                put(e, SUB_X(o->u, o->addr, o->u));
+            }
             put_add_imm(e, o->u, o->u, (int64_t)o->bytes - 1 - HV_TLB_ADJ);
             put(e, UBFM_X(o->u, o->u, HV_TLB_PAGE_BITS, 63));
-            put(e, CBNZ_X(o->u) | 2u << 5); /* cbnz u, +2: a real miss */
-            put(e, B_OP);
+            if (o->compact_read) {
+                /* The cold and hot halves share a 1 MiB chunk, within CBZ reach. */
+                put(e, CBZ_X(o->u));
+            } else {
+                put(e, CBNZ_X(o->u) | 2u << 5); /* cbnz u, +2: a real miss */
+                put(e, B_OP);
+            }
             plink(e, e->n - 1, 1, o->at + 1, 0);
         }
         if (o->kind == OOL_GROUP) {
@@ -2219,6 +2249,32 @@ int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t a
     return -1;
 }
 
+/* Label static loop coverage only. No assumption that the exit is taken or
+   that a checked address remains valid on the next iteration. */
+static void profile_loops(Emit *e, const HvBlock *b, const uint32_t *code) {
+    for (uint32_t j = 0; j < e->nool; j++) {
+        const Ool *branch = &e->ool[j];
+        if (branch->kind != OOL_EXIT || branch->pc < b->va || branch->pc >= branch->site) continue;
+        size_t first = (branch->pc - b->va) / 4, last = (branch->site - b->va) / 4;
+        if (last >= b->ninsns) continue;
+        uint8_t loop = HV_LOOKUP_READ_LOOP;
+        for (size_t i = first; i < last; i++) {
+            HvInsnKind k = hv_classify(code[i]);
+            if (k == HV_INSN_COPY || k == HV_INSN_PCREL || k == HV_INSN_PREFETCH) continue;
+            HvMemOp op;
+            if (k != HV_INSN_MEMORY || hv_mem_decode(code[i], &op) || !op.load || op.store ||
+                (op.kind != HV_MEM_SINGLE && op.kind != HV_MEM_PAIR) || op.align || op.unpriv) {
+                loop = HV_LOOKUP_LOOP;
+                break;
+            }
+        }
+        for (uint32_t i = 0; i < e->nool; i++) {
+            Ool *o = &e->ool[i];
+            if (o->site >= branch->pc && o->site < branch->site && o->loop < loop) o->loop = loop;
+        }
+    }
+}
+
 static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, int nogroup) {
     Emit *e = &E;
     e->n = e->other_n = e->npool = e->nfix = e->nool = e->nsite = e->nrel = 0;
@@ -2286,6 +2342,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     }
 
     e->pool_at = pool_at;
+    if (m->lookups) profile_loops(e, b, code);
     return 0;
 }
 
@@ -2325,6 +2382,7 @@ static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_
             chunk.hot = NULL;
             return -1;
         }
+        if (m->lookups) hv_lookup_clear(m->lookups, (size_t)(p - m->jit.base), want);
         chunk.m = m, chunk.gen = gen, chunk.hot = p, chunk.cold = p + ((want + 1) & ~(size_t)1);
         if (m->jit.seg_words) {
             chunk.seg = (uint32_t)((size_t)(p - m->jit.base) / m->jit.seg_words);
@@ -2338,12 +2396,28 @@ static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_
     return 0;
 }
 
+static void profile_sites(Emit *e, const HvBlock *b, size_t start) {
+    if (!b->ninsns) return;
+    for (uint32_t i = 0; i < e->nool; i++) {
+        const Ool *o = &e->ool[i];
+        if (o->kind != OOL_SLOW && o->kind != OOL_GROUP) continue;
+        /* The addend follows the tag itself or the miss branch. */
+        unsigned path = o->kind == OOL_GROUP ? HV_LOOKUP_GROUP :
+                        o->at >= e->after[b->ninsns - 1] ? HV_LOOKUP_COPY : HV_LOOKUP_SINGLE;
+        unsigned write = o->kind == OOL_GROUP ? e->grp[o->pc].store : o->tag_off & 8;
+        HvLookupSite s = {.tag = start + o->tag, .path = path, .loop = o->loop, .reg = o->addr,
+                          .kind = write ? HV_LOOKUP_WRITE : HV_LOOKUP_READ, .kernel = !!(b->flags & HV_BLOCK_EL1)};
+        hv_lookup_mark(e->m->lookups, s, o->early_read ? 1 : o->at + 1 - o->tag);
+    }
+}
+
 int hv_translate_place(HvMachine *m, HvBlock *b) {
     Emit *e = &E;
     uint32_t pad = hv_knob[HV_K_TEST1] & ~1u; /* HV_K1: words of nothing after each block's hot part, to see what density is worth */
     uint32_t *dst, *cold;
     if (chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold) != 0) return -1;
     e->place_seg = m->jit.seg_words ? chunk.seg : 0u;
+    if (m->lookups) profile_sites(e, b, (size_t)(dst - m->jit.base));
     for (uint32_t k = 0; k < e->nrel; k++) {
         uint32_t at = e->rel[k].at, target = e->rel[k].target;
         if (e->rel[k].from_cold) patch_branch(&e->cold[at], (dst + target) - (cold + at));
