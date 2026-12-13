@@ -180,7 +180,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     uint64_t frames, frames_shot;
     /* Showing frames with the GPU: a layer the app gave us. No copies, no conversion on a CPU. */
     CAMetalLayer *layer; /* screen_lock protects the target and its generation */
-    uint64_t layer_generation;
+    uint64_t layer_generation; /* read under screen_lock or frame_lock, changed under both */
     __weak CAMetalLayer *prepared_layer; /* presenter only: each target needs its own setup */
     id<MTLRenderPipelineState> screen_pipe, linear_pipe, cursor_pipe;
     id<MTLFunction> stand_in; /* computeStandIn */
@@ -211,6 +211,9 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     id<MTLSamplerState> screen_sampler, cursor_sampler;
     uint64_t on_screen; /* the mapping showing */
     _Atomic uint64_t gpu_frames;
+    os_unfair_lock frame_lock; /* presentation callbacks and invalidation only, never held across Metal calls */
+    HvFrameBoost *frame_boost;
+    uint64_t guest_frame, submitted_frame; /* screen_lock: exclude cursor-only redraws */
     dispatch_queue_t presenter;
     os_unfair_lock screen_lock; /* what to show, and the pointer as the presenter reads it */
     id<MTLTexture> screen_tex;
@@ -3028,6 +3031,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
     os_unfair_lock_lock(&screen_lock);
     BOOL resized = !screen_tex || surface->surface_w != screen_w || surface->surface_h != screen_h;
     screen_tex = surface->scanout, screen_half = half, screen_w = surface->surface_w, screen_h = surface->surface_h;
+    guest_frame++;
     screen_dirty = YES;
     hv_scroll_trace_add(HV_ST_SWAPS, 1);
     [self queueCursorLocked:resized];
@@ -3118,6 +3122,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         cw0 = cursor_w, ch0 = cursor_h, hx = cursor_hot_x, hy = cursor_hot_y;
         BOOL same_target = layer_generation == generation && layer == target;
         BOOL same_size = screen_w == W && screen_h == H;
+        uint64_t frame_id = guest_frame;
         if (same_target && same_size) {
             screen_dirty = NO;
             drawable_retry_deadline = 0;
@@ -3188,25 +3193,55 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
             }];
         }
 #endif
-        // Serialize the final check and commit with set_layer: a switch that has
-        // returned must not be followed by a commit to its old target.
-        os_unfair_lock_lock(&screen_lock);
-        if (layer_generation == generation && layer == target) {
-            uint64_t capture = hv_scroll_trace_active();
-            int slot = hv_scroll_trace_commit(capture, waited);
-            if (slot >= 0) {
-                [drawable addPresentedHandler:^(id<MTLDrawable> done) {
-                    if (done.presentedTime > 0) hv_scroll_trace_shown(capture, slot, (uint64_t)(done.presentedTime * 1e9));
-                }];
-            }
-            [cb presentDrawable:drawable];
-            [cb commit];
-            gpu_frames++;
-        } else {
-            screen_dirty = YES;
-        }
-        os_unfair_lock_unlock(&screen_lock);
+        [self commitDrawable:drawable buffer:cb target:target generation:generation frame:frame_id waited:waited];
     }
+}
+
+/* Caller holds screen_lock. Drain any callback using guest state before detaching the display or
+   destroying the machine. Later callbacks from this generation must leave the new display alone. */
+- (void)invalidatePresentationsLocked {
+    os_unfair_lock_lock(&frame_lock);
+    layer_generation++;
+    if (frame_boost) hv_qos_frame_shown(frame_boost, 0);
+    if (atomic_load(&stopping)) frame_boost = NULL;
+    os_unfair_lock_unlock(&frame_lock);
+}
+
+- (void)commitDrawable:(id<CAMetalDrawable>)drawable buffer:(id<MTLCommandBuffer>)cb target:(CAMetalLayer *)target
+            generation:(uint64_t)generation frame:(uint64_t)frame_id waited:(uint64_t)waited {
+    // Serialize the final check and commit with set_layer: a switch that has
+    // returned must not be followed by a commit to its old target.
+    os_unfair_lock_lock(&screen_lock);
+    if (layer_generation == generation && layer == target) {
+        uint64_t capture = hv_scroll_trace_active();
+        int slot = hv_scroll_trace_commit(capture, waited);
+        BOOL sample = frame_boost && frame_id != submitted_frame;
+        submitted_frame = frame_id;
+        if (slot >= 0 || sample) {
+            __weak HvReplay *weak = sample ? self : nil;
+            [drawable addPresentedHandler:^(id<MTLDrawable> done) {
+                double shown = done.presentedTime;
+                if (slot >= 0 && shown > 0) hv_scroll_trace_shown(capture, slot, (uint64_t)(shown * 1e9));
+                if (!sample) return;
+                HvReplay *r = weak;
+                if (!r) return;
+                /* Core Animation can hold its drawable lock here while addPresentedHandler: waits
+                   for it with screen_lock held. Never take screen_lock in this callback. */
+                os_unfair_lock_lock(&r->frame_lock);
+                if (r->layer_generation == generation && r->frame_boost) {
+                    if (shown > 0) hv_qos_frame_shown(r->frame_boost, (uint64_t)(shown * 24000000));
+                    else __atomic_fetch_add(&r->frame_boost->unshown, 1, __ATOMIC_RELAXED);
+                }
+                os_unfair_lock_unlock(&r->frame_lock);
+            }];
+        }
+        [cb presentDrawable:drawable];
+        [cb commit];
+        gpu_frames++;
+    } else {
+        screen_dirty = YES;
+    }
+    os_unfair_lock_unlock(&screen_lock);
 }
 
 /* What the display should show: at most a few times a second by CPU, for tests and the boot's first frames. */
@@ -3304,12 +3339,14 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         if (proto) class_addProtocol([HvContext class], proto);
         HvReplay *r = [HvReplay new];
         r->lite = lite;
+        r->frame_boost = hv_pvg_lite_frame_boost(lite);
         r->completions = dispatch_group_create();
         r->device = dev;
         r->queue = [dev newCommandQueueWithMaxCommandBufferCount:64];
         r->worker = dispatch_queue_create("hengevm.pvg", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         r->presenter = dispatch_queue_create("hengevm.present", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         r->screen_lock = OS_UNFAIR_LOCK_INIT;
+        r->frame_lock = OS_UNFAIR_LOCK_INIT;
         r->tasks = [NSMutableDictionary new];
         r->mapped_textures = [NSMutableDictionary new];
         r->surfaces = [NSMutableDictionary new];
@@ -3350,7 +3387,7 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
         os_unfair_lock_lock(&r->screen_lock);
         r->layer = nil;
         [r queueCursorLocked:YES];
-        r->layer_generation++;
+        [r invalidatePresentationsLocked];
         r->screen_dirty = NO;
         os_unfair_lock_unlock(&r->screen_lock);
         /* No CPU can enqueue more work. Delayed presentation blocks see
@@ -3457,7 +3494,7 @@ void hv_pvg_metal_set_layer(HvPvgMetal *m, void *layer) {
     CAMetalLayer *l = (__bridge CAMetalLayer *)layer;
     // Invalidate immediately, even when the guest GPU worker has a backlog.
     os_unfair_lock_lock(&r->screen_lock);
-    r->layer_generation++; /* reattaching the same layer also wakes a stopped presenter */
+    [r invalidatePresentationsLocked]; /* reattaching the same layer also wakes a stopped presenter */
     r->layer = l;
     [r queueCursorLocked:YES];
     r->drawable_retry_pending = NO;

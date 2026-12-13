@@ -5,6 +5,7 @@ import Foundation
 /// Applied at launch and again before each Mac starts, so changes need no relaunch.
 enum EngineTuning {
     static let refreshKey = "henge.perf.hz"
+    static let frameBoostKey = "henge.perf.frameBoost"
     static let superblocksKey = "henge.perf.superblocks"
     static let wfiSpinKey = "henge.perf.wfiSpin"
     static let fastFlushKey = "henge.perf.fastFlush"
@@ -68,6 +69,7 @@ enum EngineTuning {
         var env = defaults
         let d = UserDefaults.standard
         if [30, 120].contains(d.integer(forKey: refreshKey)) { env["HV_HZ"] = String(d.integer(forKey: refreshKey)) }
+        env["HV_EFFICIENCY_FRAME_BOOST"] = d.string(forKey: frameBoostKey) ?? "off"
         // Superblocks default ON (ship posture): only an explicit stored off turns it off.
         if d.object(forKey: superblocksKey) == nil || d.bool(forKey: superblocksKey) { env["HV_SUPERBLOCKS"] = "1" } else { unsetenv("HV_SUPERBLOCKS") }
         if d.object(forKey: groupsKey) as? Bool == false { env["HV_GROUPS"] = "0" }

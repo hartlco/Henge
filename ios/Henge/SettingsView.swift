@@ -25,6 +25,7 @@ struct SettingsView: View {
     @AppStorage(VolumeClicks.swapKey) private var swapButtons = false
     @AppStorage(PhysicalMouseButtons.swapKey) private var swapMouseButtons = false
     @AppStorage(EngineTuning.refreshKey) private var refreshRate = 60
+    @AppStorage(EngineTuning.frameBoostKey) private var frameBoost = "off"
     @AppStorage(EngineTuning.fastFlushKey) private var fastFlush = true
     @AppStorage(EngineTuning.wfiSpinKey) private var wfiSpin = false
     @AppStorage(EngineTuning.superblocksKey) private var superblocks = true
@@ -148,6 +149,14 @@ struct SettingsView: View {
                     Toggle("Quicker wake from idle", isOn: $wfiSpin)
                     Toggle("Grouped memory accesses", isOn: $groups)
                     Toggle("Superblocks (experimental)", isOn: $superblocks)
+                    Picker("Foreground boost (experimental)", selection: $frameBoost) {
+                        Text("Off").tag("off")
+                        Text("Measure").tag("measure")
+                        Text("Boost").tag("boost")
+                    }
+                    .pickerStyle(.menu)
+                    Text("Measure logs gaps between frames. Boost also briefly raises CPU priority when a busy 4-CPU Mac misses frames. This may use more battery. Changes apply the next time the Mac starts.")
+                        .font(.footnote).foregroundStyle(.secondary)
                     Picker("Code cache", selection: $codeCacheMB) {
                         Text("512 MB").tag(512)
                         Text("1 GB").tag(1024)
