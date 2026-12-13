@@ -211,8 +211,6 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     id<MTLSamplerState> screen_sampler, cursor_sampler;
     uint64_t on_screen; /* the mapping showing */
     _Atomic uint64_t gpu_frames;
-    HvFrameBoost *frame_boost;
-    uint64_t guest_frame, submitted_frame; /* screen_lock: exclude cursor-only redraws */
     dispatch_queue_t presenter;
     os_unfair_lock screen_lock; /* what to show, and the pointer as the presenter reads it */
     id<MTLTexture> screen_tex;
@@ -3030,7 +3028,6 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
     os_unfair_lock_lock(&screen_lock);
     BOOL resized = !screen_tex || surface->surface_w != screen_w || surface->surface_h != screen_h;
     screen_tex = surface->scanout, screen_half = half, screen_w = surface->surface_w, screen_h = surface->surface_h;
-    guest_frame++;
     screen_dirty = YES;
     hv_scroll_trace_add(HV_ST_SWAPS, 1);
     [self queueCursorLocked:resized];
@@ -3121,7 +3118,6 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         cw0 = cursor_w, ch0 = cursor_h, hx = cursor_hot_x, hy = cursor_hot_y;
         BOOL same_target = layer_generation == generation && layer == target;
         BOOL same_size = screen_w == W && screen_h == H;
-        uint64_t frame_id = guest_frame;
         if (same_target && same_size) {
             screen_dirty = NO;
             drawable_retry_deadline = 0;
@@ -3198,24 +3194,9 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         if (layer_generation == generation && layer == target) {
             uint64_t capture = hv_scroll_trace_active();
             int slot = hv_scroll_trace_commit(capture, waited);
-            BOOL sample = frame_boost && frame_id != submitted_frame;
-            submitted_frame = frame_id;
-            if (slot >= 0 || sample) {
-                __weak HvReplay *weak = sample ? self : nil;
+            if (slot >= 0) {
                 [drawable addPresentedHandler:^(id<MTLDrawable> done) {
-                    double shown = done.presentedTime;
-                    if (slot >= 0 && shown > 0) hv_scroll_trace_shown(capture, slot, (uint64_t)(shown * 1e9));
-                    if (!sample) return;
-                    HvReplay *r = weak;
-                    if (!r) return;
-                    /* A drawable can outlive the VM. Destroy invalidates the generation under this lock
-                       before it releases the machine. A previous display must not prime a new one. */
-                    os_unfair_lock_lock(&r->screen_lock);
-                    if (r->layer_generation == generation && !atomic_load(&r->stopping)) {
-                        if (shown > 0) hv_qos_frame_shown(r->frame_boost, (uint64_t)(shown * 24000000));
-                        else __atomic_fetch_add(&r->frame_boost->unshown, 1, __ATOMIC_RELAXED);
-                    }
-                    os_unfair_lock_unlock(&r->screen_lock);
+                    if (done.presentedTime > 0) hv_scroll_trace_shown(capture, slot, (uint64_t)(done.presentedTime * 1e9));
                 }];
             }
             [cb presentDrawable:drawable];
@@ -3323,7 +3304,6 @@ HvPvgMetal *hv_pvg_metal_create(HvPvgLite *lite) {
         if (proto) class_addProtocol([HvContext class], proto);
         HvReplay *r = [HvReplay new];
         r->lite = lite;
-        r->frame_boost = hv_pvg_lite_frame_boost(lite);
         r->completions = dispatch_group_create();
         r->device = dev;
         r->queue = [dev newCommandQueueWithMaxCommandBufferCount:64];
@@ -3478,7 +3458,6 @@ void hv_pvg_metal_set_layer(HvPvgMetal *m, void *layer) {
     // Invalidate immediately, even when the guest GPU worker has a backlog.
     os_unfair_lock_lock(&r->screen_lock);
     r->layer_generation++; /* reattaching the same layer also wakes a stopped presenter */
-    if (r->frame_boost) hv_qos_frame_shown(r->frame_boost, 0);
     r->layer = l;
     [r queueCursorLocked:YES];
     r->drawable_retry_pending = NO;

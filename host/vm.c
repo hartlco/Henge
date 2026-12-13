@@ -432,8 +432,6 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     m.gen_checks = getenv("HV_JIT_POISON") != NULL;
     if (getenv("HV_SLOW_MEM")) m.slow_mem = 1; /* debugging: every load and store through the helper */
     ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
-    const char *hz = getenv("HV_HZ");
-    hv_qos_frames_init(&m.qos, ncpus, getenv("HV_EFFICIENCY_FRAME_BOOST"), hz ? atoi(hz) : 60);
     m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK"); /* debugging: one CPU in guest code at a time */
     /* Every Mac reports a real Mac's identity (devices/platform.c, upstream's iDream port): a serial, board serial,
        model number and en0 address derived from the ECID (or chosen in the app), and one of Apple's models. */

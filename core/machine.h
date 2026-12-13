@@ -263,17 +263,6 @@ int hv_guest_qos(uint32_t effective_policy, int base_pri);
    the CPUs lightly loaded, their threads ask for a class the host keeps on its efficiency cores; input, or more load
    than those cores carry, brings them back. */
 enum { HV_QOS_FAST, HV_QOS_SLOW, HV_QOS_POINTER };
-/* Optional foreground experiment. Presentation times and CPU deadlines use the same 24 MHz host clock. */
-typedef struct HvFrameBoost {
-    uint64_t period;             /* zero disables presentation sampling */
-    int enabled;                 /* measure only unless requested on a four-CPU guest */
-    uint64_t last, on_time, late; /* Metal presenter, under screen_lock */
-    uint64_t pressure;           /* last pair of missed deadlines, published to the scheduler */
-    uint64_t gaps[101], long_gaps, unshown; /* ms through 100, longer gaps including idle, missing timestamps */
-    uint64_t since, evaluated, until, retry; /* scheduler: sustained work, burst and cooldown */
-    uint64_t boosts, ticks;      /* cumulative bursts and fast time, a subset of load */
-} HvFrameBoost;
-
 typedef struct HvQos {
     int on;                      /* 0: the CPUs keep the fast class */
     int slow;                    /* qos_class_t when slow (fast: hv_qos_base) */
@@ -287,7 +276,7 @@ typedef struct HvQos {
     uint64_t cpu_ns[8];          /* each CPU thread's CPU time at the last evaluation */
     double busy;                 /* busy CPU threads, smoothed over about half a second */
     int want;                    /* HV_QOS_FAST or HV_QOS_SLOW: the state hv_qos_decide keeps */
-    int apply;                   /* what the CPU threads take, including pointer motion and temporary frame boosts */
+    int apply;                   /* what the CPU threads take: want, or HV_QOS_POINTER while slow and the pointer moves */
     int why;                     /* while fast: 0 input, 1 load, 2 the start (grace) */
     uint64_t ticks[5];           /* --stats: time fast for input, fast for load, slow, in the pointer class, fast for the start */
     uint64_t switches;
@@ -311,11 +300,7 @@ typedef struct HvQos {
        clicks, keys, scrolling, touches and real load still make the CPUs fast. */
     int pointer_class;           /* qos_class_t, 0 when off */
     uint64_t pointer_at;         /* the last pointer move (hv_qos_pointer) */
-    HvFrameBoost frame;
 } HvQos;
-void hv_qos_frames_init(HvQos *q, int ncpus, const char *mode, int hz);
-void hv_qos_frame_shown(HvFrameBoost *f, uint64_t now); /* zero resets cadence on a display change */
-int hv_qos_frame_apply(HvQos *q, uint64_t now, int base, double known_busy);
 /* The state machine on its own (tests): what to want now, given busy CPU threads, the busiest foreground guest
    thread's share of a CPU and whether input is recent. */
 int hv_qos_decide(HvQos *q, uint64_t now, double busy, double top, int input);

@@ -63,15 +63,11 @@ int main(void) {
         if (hv_machine_init(&machine, 4 << 20) ||
             hv_vmapple_create(&board, &machine, cpus, 64 << 20, NULL, NULL, &cfg, NULL)) return 1;
         hv_vmapple_reset_cpu(&board);
-        machine.qos.on = 1;
-        hv_qos_frames_init(&machine.qos, 2, "measure", 60);
         HvPvgMetal *metal = hv_pvg_metal_create(board.pvg);
         if (!metal) { fprintf(stderr, "Metal replay unavailable; lifecycle test cannot run\n"); return 1; }
         if (cycle < 2) check_surface_rows(metal, cycle == 1);
         CAMetalLayer *layer = [CAMetalLayer layer];
-        machine.qos.frame.last = machine.qos.frame.pressure = 1;
         hv_pvg_metal_set_layer(metal, (__bridge void *)layer);
-        assert(!machine.qos.frame.last && !machine.qos.frame.pressure);
         for (int i = 0; i < 64; i++) {
             uint32_t *cmd = calloc(6, sizeof *cmd);
             cmd[0] = 0x43; cmd[1] = 24; cmd[2] = i + 1;

@@ -144,65 +144,6 @@ int hv_qos_apply(HvQos *q, uint64_t now, double busy, double top, int input, int
     return want == HV_QOS_SLOW && pointer ? HV_QOS_POINTER : want;
 }
 
-void hv_qos_frames_init(HvQos *q, int ncpus, const char *mode, int hz) {
-    if (!q->on || !mode || (strcmp(mode, "measure") && strcmp(mode, "boost"))) return;
-    q->frame.period = 24000000 / (hz == 30 || hz == 120 ? hz : 60);
-    q->frame.enabled = ncpus == 4 && !strcmp(mode, "boost");
-}
-
-/* Only real guest frames reach here. A steady 30 fps movie on a 60 Hz display, a cursor move, or the
-   first frame after idle is not evidence that the CPUs are behind. Require a recent on-time frame and
-   two late ones in a quarter second. Ignore out-of-order presentation callbacks. */
-void hv_qos_frame_shown(HvFrameBoost *f, uint64_t now) {
-    if (now && now <= f->last) return;
-    uint64_t gap = now - f->last;
-    if (!now || !f->last || gap > 100 * 24000) {
-        if (now && f->last) __atomic_fetch_add(&f->long_gaps, 1, __ATOMIC_RELAXED);
-        f->on_time = f->late = 0;
-        __atomic_store_n(&f->pressure, 0, __ATOMIC_RELAXED);
-    } else {
-        __atomic_fetch_add(&f->gaps[(gap + 12000) / 24000], 1, __ATOMIC_RELAXED);
-        if (gap <= f->period * 3 / 2) {
-            f->on_time = now;
-        } else {
-            if (f->on_time && f->late && now - f->on_time <= 250 * 24000 && now - f->late <= 250 * 24000)
-                __atomic_store_n(&f->pressure, now, __ATOMIC_RELAXED);
-            f->late = now;
-        }
-    }
-    f->last = now;
-}
-
-/* Keep the ordinary hysteresis in want. Setting it fast at 2.75 would keep it there indefinitely at
-   moderate load. A burst only overrides apply, for up to 600 ms in three seconds. */
-int hv_qos_frame_apply(HvQos *q, uint64_t now, int base, double known_busy) {
-    HvFrameBoost *f = &q->frame;
-    if (!f->enabled) return base;
-    if (now - f->evaluated > 200 * 24000) f->since = f->until = 0;
-    f->evaluated = now;
-    if (base != HV_QOS_SLOW || known_busy < q->down) {
-        f->since = f->until = 0;
-        return base;
-    }
-    if (now >= f->until) {
-        f->until = 0;
-        if (known_busy < 2.75 || q->busy_fg < 2.75) {
-            f->since = 0;
-            return base;
-        }
-        if (!f->since) f->since = now;
-        if (now < f->retry || now - f->since < 300 * 24000) return base;
-        uint64_t pressure = __atomic_load_n(&f->pressure, __ATOMIC_RELAXED);
-        if (!pressure || now - pressure > 150 * 24000) return base;
-        f->since = 0;
-        f->until = now + 600 * 24000;
-        f->retry = now + 3000 * 24000;
-        __atomic_fetch_add(&f->boosts, 1, __ATOMIC_RELAXED);
-    }
-    q->why = 1;
-    return HV_QOS_FAST;
-}
-
 /* One CPU at a time (eval_at taken with a compare-and-swap) measures how busy the CPU threads were; each CPU thread
    then moves itself, as only a thread can (pthread_set_qos_class_self_np). */
 void hv_qos_follow(HvCpu *cpu, uint64_t now) {
@@ -230,13 +171,12 @@ void hv_qos_follow(HvCpu *cpu, uint64_t now) {
                     q->restored ? "restored from a file" : "the start");
         }
         q->last_eval = now;
-        uint64_t fg = 0, all = 0, known_fg = 0; /* an unread QoS counts only for the ordinary policy */
+        uint64_t fg = 0, all = 0; /* guest-thread samples since the last evaluation (an unread QoS counts as foreground) */
         for (int k = 0; k < 8; k++) {
             uint64_t c = __atomic_load_n(&q->qos_n[k], __ATOMIC_RELAXED), d = c - q->qos_seen[k];
             q->qos_seen[k] = c;
             all += d;
             if (!k || k >= q->fg_qos) fg += d;
-            if (k >= 4 && k >= q->fg_qos) known_fg += d;
         }
         if (dt) {
             double busy = busy_ns / ((double)dt * 125.0 / 3.0); /* 24 MHz ticks to ns */
@@ -251,14 +191,6 @@ void hv_qos_follow(HvCpu *cpu, uint64_t now) {
             int pointer = q->pointer_class && now - __atomic_load_n(&q->pointer_at, __ATOMIC_RELAXED) < q->hold;
             double top = (double)__atomic_load_n(&q->top_pm, __ATOMIC_RELAXED) / 1000.0;
             int apply = hv_qos_apply(q, now, q->busy_fg, top, input, pointer);
-            if (q->frame.enabled) {
-                if (q->frame.until && before == HV_QOS_FAST && why == 1) {
-                    /* A paused Mac may not evaluate again until long past the deadline. */
-                    uint64_t end = now < q->frame.until ? now : q->frame.until;
-                    __atomic_fetch_add(&q->frame.ticks, end - q->frame.evaluated, __ATOMIC_RELAXED);
-                }
-                apply = hv_qos_frame_apply(q, now, apply, all ? busy * (double)known_fg / (double)all : 0);
-            }
             if (apply != before) q->switches++;
             __atomic_store_n(&q->apply, apply, __ATOMIC_RELAXED);
         }
