@@ -32,12 +32,13 @@
 #include "vm.h"
 
 #define SNAP_MAGIC "HENGESN1"
-#define SNAP_VERSION 1
+#define SNAP_VERSION 1 /* ordinary Pause files keep the original layout and fingerprint */
+#define SNAP_SLEEP_VERSION 2 /* adds the PSCI wake entry before the CPU records */
 /* The Mac's hardware as a running macOS knows it. A saved Mac resumes in any later build of Henge whose hardware is the
    same: fingerprint() checks the layouts it saves by itself, and load_virtio that each device still does everything
    its driver agreed to. Bump this when a build changes what saved state means, or what a device does in a way the
    running Mac would notice, without changing either (a register that now means something else, a reordered field of
-   the same size, a device tree property the Mac read at startup). Saved Macs then start from cold once. */
+   the same size, a device tree property the Mac read at startup). */
 #define SNAP_MACHINE 1
 #define PAGE 0x4000ull
 #define CHUNK_PAGES 256u
@@ -358,6 +359,10 @@ static int save_ram(W *w, HvRam *ram, uint64_t *stored_pages, int file_backed) {
     if (n0) pack(set[0], 0, n0);
     int cur = 0;
     for (uint32_t first = 0; first < nchunks && !w->err; first += BATCH, cur ^= 1) {
+        if (hv_vm_sleep_save_cancelled()) {
+            w->err = ECANCELED;
+            break; /* drain any in-flight pack before freeing its slots */
+        }
         uint32_t n = nchunks - first < BATCH ? nchunks - first : BATCH;
         double t0 = mono();
         dispatch_group_wait(packing, DISPATCH_TIME_FOREVER);
@@ -724,10 +729,15 @@ int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errl
     if (!m || !b || !b->ram || ncpus < 1) return fail(err, errlen, "No machine to save.");
     if (!hv_vm_pause_clean()) return fail(err, errlen, "The machine is not paused, or has disk work in flight.");
     if (b->vusb) return fail(err, errlen, "An installer cannot be saved.");
+    int asleep = hv_vm_sleeping();
+    uint64_t entry = hv_vm_cpu(0)->sleep_entry;
+    if (asleep && (!entry || (entry & 3) || !hv_phys_ptr(m, entry, 4)))
+        return fail(err, errlen, "The Mac did not supply a valid wake address.");
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     char tmp[1100];
-    snprintf(tmp, sizeof tmp, "%s.part", path);
+    if (snprintf(tmp, sizeof tmp, "%s.part", path) >= (int)sizeof tmp)
+        return fail(err, errlen, "Save location is too long.");
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return fail(err, errlen, "Cannot write %s: %s", tmp, strerror(errno));
     fcntl(fd, F_NOCACHE, 1);
@@ -738,7 +748,7 @@ int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errl
         unlink(tmp);
         return fail(err, errlen, "Out of memory.");
     }
-    SnapHeader h = {.version = SNAP_VERSION, .header_bytes = sizeof h, .fingerprint = fingerprint(),
+    SnapHeader h = {.version = asleep ? SNAP_SLEEP_VERSION : SNAP_VERSION, .header_bytes = sizeof h, .fingerprint = fingerprint(),
                     .guest_counter = hv_vm_paused_counter(), .saved_at = (int64_t)time(NULL), .paused_wall_ns = hv_vm_paused_wall_ns(),
                     .ncpus = (uint32_t)ncpus,
                     .nram = (uint32_t)m->nram, .ram_size = b->ram_size};
@@ -751,6 +761,7 @@ int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errl
         return fail(err, errlen, "Cannot read the disk's details.");
     }
     w_raw(&w, &h, sizeof h);
+    if (asleep) w_section(&w, TAG('S', 'L', 'E', 'P'), &entry, sizeof entry);
     for (int i = 0; i < ncpus; i++) {
         CpuState s;
         cpu_get(hv_vm_cpu(i), &s);
@@ -770,6 +781,7 @@ int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errl
     free(w.buf);
     int bad = w.err;
     double f0 = mono();
+    if (!bad && hv_vm_sleep_save_cancelled()) bad = ECANCELED;
     if (!bad && fsync(fd) != 0) bad = errno;
     double fsync_secs = mono() - f0;
     hv_host_mem(&h1);
@@ -794,14 +806,15 @@ int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errl
     return 0;
 }
 
-static int read_header(int fd, SnapHeader *h, const char *ident, uint64_t *bytes) {
+static int read_header(int fd, SnapHeader *h, uint64_t *bytes) {
     struct stat st;
     Trailer t;
     if (fstat(fd, &st) != 0 || (uint64_t)st.st_size < sizeof *h + sizeof t) return -1;
     if (pread(fd, h, sizeof *h, 0) != (ssize_t)sizeof *h || memcmp(h->magic, SNAP_MAGIC, 8)) return -1;
-    if (h->version != SNAP_VERSION || h->header_bytes != sizeof *h || h->fingerprint != fingerprint()) return -3;
+    if ((h->version != SNAP_VERSION && h->version != SNAP_SLEEP_VERSION) ||
+        h->header_bytes != sizeof *h || h->fingerprint != fingerprint()) return -3;
     h->ident[sizeof h->ident - 1] = 0;
-    if (strcmp(h->ident, ident ? ident : "")) return -2;
+    if (!h->ncpus || h->ncpus > HV_MAX_CPUS || !h->ram_size || (h->ram_size & 0xfffff)) return -1;
     if (pread(fd, &t, sizeof t, st.st_size - (off_t)sizeof t) != (ssize_t)sizeof t || t.tag != TAG('E', 'N', 'D', ' ') ||
         t.total != (uint64_t)st.st_size)
         return -1;
@@ -809,14 +822,30 @@ static int read_header(int fd, SnapHeader *h, const char *ident, uint64_t *bytes
     return 0;
 }
 
-int hv_snapshot_check(const char *path, const char *ident, uint64_t *bytes, int64_t *saved_at) {
+static int inspect(const char *path, SnapHeader *h, uint64_t *bytes) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
-    SnapHeader h;
-    int r = read_header(fd, &h, ident, bytes);
+    int r = read_header(fd, h, bytes);
     close(fd);
-    if (!r && saved_at) *saved_at = h.saved_at;
     return r;
+}
+
+int hv_snapshot_requirements(const char *path, uint64_t *ram_mb, int *cpus) {
+    SnapHeader h;
+    int r = inspect(path, &h, NULL);
+    if (r) return r;
+    *ram_mb = h.ram_size >> 20;
+    *cpus = (int)h.ncpus;
+    return 0;
+}
+
+int hv_snapshot_check(const char *path, const char *ident, uint64_t *bytes, int64_t *saved_at) {
+    SnapHeader h;
+    int r = inspect(path, &h, bytes);
+    if (r) return r;
+    if (strcmp(h.ident, ident ? ident : "")) return -2;
+    if (saved_at) *saved_at = h.saved_at;
+    return 0;
 }
 
 /* Lab only (hengevm, HV_SNAPSHOT_ANY_DISK=1): restore over a clone of the disk the save was made with. A clone is
@@ -834,7 +863,8 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
     if (fd < 0) return fail(err, errlen, "No saved Mac: %s", strerror(errno));
     fcntl(fd, F_NOCACHE, 1);
     SnapHeader h;
-    int hr = read_header(fd, &h, ident, NULL);
+    int hr = read_header(fd, &h, NULL);
+    if (!hr && strcmp(h.ident, ident ? ident : "")) hr = -2;
     if (hr) {
         close(fd);
         return fail(err, errlen, hr == -2 ? "The saved Mac was saved with other settings." :
@@ -861,6 +891,16 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
         return fail(err, errlen, "Out of memory.");
     }
     int bad = 0;
+    uint64_t entry = 0;
+    if (h.version == SNAP_SLEEP_VERSION) {
+        if (r_section(&r, TAG('S', 'L', 'E', 'P'), &entry, sizeof entry) ||
+            !entry || (entry & 3) || !hv_phys_ptr(m, entry, 4)) {
+            free(r.buf);
+            close(fd);
+            return fail(err, errlen, "The sleeping Mac's wake address is missing or damaged.");
+        }
+        hv_vm_end_boot_watch();
+    }
     CpuState cs[HV_MAX_CPUS];
     for (int i = 0; i < ncpus && !bad; i++) bad = r_section(&r, TAG('C', 'P', 'U', ' '), &cs[i], sizeof cs[i]);
     void *display = NULL;
@@ -878,13 +918,9 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
     if (bad && r.there == 2) return fail(err, errlen, "The Mac was saved without the %s device it has now.", r.why);
     if (bad && r.why) return fail(err, errlen, "This version of Henge changed the Mac's %s device.", r.why);
     if (bad) return fail(err, errlen, "The saved Mac could not be read (%s).", strerror(r.err ? r.err : EINVAL));
-    /* The guest's clock goes on as far as the wall clock went since it stopped (see hv_vm_resume_counter). */
-    m->cntvoff = hv_counter() - hv_vm_resume_counter(h.guest_counter, h.paused_wall_ns);
-    for (int i = 0; i < ncpus; i++) {
-        HvCpu *c = hv_vm_cpu(i);
-        cpu_put(c, &cs[i]);
-        c->cntvoff = m->cntvoff;
-    }
+    for (int i = 0; i < ncpus; i++) cpu_put(hv_vm_cpu(i), &cs[i]);
+    /* A user opening the saved Mac wants a full wake. The PC after SYSTEM_SUSPEND spins forever. */
+    hv_vm_prepare_wake(entry, h.guest_counter, h.paused_wall_ns, 1);
     hv_gicv3_update(b->gic);
     if (b->snd) hv_virtio_snd_resume(b->snd);
     hv_virtio_vt_restored(b->vt);

@@ -112,7 +112,7 @@ struct HomeView: View {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(other.name).font(.system(size: 16, weight: .medium)).foregroundStyle(Desk.text)
-                                Text(InstantResume.hasSave(for: other) ? "\(other.summary) · Paused" : other.summary)
+                                Text(SavedSession.hasSave(for: other) ? "\(other.summary) · Paused" : other.summary)
                                     .font(.system(size: 13)).foregroundStyle(Desk.dim)
                             }
                             Spacer()
@@ -150,6 +150,33 @@ extension VirtualMac {
     }
 }
 
+/// Both recovery screens require the same confirmation before abandoning a session.
+struct StartFreshButton: View {
+    let mac: VirtualMac
+    let start: () -> Void
+    @State private var confirmFresh = false
+    @State private var discardFailed = false
+
+    var body: some View {
+        Button("Start Up Fresh Instead") { confirmFresh = true }
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(Desk.accentLight)
+            .confirmationDialog("Start \(mac.name) up fresh?", isPresented: $confirmFresh, titleVisibility: .visible) {
+                Button("Start Up Fresh", role: .destructive) {
+                    if SavedSession.discard(for: mac) { start() }
+                    else { discardFailed = true }
+                }
+            } message: {
+                Text("This deletes the saved session and starts the Mac as after a power cut. Any unsaved work will be lost.")
+            }
+            .alert("Couldn’t remove the save", isPresented: $discardFailed) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text("Check access to the Mac’s folder and try again.")
+            }
+    }
+}
+
 /// The picture of the Mac, its name, and Start.
 private struct MacHero: View {
     let mac: VirtualMac
@@ -158,12 +185,9 @@ private struct MacHero: View {
     let turnOnJIT: () -> Void
     let jitNote: String?
     @AppStorage("henge.cpus") private var cpus = 4
-    @State private var confirmFresh = false
-
-    /// When it was paused, if it was (InstantResume).
-    private var pausedAt: Date? { InstantResume.hasSave(for: mac) ? InstantResume.savedAt(for: mac) ?? Date() : nil }
 
     var body: some View {
+        let hasSave = SavedSession.hasSave(for: mac)
         VStack(spacing: 0) {
             NavigationLink(value: mac) {
                 VStack(spacing: 0) {
@@ -190,7 +214,7 @@ private struct MacHero: View {
                 }
             }
             .buttonStyle(.plain)
-            if let pausedAt {
+            if hasSave, let pausedAt = SavedSession.savedAt(for: mac) {
                 TimelineView(.periodic(from: .now, by: 30)) { _ in
                     Label("Paused \(pausedAt.formatted(.relative(presentation: .named)))", systemImage: "pause.circle.fill")
                         .font(.system(size: 15, weight: .medium))
@@ -202,7 +226,7 @@ private struct MacHero: View {
             }
             if jitReady {
                 Button(action: start) {
-                    if pausedAt != nil {
+                    if hasSave {
                         Label("Resume", systemImage: "play.fill")
                     } else {
                         Label("Start", systemImage: "play.fill")
@@ -210,19 +234,8 @@ private struct MacHero: View {
                 }
                 .buttonStyle(DeskButtonStyle())
                 .padding(.top, 15)
-                if pausedAt != nil {
-                    Button("Start Up Fresh Instead") { confirmFresh = true }
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Desk.accentLight)
-                        .padding(.top, 12)
-                        .confirmationDialog("Start \(mac.name) up fresh?", isPresented: $confirmFresh, titleVisibility: .visible) {
-                            Button("Start Up Fresh", role: .destructive) {
-                                InstantResume.discard(for: mac)
-                                start()
-                            }
-                        } message: {
-                            Text("The paused Mac is thrown away and it starts up as after a power cut. Anything not saved on it is lost.")
-                        }
+                if hasSave {
+                    StartFreshButton(mac: mac, start: start).padding(.top, 12)
                 }
             } else {
                 if let jitNote {

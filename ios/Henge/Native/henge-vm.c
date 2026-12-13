@@ -24,6 +24,7 @@
 #include "scroll_trace.h"
 
 #include <fcntl.h>
+#include <limits.h>
 #include <unistd.h>
 
 HENGE_EXPORT HengeDualMapping *henge_ios_jit_get_mapping(void);
@@ -33,6 +34,8 @@ static int exit_reason, exit_outcome;
 static pthread_rwlock_t api_lock = PTHREAD_RWLOCK_INITIALIZER;
 static _Atomic uint64_t generation;
 static int installer_session;
+static pthread_mutex_t save_lock = PTHREAD_MUTEX_INITIALIZER;
+static char paused_save[PATH_MAX]; /* owned by this paused VM, until it runs or is released */
 static uint64_t stopped_blocks, stopped_tx, stopped_rx;
 static const char *exit_description(void);
 static int lock_running(void);
@@ -134,12 +137,15 @@ static int failed_start(void) {
     return -1;
 }
 
-static int started(char *err, size_t errlen) {
+static int started(const char *resume, char *err, size_t errlen) {
     stopped_blocks = stopped_tx = stopped_rx = 0;
     exit_reason = exit_outcome = 0;
     state = 1;
-    if (hv_vm_start(1, on_exit) != 0) {
-        snprintf(err, errlen, "There are not enough resources to start the Mac's CPU threads.");
+    paused_save[0] = 0;
+    int rc = hv_vm_start(1, on_exit, resume);
+    if (rc != 0) {
+        snprintf(err, errlen, "%s", rc == -2 ? "Henge could not remove the save safely. Check access to the Mac’s folder."
+                                             : "There are not enough resources to start the Mac's CPU threads.");
         return failed_start();
     }
     atomic_fetch_add(&generation, 1);
@@ -162,6 +168,10 @@ int henge_vm_resume(const char *rom, const char *disk, const char *aux, uint64_t
 
 int henge_vm_saved_ok(const char *path, const char *ident, uint64_t *bytes, int64_t *saved_at) {
     return hv_snapshot_check(path, ident, bytes, saved_at);
+}
+
+int henge_vm_saved_requirements(const char *path, uint64_t *ram_mb, int *cpus) {
+    return hv_snapshot_requirements(path, ram_mb, cpus);
 }
 
 int henge_vm_pause(char *err, size_t errlen) {
@@ -204,7 +214,16 @@ int henge_vm_save(const char *path, const char *ident, char *err, size_t errlen)
         snprintf(err, errlen, "The Mac is asleep; it stays in memory and wakes where it is.");
         return -1;
     }
-    int r = hv_snapshot_save(path, ident, err, errlen);
+    /* A save takes seconds. Exclude another writer, but leave the bridge open to UI readers. */
+    pthread_mutex_lock(&save_lock);
+    int r = -1;
+    if (strlen(path) >= sizeof paused_save || (paused_save[0] && strcmp(path, paused_save))) {
+        snprintf(err, errlen, "Invalid or changed save location.");
+    } else {
+        r = hv_snapshot_save(path, ident, err, errlen);
+        if (!r) strlcpy(paused_save, path, sizeof paused_save);
+    }
+    pthread_mutex_unlock(&save_lock);
     pthread_rwlock_unlock(&api_lock);
     fprintf(stderr, "henge: %s\n", r ? err : "the paused Mac is saved");
     return r;
@@ -224,7 +243,8 @@ int henge_vm_continue(void) {
         return -1;
     }
     state = 1;
-    int r = hv_vm_continue();
+    int r = hv_vm_continue(paused_save[0] ? paused_save : NULL);
+    paused_save[0] = 0;
     if (r != 0) {
         /* No threads for its CPUs: it cannot run on. Release it, as a stop would. */
         hv_vm_destroy();
@@ -232,7 +252,7 @@ int henge_vm_continue(void) {
         state = 2;
     }
     pthread_rwlock_unlock(&api_lock);
-    fprintf(stderr, "henge: the Mac runs on%s\n", r ? " -- no, its CPU threads could not start" : "");
+    fprintf(stderr, "henge: %s\n", r ? "the Mac could not resume" : "the Mac runs on");
     return r;
 }
 
@@ -260,15 +280,13 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
     if (hv_vm_create(&c, err, errlen) != 0) return failed_start();
     if (resume) {
         int restored = hv_snapshot_restore(resume, ident, err, errlen);
-        /* Used once: from here the Mac runs on and its disk moves past what the file holds. */
-        unlink(resume);
         if (restored != 0) {
             fprintf(stderr, "henge: resume failed: %s\n", err);
             return failed_start();
         }
     }
     if (getenv("HV_STATS")) hv_vm_machine()->stats_interval = atoi(getenv("HV_STATS"));
-    return started(err, errlen);
+    return started(resume, err, errlen);
 }
 
 static volatile int install_step = -1;
@@ -305,7 +323,7 @@ int henge_vm_install(const char *rom, const char *disk, const char *aux, uint64_
         snprintf(err, errlen, "The installer could not start.");
         return failed_start();
     }
-    return started(err, errlen);
+    return started(NULL, err, errlen);
 }
 
 int henge_install_step(void) { return install_step; }
@@ -324,6 +342,12 @@ int henge_make_aux(const char *path) {
 
 int henge_vm_state(void) { return state; }
 int henge_vm_sleeping(void) { return hv_vm_sleeping(); }
+void henge_vm_set_sleep_save(const char *path, const char *ident) {
+    pthread_rwlock_wrlock(&api_lock);
+    if (state == 1 && !installer_session) hv_vm_set_sleep_save(path, ident);
+    pthread_rwlock_unlock(&api_lock);
+}
+int henge_vm_sleep_save_status(void) { return hv_vm_sleep_save_status(); }
 uint64_t henge_vm_generation(void) { return atomic_load(&generation); }
 int henge_vm_can_start(void) {
     pthread_rwlock_rdlock(&api_lock);

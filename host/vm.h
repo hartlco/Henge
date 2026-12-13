@@ -73,12 +73,12 @@ void hv_vm_set_poll(void (*poll)(void));
    or the variable cannot be reached; *was gets the value before the write and *va its address. */
 int hv_vm_sip_poke(uint32_t value, uint32_t *was, uint64_t *va);
 
-/* Runs CPU 0 on a new thread (unless the caller runs it: cpu0 = 0), the other
-   CPUs and the 1 ms kicker. on_exit is called on CPU 0's thread when the
-   machine stops (powered off, a fatal error, or hv_vm_stop), after the disks
-   are flushed; reason is an HV_EXIT_* value. */
-/* Returns -1 if a thread could not start; already-started workers are joined. */
-int hv_vm_start(int cpu0, void (*on_exit)(int reason));
+/* Runs CPU 0 on a new thread (unless the caller runs it, cpu0 = 0), the other
+   CPUs and the 1 ms kicker. CPU 0 or the sleep monitor calls on_exit after
+   the disks are flushed, with an HV_EXIT_* reason.
+   A single-use save is removed only after all threads exist, before any guest executes.
+   Returns -1 if startup failed, -2 if the save could not be retired. */
+int hv_vm_start(int cpu0, void (*on_exit)(int reason), const char *consume_save);
 /* Call on a thread before it runs guest code (hv_vm_start's threads do): see vm.c. */
 void hv_vm_prepare_cpu_thread(void);
 /* That, and the scheduling class the guest's CPUs run at. */
@@ -98,15 +98,22 @@ void hv_vm_power_button(int ms);
 int hv_vm_pause(void);
 int hv_vm_finish_pause(void);
 int hv_vm_paused(void);
-int hv_vm_continue(void);
-/* 1 while the guest itself sleeps (PSCI SYSTEM_SUSPEND): the CPU threads have stopped and only a wake source or the
-   host runs it on. Unlike hv_vm_paused, nothing is saved; the Mac's state stays in memory. */
+int hv_vm_continue(const char *consume_save);
+/* While the guest sleeps (PSCI SYSTEM_SUSPEND), the wake monitor owns both the save and the restart. */
 int hv_vm_sleeping(void);
+/* Set once per Mac. The two strings are copied. The CLI normally leaves this off. */
+void hv_vm_set_sleep_save(const char *path, const char *ident);
+int hv_vm_sleep_save_status(void); /* 0 disabled/awake, 1 saving, 2 saved, -1 failed */
+int hv_vm_sleep_save_cancelled(void);
+/* Sleep implies the kernel already read its device tree. Stop the boot-time RAM watcher. */
+void hv_vm_end_boot_watch(void);
+/* Common clock and CPU reset for an in-place wake and a file restore. */
+void hv_vm_prepare_wake(uint64_t entry, uint64_t counter, int64_t wall_ns, int user_wake);
 /* The CLI runs CPU 0 itself (hv_vm_run_cpu0): after the guest asked to sleep, this finishes the pause, starts the
    wake monitor and blocks until the host resumes the Mac, so the caller can run CPU 0 again at the wake entry. */
 int hv_vm_sleep_wait(void);
 /* Any user input (a key, the trackpad, a click) wakes a sleeping Mac; the input functions call this themselves. */
-void hv_vm_wake_input(void);
+int hv_vm_wake_input(void);
 int hv_vm_pause_clean(void); /* paused with no disk request in flight: it can be saved */
 uint64_t hv_vm_paused_counter(void); /* the guest's virtual counter when it paused */
 /* The counter to go on from after a pause or a restore made at wall_ns (CLOCK_REALTIME): see vm.c. */

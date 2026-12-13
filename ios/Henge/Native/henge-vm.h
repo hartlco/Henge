@@ -25,7 +25,8 @@ int henge_make_aux(const char *path);
 /* Instant resume (../host/snapshot.h). henge_vm_suspend stops a running Mac where it is and writes it to path; it
    stays paused (state 4) until henge_vm_continue runs it on, or henge_vm_stop ends it. 0 if saved; -1 with a
    reason if not (the Mac then still runs, unless it stopped by itself meanwhile). henge_vm_resume is henge_vm_boot
-   from a saved Mac: the same settings, and the disk exactly as it was saved, or it fails and nothing runs. ident is
+   from a saved Mac: the same settings, and the disk exactly as it was saved, or it fails and nothing runs.
+   Resume and continue consume a save at the last step before guest execution. Failures keep the file. ident is
    what the file is valid for (the Mac and its settings; the engine adds its disk and its virtual hardware, so a later
    build with the same hardware resumes it). henge_vm_saved_ok: 0 if path is a whole saved Mac for ident, and its size
    and save time; -2 if it is for another ident, -3 if it needs other hardware, -1 if there is none whole. */
@@ -38,14 +39,18 @@ int henge_vm_continue(void);
 int henge_vm_resume(const char *rom, const char *disk, const char *aux, uint64_t ecid, uint64_t seed, uint64_t ram_mb,
                     int cpus, const char *path, const char *ident, char *err, size_t errlen);
 int henge_vm_saved_ok(const char *path, const char *ident, uint64_t *bytes, int64_t *saved_at);
+int henge_vm_saved_requirements(const char *path, uint64_t *ram_mb, int *cpus);
 
 /* 0 not started, 1 running, 2 stopped, 3 starting/stopping, 4 paused (saved, or being saved).
    Normal guests are fully released before state 2; installer sessions retain
    their restore stack and can_start stays false. */
 int henge_vm_state(void);
-/* 1 while the guest itself is suspended (PSCI SYSTEM_SUSPEND): its CPUs are stopped and no work runs until input,
-   the RTC alarm or the safety timeout wakes it. The screen can be black and the idle timer released. */
+/* 1 while the guest itself is suspended (PSCI SYSTEM_SUSPEND). The monitor saves the stopped
+   machine and wakes it on input or an RTC alarm. Check the save status before releasing Auto-Lock. */
 int henge_vm_sleeping(void);
+/* Configure automatic sleep recovery after a successful boot or resume. Independent of background Pause. */
+void henge_vm_set_sleep_save(const char *path, const char *ident);
+int henge_vm_sleep_save_status(void); /* 0 disabled/awake, 1 saving, 2 saved, -1 failed */
 uint64_t henge_vm_input_serial(void); /* advances on keys, pointer, touch and scroll input */
 /* A new generation starts with each successful boot, even in the same view. */
 uint64_t henge_vm_generation(void);

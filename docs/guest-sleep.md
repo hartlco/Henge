@@ -105,8 +105,36 @@ and the CPU number; a non-boot CPU takes the `CPU_OFF` branch, and CPU 0 takes
   (issue #47 lab, where the CLI shows no display). The watch now ends when the
   guest sleeps (`device tree: the Mac went to sleep N s into the watch`); the
   kernel has read the tree long before it can sleep.
-- The app's `henge_vm_pause` refuses to snapshot a machine that is asleep; a sleeping
-  Mac stays in memory and wakes where it is.
+- The app's ordinary Pause path still refuses a sleeping Mac. The wake thread
+  owns both the recovery write and the restart, so they cannot race.
+
+## Recovering a sleeping Mac
+
+After the devices stop, the wake thread writes `resume.hsnap.part`, flushes
+it and renames it to `resume.hsnap`. Input or an RTC alarm can interrupt the
+write between RAM batches. The thread drains outstanding compression work
+and removes the partial file before waking the Mac in memory. An interrupted
+write is never offered as a saved session. A failed write leaves the live Mac
+available to wake.
+
+Ordinary Pause saves keep their version 1 format. A version 2 sleep save
+adds a `SLEP` section with the kernel's wake entry. Restoring it uses the same
+CPU reset and clock adjustment as a live wake. Continuing at the instruction
+after `SYSTEM_SUSPEND` would leave the kernel spinning.
+
+Before resuming, Henge reads the CPU count and actual memory size from the
+save and checks that the Mac, disk and hardware still match. If a check or
+startup fails, the save stays available for Retry. On either kind of wake,
+the engine creates all CPU threads before removing the save and allowing
+guest execution. If removal fails, the guest cannot write to the disk.
+**Start Up Fresh Instead** on the Macs screen requires confirmation and
+discards the saved session, including unsaved work.
+
+For a disposable CLI test, set `HV_SLEEP_SAVE` to an absolute file path.
+After the log shows `sleep: saved for recovery`, end the process and start
+it again with the same disk, settings, environment and `--resume` pointing
+to that file. Keep disk identity checks enabled. The CLI leaves automatic
+sleep saving off when the variable is unset.
 
 ## Kernels and installers (issue #47)
 
@@ -221,9 +249,11 @@ Henge checks assertions again. Only a fresh clear reply allows Pause to save
 and close the Mac. Start it again with Resume. This fallback works even with
 “Resume where you left off” off. If the iPad locks first, Henge uses the
 background save path. A busy Mac sent to the background can continue under
-BackgroundWork until that task ends. A Mac already in guest sleep stays in
-memory and never gets a snapshot. Closing Henge from the app switcher or
-losing it to memory pressure can therefore lose that session.
+BackgroundWork until that task ends. Full macOS sleep starts a recovery
+save even with Instant Resume off. Henge holds Auto-Lock while it writes
+and requests background time if the app becomes inactive. iPadOS can still
+end the process before the write finishes. Wait for the saving message to
+clear and check for a warning before relying on recovery.
 
 ### Test on an iPad
 
@@ -239,8 +269,10 @@ losing it to memory pressure can therefore lose that session.
    If macOS sleeps first, temporarily set its Lock Screen display timeout on
    battery to a longer interval. Unlock the iPad, then tap or press a key once.
    Allow up to ten seconds for the Mac to turn its display back on.
-   Check the window and boot time. The log should show “macOS is asleep”
-   and a wake with no save in between.
+   Check the window and boot time. For a live wake after a completed save,
+   look for `recovery: saved` and a wake with no file restore. Repeat with
+   input while the save is being written. The same Mac should wake and
+   neither a final nor a partial save should remain.
 3. For the busy case, set one minute and run `caffeinate -di -t 120` in
    the Mac. At one minute the busy message should appear, with no pause.
    After two minutes the assertion expires and Henge should retry. Repeat
@@ -257,8 +289,13 @@ losing it to memory pressure can therefore lose that session.
    original display settings.
 5. Plug in with When Plugged In set to Never. Wait beyond the battery timeout.
    Henge should make no sleep request. Check that unplugging starts a fresh
-   interval. With the Mac already asleep, lock and unlock the iPad. No save
-   should appear.
+   interval. With the Mac already asleep, lock and unlock the iPad. Check
+   that the app did not start a second save.
+6. On a disposable Mac, leave an unsaved edit open and put macOS to sleep
+   with Instant Resume off. Wait for `recovery: saved`, close Henge from
+   the app switcher, reopen it and choose Resume. Verify the edit, boot
+   time, keyboard, disk writes, network and display. Repeat with Instant
+   Resume on. An interrupted save must never be shown as complete.
 
 ### Battery comparison for #48
 
@@ -275,7 +312,7 @@ doesn't measure that condition.
   display to turn off. Confirm the guest display turns off and no sleep
   or save occurs. Let the assertion expire before the next run.
 - **Guest sleep.** Enable the battery switch with the regular helper.
-  Confirm the guest enters sleep and no snapshot is written.
+  Confirm the guest enters sleep and one recovery save completes.
 - **Fallback.** Use the temporary SkipSleepRequest preference above.
   Keep the guest display timeout above six minutes to prevent early sleep.
   Confirm the save completed. Remove the preference after resuming and

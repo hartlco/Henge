@@ -4,6 +4,10 @@ import Foundation
 struct GuestSleepTests {
     static func main() {
         var policy = GuestSleep()
+        precondition(policy.keepScreenAwake(asleep: false, recovery: .none, lockDuringSleep: true))
+        precondition(policy.keepScreenAwake(asleep: true, recovery: .saving, lockDuringSleep: true))
+        precondition(!policy.keepScreenAwake(asleep: true, recovery: .saved, lockDuringSleep: true))
+        precondition(policy.keepScreenAwake(asleep: true, recovery: .saved, lockDuringSleep: false))
         var input: UInt64 = 0
         func step(_ at: TimeInterval, _ answer: GuestSleep.Answer = .waiting, power: GuestSleep.Power = .battery,
                   battery: Int = GuestSleep.defaultMinutes, plugged: Int = 0) -> GuestSleep.Action {
@@ -17,6 +21,9 @@ struct GuestSleepTests {
         precondition(step(601, .system) == .none && policy.blocker == .system && !policy.allowLock && policy.saveOnExit)
         precondition(step(615) == .none && step(616) == .askToSleep)
         precondition(step(617, .clear) == .none && policy.allowLock && policy.saveOnExit)
+        // Sleep can arrive during the helper's grace period. Hold Auto-Lock until the write finishes.
+        precondition(policy.keepScreenAwake(asleep: true, recovery: .saving, lockDuringSleep: true))
+        precondition(!policy.keepScreenAwake(asleep: true, recovery: .saved, lockDuringSleep: true))
         precondition(step(676) == .none && step(677) == .checkBeforeSave)
         precondition(step(678, .display) == .none && policy.blocker == .display && !policy.allowLock)
         precondition(step(693) == .askToSleep && step(694, .clear) == .none)

@@ -26,7 +26,6 @@ struct SessionView: View {
     @State private var pausing = false
     @State private var pauseWanted = false /* the Home Screen's Pause Mac, until Henge is in the foreground */
     @State private var pauseError: String?
-    @State private var resumeNote: String?
     @AppStorage("henge.cpus") private var cpus = 4
     @AppStorage("henge.matchScreenColors") private var matchScreenColors = true
     @AppStorage("henge.display.brightness") private var screenBrightness = 1.0
@@ -63,6 +62,7 @@ struct SessionView: View {
     @State private var shown = CGSize(width: 0.5, height: 0.5) // how much of the Mac's screen the zoomed view shows
     @State private var macDisplayOff = false // the Mac turned its display off: black here, as a sleeping display is
     @State private var guestAsleep = false /* the guest suspended itself: black, and let the screen lock */
+    @State private var recovery = GuestSleep.Recovery.none
     @AppStorage("henge.guestSleep") private var guestSleep = true
     @AppStorage(GuestSleep.batteryKey) private var batteryMinutes = GuestSleep.defaultMinutes
     @AppStorage(GuestSleep.pluggedKey) private var pluggedMinutes = 0
@@ -138,19 +138,7 @@ struct SessionView: View {
                             .transition(.opacity)
                             .allowsHitTesting(false)
                     }
-                    if let resumeNote, !showRevealHint {
-                        Label(resumeNote, systemImage: "arrow.clockwise")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: min(full.width - 40, 520))
-                            .padding(.horizontal, 18).padding(.vertical, 12)
-                            .deskGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                            .position(x: full.width / 2, y: insets.top + 56)
-                            .transition(.opacity)
-                            .allowsHitTesting(false)
-                    }
-                    if showWallpaperTip && !showRevealHint && resumeNote == nil {
+                    if showWallpaperTip && !showRevealHint {
                         Label("For more speed, give this Mac a still wallpaper and set its screen saver to Never in System Settings.", systemImage: "speedometer")
                             .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(.white)
@@ -174,7 +162,7 @@ struct SessionView: View {
                         .position(x: full.width / 2, y: insets.top + 52)
                         .allowsHitTesting(false)
                 }
-                if state == 2 && !pausing {
+                if state == 2 && !pausing && error == nil {
                     StoppedMacView(outcome: henge_vm_exit_outcome(), reason: String(cString: henge_vm_exit_reason()),
                                    start: { bootAttempt += 1 }, close: close)
                         .frame(width: min(layout.touch.width - 32, 360))
@@ -191,7 +179,6 @@ struct SessionView: View {
             .animation(.easeInOut(duration: 0.25), value: controlsHidden)
             .animation(.easeInOut(duration: 0.25), value: showRevealHint)
             .animation(.easeInOut(duration: 0.25), value: showWallpaperTip)
-            .animation(.easeInOut(duration: 0.25), value: resumeNote)
             .animation(.easeInOut(duration: 0.2), value: pausing)
             .animation(.easeInOut(duration: 0.25), value: shutDownAsked)
             .onReceive(NotificationCenter.default.publisher(for: Trackpad.revealTap)) { _ in
@@ -243,7 +230,7 @@ struct SessionView: View {
         .alert("\(mac.name) could not be paused", isPresented: Binding(get: { pauseError != nil }, set: { if !$0 { pauseError = nil } })) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("\(pauseError ?? ""). The Mac keeps running.")
+            Text(pauseError ?? "")
         }
         .onReceive(NotificationCenter.default.publisher(for: QuickActions.pauseRequested)) { _ in
             pauseWanted = true
@@ -262,7 +249,7 @@ struct SessionView: View {
                 if state == 1 || state == 4 { resetAutoSleep() }
                 display.refresh()
                 BackgroundWork.shared.cameBack() /* it worked on in the background: it runs on here */
-                if !pauseWanted && !pausing { InstantResume.cameBack(mac) } /* Pause Mac: it is saved and closed instead */
+                if !pauseWanted && !pausing { InstantResume.cameBack() } /* Pause Mac: it is saved and closed instead */
                 /* iPadOS asks again for the lock only when told to: back from the background, the Mac's pointer followed
                    the iPad's for the rest of a session (25 minutes on 2026-11-29). Ask now and once the window has
                    settled, since it can still be on its way back to full screen. */
@@ -279,7 +266,11 @@ struct SessionView: View {
             HardwareKeys.releaseAll()
             HardwareMouse.shared.releaseButtons()
             VolumeClicks.shared.releaseButtons()
-            guard !pausing, !pauseWanted, henge_vm_sleeping() == 0 else { return }
+            if henge_vm_sleeping() != 0 {
+                InstantResume.finishSleepSaveInBackground()
+                return
+            }
+            guard !pausing, !pauseWanted else { return }
             let save = autoSleep.saveOnExit
             if phase == .inactive {
                 /* A busy Mac (an export) works on in the background, and is paused and saved once done; else as before. */
@@ -327,6 +318,13 @@ struct SessionView: View {
     private var pointerNeeded: Bool { state == 2 || showDetails || confirmStop || error != nil || pausing || pauseError != nil }
 
     private var sleepMessage: String? {
+        if guestAsleep {
+            switch recovery {
+            case .saving: return "Saving the sleeping Mac…"
+            case .failed: return "Couldn't save this Mac. It’s only in memory. Wake it and save your work before leaving Henge."
+            default: return nil
+            }
+        }
         switch autoSleep.blocker {
         case .system: return "The Mac is busy. An app is keeping it awake."
         case .display: return "The Mac is busy. An app is keeping the display on."
@@ -342,7 +340,8 @@ struct SessionView: View {
     }
 
     private func updateIdleTimer() {
-        let keepAwake = !autoSleep.allowLock && !(guestAsleep && (guestSleep || pluggedMinutes > 0))
+        let keepAwake = autoSleep.keepScreenAwake(asleep: guestAsleep, recovery: recovery,
+                                                  lockDuringSleep: guestSleep || pluggedMinutes > 0)
         if UIApplication.shared.isIdleTimerDisabled != keepAwake { UIApplication.shared.isIdleTimerDisabled = keepAwake }
     }
 
@@ -627,10 +626,18 @@ struct SessionView: View {
     // MARK: Status
 
     private func errorCard(_ text: String, _ layout: Layout) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let hasSave = SavedSession.hasSave(for: mac)
+        return VStack(alignment: .leading, spacing: 10) {
             Text("This Mac could not start").font(.system(size: 17, weight: .semibold))
             Text(text).font(.system(size: 14)).foregroundStyle(Desk.dim)
-            Button("Close") { close() }.font(.system(size: 15, weight: .semibold)).foregroundStyle(Desk.accentLight)
+            if hasSave { Text("Henge kept your saved session.").font(.footnote) }
+            HStack(spacing: 20) {
+                Button("Retry") { bootAttempt += 1 }
+                Button("Back to Macs", action: close)
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(Desk.accentLight)
+            if hasSave { StartFreshButton(mac: mac) { bootAttempt += 1 } }
         }
         .padding(18)
         .frame(width: min(layout.touch.width, 390) - 32, alignment: .leading)
@@ -799,18 +806,21 @@ struct SessionView: View {
         zoomCentre = CGPoint(x: 0.5, y: 0.5)
         map = nil
         showWallpaperTip = false
-        resumeNote = nil
+        bootRAM = 0
         pausing = false
         while henge_vm_state() == 3 && !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
         guard !Task.isCancelled else { return }
         guestAsleep = false
+        recovery = .none
         resetAutoSleep()
         HardwareMouse.shared.start()
-        let ram = GuestMemory.prepare(mac)
+        // An interrupted save can occupy several GB. Reclaim it before estimating available RAM.
+        if henge_vm_can_start() != 0 { SavedSession.removePartialSave(for: mac) }
+        let available = GuestMemory.prepare(mac)
         HengeLog.log("session", "available memory \(henge_available_memory() >> 20) MB")
-        guard ram >= 1024 else {
+        guard available >= 1024 else {
             error = "There is not room for this Mac's memory: it needs a few GB of free storage."
             return
         }
@@ -841,47 +851,38 @@ struct SessionView: View {
         } else {
             henge_vm_set_identity(nil, nil, nil)
         }
-        let preferredSound = (mac.soundEnabled ?? true) && getenv("HV_NO_SOUND") == nil
-        var rc: Int32 = -1
-        var notResumed: String? /* there was a saved Mac, but it starts from cold: why */
-        if InstantResume.hasSave(for: mac) {
-            if let saved = InstantResume.saved(for: mac, ramMB: ram, cpus: cpus, preferredSound: preferredSound) {
-                bootSound = saved.sound
-                bootCPUs = saved.cpus
-                henge_vm_set_sound_device(bootSound ? 1 : 0)
-                HengeLog.log("resume", "picking up the Mac saved \(Int(Date().timeIntervalSince(saved.at))) s ago, \(saved.cpus) CPUs")
-                let t0 = Date()
-                rc = henge_vm_resume(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(saved.cpus),
-                                     InstantResume.file(for: mac).path, saved.id, &buffer, buffer.count)
-                if rc == 0 {
-                    HengeLog.log("resume", String(format: "resumed in %.1f s", Date().timeIntervalSince(t0)))
-                } else {
-                    notResumed = String(cString: buffer)
-                    HengeLog.log("resume", "could not resume (\(notResumed!)); starting it from cold")
-                    buffer = [CChar](repeating: 0, count: 256)
-                }
-            } else {
-                notResumed = InstantResume.misfit(for: mac, ramMB: ram, cpus: cpus, preferredSound: preferredSound)
-                HengeLog.log("resume", "the saved Mac does not fit (\(notResumed!) \(ram) MB, \(cpus) CPUs); starting it from cold")
-            }
-        }
-        InstantResume.discard(for: mac) /* used or out of date: the disk moves on from here */
-        if rc != 0 {
-            bootSound = preferredSound
+        let rc: Int32
+        let ram: UInt64
+        switch SavedSession.check(mac, availableMB: available) {
+        case .blocked(let reason), .settingsMismatch(let reason):
+            error = reason
+            HengeLog.log("resume", "kept the save after a failed check: \(reason)")
+            return
+        case .resume(let saved):
+            ram = saved.ramMB
+            bootSound = saved.sound
+            bootCPUs = saved.cpus
+            henge_vm_set_sound_device(bootSound ? 1 : 0)
+            HengeLog.log("resume", "picking up the Mac saved \(Int(Date().timeIntervalSince(saved.at))) s ago, \(saved.cpus) CPUs")
+            let t0 = Date()
+            rc = henge_vm_resume(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(saved.cpus),
+                                 SavedSession.file(for: mac).path, saved.id, &buffer, buffer.count)
+            if rc == 0 { HengeLog.log("resume", String(format: "resumed in %.1f s", Date().timeIntervalSince(t0))) }
+        case .fresh:
+            ram = available
+            bootSound = (mac.soundEnabled ?? true) && getenv("HV_NO_SOUND") == nil
             bootCPUs = cpus
             henge_vm_set_sound_device(bootSound ? 1 : 0)
             rc = henge_vm_boot(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(cpus), &buffer, buffer.count)
-            if rc == 0, let notResumed {
-                resumeNote = "This Mac could not pick up where it was paused, so it is starting up. \(notResumed)"
-                DispatchQueue.main.asyncAfter(deadline: .now() + 10) { resumeNote = nil }
-            }
         }
-        if rc != 0 {
+        guard rc == 0 else {
             error = String(cString: buffer)
+            HengeLog.log("session", "could not start: \(String(cString: buffer))")
             return
         }
         HengeLog.log("session", "virtual sound device \(bootSound ? "on" : "off")")
         bootRAM = ram
+        InstantResume.protectSleep(of: mac, ramMB: ram, cpus: bootCPUs, sound: bootSound)
         QuickActions.offerPause(for: mac)
         started = Date()
         var used = mac
@@ -894,6 +895,13 @@ struct SessionView: View {
         while !Task.isCancelled {
             state = henge_vm_state()
             let asleep = henge_vm_sleeping() != 0
+            let protection = InstantResume.recovery
+            if protection != recovery {
+                recovery = protection
+                HengeLog.log("sleep", "recovery: \(protection)")
+                if protection == .saving && scenePhase != .active { InstantResume.finishSleepSaveInBackground() }
+                updateIdleTimer()
+            }
             if asleep != guestAsleep {
                 guestAsleep = asleep
                 resetAutoSleep()
@@ -939,13 +947,14 @@ struct SessionView: View {
                     Sharing.shutDownRequest = nil
                     if henge_vm_exit_outcome() == Int32(HENGE_VM_OUTCOME_SHUTDOWN.rawValue) {
                         HengeLog.log("session", "macOS shut down, as Shut Down asked")
-                        InstantResume.discard(for: mac) /* turned off: nothing to pick up */
                         close()
                         break
                     }
                 }
                 HengeLog.log("session", "showing stopped Mac: \(String(cString: henge_vm_exit_reason()))")
-                if henge_vm_exit_outcome() == Int32(HENGE_VM_OUTCOME_RESTART.rawValue) && henge_vm_can_start() != 0 {
+                if henge_vm_exit_outcome() == Int32(HENGE_VM_OUTCOME_ERROR.rawValue), SavedSession.hasSave(for: mac) {
+                    error = "Henge couldn’t resume the Mac safely. Check access to the Mac’s folder and try again."
+                } else if henge_vm_exit_outcome() == Int32(HENGE_VM_OUTCOME_RESTART.rawValue) && henge_vm_can_start() != 0 {
                     bootAttempt += 1
                 }
                 break
@@ -1127,7 +1136,6 @@ struct SessionView: View {
             MacPreview.saveNow(for: mac)
             henge_vm_stop()
         }
-        InstantResume.discard(for: mac) /* turned off: nothing to pick up */
         close()
     }
 }

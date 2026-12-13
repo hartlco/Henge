@@ -6,8 +6,9 @@
 
 /* Instant resume: the whole machine (CPUs, RAM, devices, the screen) in one file, and back.
 
-   Saving needs a machine paused with hv_vm_pause (every CPU out of guest code, devices idle, the GPU's own memory
-   copied back into the guest's). Restoring goes into a machine just made by hv_vm_create with the same settings, before
+   Saving needs a completed pause (every CPU out of guest code, devices idle, the GPU's own memory
+   copied back into the guest's). The wake monitor alone saves a guest in SYSTEM_SUSPEND, including its wake address.
+   Restoring goes into a machine just made by hv_vm_create with the same settings, before
    hv_vm_start. ident is the caller's own description of what the file is valid for (the Mac and its settings); a file
    made under another ident, or by a build of the engine whose machine differs (SNAP_MACHINE, the saved layouts, a
    device feature the guest's driver uses), is refused. A later build with the same machine resumes it.
@@ -20,5 +21,7 @@ extern int hv_snapshot_any_disk; /* lab: skip the disk identity check (a clone o
 /* 0 if path holds a complete snapshot made with ident by a build with this machine; its size in bytes and when it was
    made. -2: another ident; -3: another machine; -1: no complete snapshot. */
 int hv_snapshot_check(const char *path, const char *ident, uint64_t *bytes, int64_t *saved_at);
+/* Preflight only. The caller still has to match the Mac's identity and validate the disk on restore. */
+int hv_snapshot_requirements(const char *path, uint64_t *ram_mb, int *cpus);
 
 #endif

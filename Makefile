@@ -14,7 +14,7 @@ METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -frame
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_csr $(B)/test_shutdown $(B)/test_net_wait $(B)/test_share \
         $(B)/test_pvg_hash $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm \
-        $(B)/test_guest_sleep $(B)/test_guest_assertions
+        $(B)/test_guest_sleep $(B)/test_guest_assertions $(B)/test_saved_session
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -122,6 +122,9 @@ $(B)/test_share: tests/test_share.c $(B)/share.o
 	$(CC) $(CFLAGS) $^ -o $@
 
 $(B)/test_guest_sleep: ios/Henge/GuestSleep.swift tests/test_guest_sleep.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
+
+$(B)/test_saved_session: ios/Henge/SavedSession.swift tests/test_saved_session.swift | $(B)
 	xcrun --sdk macosx swiftc $^ -o $@
 
 $(B)/test_guest_assertions: tests/test_guest_assertions.m tools/guest-sleep.h | $(B)

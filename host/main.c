@@ -72,7 +72,7 @@ static void save_now(const char *path, int then_exit) {
         fprintf(stderr, "hengevm: saved; exiting as if killed\n");
         _exit(0);
     }
-    if (hv_vm_continue() != 0) fprintf(stderr, "hengevm: save: cannot run on\n");
+    if (hv_vm_continue(NULL) != 0) fprintf(stderr, "hengevm: save: cannot run on\n");
     dispatch_semaphore_signal(resume_go);
     fprintf(stderr, "hengevm: save: running on\n");
 }
@@ -719,7 +719,7 @@ static void *input_thread(void *unused) {
             if (hv_vm_pause() == 0) {
                 fprintf(stderr, "hengevm: paused for %d s\n", x);
                 sleep((unsigned)x);
-                if (hv_vm_continue() != 0) fprintf(stderr, "hengevm: pause: cannot run on\n");
+                if (hv_vm_continue(NULL) != 0) fprintf(stderr, "hengevm: pause: cannot run on\n");
                 dispatch_semaphore_signal(resume_go);
                 fprintf(stderr, "hengevm: running on after the pause\n");
             }
@@ -1309,8 +1309,12 @@ int main(int argc, char **argv) {
     }
     if (pvg_on) hv_vm_set_poll(hv_pvg_poll);
     run_args = (RunArgs){brk, brk_hits, dump_pa, dump_len, dump_path};
-    /* The CPU runs on its own thread: the graphics framework needs the main queue. */
-    hv_vm_start(0, NULL); /* the other CPUs and the kicker; CPU 0 is cpu_thread, for --break */
+    /* Lab: exercise the app's single-use sleep checkpoint across two engine processes. */
+    const char *sleep_save = getenv("HV_SLEEP_SAVE");
+    if (sleep_save && !install_ipsw) hv_vm_set_sleep_save(sleep_save, snapshot_ident());
+    const char *consume = sleep_save && resume_path && !strcmp(sleep_save, resume_path) ? resume_path : NULL;
+    if (hv_vm_start(0, NULL, consume) != 0) return 1;
+    /* CPU 0 runs on its own thread for --break. The graphics framework needs the main queue. */
     pthread_t t;
     pthread_attr_t attr;
     pthread_attr_init(&attr);

@@ -9,6 +9,7 @@ struct MacSettingsView: View {
     @State private var movingExport = false
     @State private var audioToolMessage: String?
     @State private var askingAboutAccount = false
+    @State private var repairSettings: String?
     @AppStorage("henge.cpus") private var cpus = 4
 
     init(mac: VirtualMac) { _mac = State(initialValue: mac) }
@@ -18,6 +19,7 @@ struct MacSettingsView: View {
     }
 
     var body: some View {
+        let paused = repairSettings == nil && SavedSession.hasSave(for: mac)
         ScrollView {
             VStack(spacing: 0) {
                 DeskHeading("Name")
@@ -31,6 +33,12 @@ struct MacSettingsView: View {
 
                 DeskHeading("Memory")
                 VStack(alignment: .leading, spacing: 12) {
+                    if let repairSettings {
+                        Text(repairSettings).font(.footnote).foregroundStyle(Desk.warn)
+                    } else if paused {
+                        Text("Resume and shut down macOS before changing its memory, screen or identity. These settings belong to the saved session.")
+                            .font(.footnote).foregroundStyle(Desk.dim)
+                    }
                     HStack(alignment: .firstTextBaseline) {
                         Text("\(mac.ramMB / 1024) GB").font(.system(size: 26, weight: .bold))
                         Spacer()
@@ -39,6 +47,7 @@ struct MacSettingsView: View {
                     }
                     Stepper("Memory", value: Binding(get: { mac.ramMB / 1024 }, set: { mac.ramMB = $0 * 1024; save() }), in: Device.memoryChoices)
                         .font(.system(size: 16))
+                        .disabled(paused)
                     if let note = Device.memoryNote(mac.ramMB / 1024) {
                         Text(note).font(.system(size: 13)).foregroundStyle(Desk.dim)
                     }
@@ -111,6 +120,7 @@ struct MacSettingsView: View {
                 }
                 .padding(17)
                 .deskCard()
+                .disabled(paused)
 
                 DeskHeading("Mac Hardware Identity")
                 VStack(alignment: .leading, spacing: 12) {
@@ -190,6 +200,7 @@ struct MacSettingsView: View {
                 }
                 .padding(17)
                 .deskCard()
+                .disabled(paused)
 
                 DeskHeading("Apple Account")
                 VStack(alignment: .leading, spacing: 12) {
@@ -236,6 +247,7 @@ struct MacSettingsView: View {
                             Text("16:9").tag("wide")
                         }
                         .pickerStyle(.segmented)
+                        .disabled(paused)
                         Text("\(mac.screen.width) × \(mac.screen.height). \(Device.isPad ? "Performance renders about 30% fewer pixels. " : "")Changes apply the next time this Mac starts.")
                             .font(.system(size: 13)).foregroundStyle(Desk.dim)
                     }
@@ -265,6 +277,7 @@ struct MacSettingsView: View {
         .background(Desk.page)
         .navigationTitle(mac.name)
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear(perform: checkSavedSettings)
         .onDisappear(perform: save)
         .sheet(isPresented: $askingAboutAccount) { accountSheet }
         .fileMover(isPresented: $movingExport, file: machines.lastExport) { result in
@@ -358,8 +371,15 @@ struct MacSettingsView: View {
         }
     }
 
+    // Older versions allowed edits with a save present. Let the user put those settings back.
+    private func checkSavedSettings() {
+        if case .settingsMismatch(let reason) = SavedSession.check(mac) { repairSettings = reason }
+        else { repairSettings = nil }
+    }
+
     private func save() {
         if mac.name.isEmpty { mac.name = "Mac" }
         machines.update(mac)
+        if repairSettings != nil { checkSavedSettings() }
     }
 }

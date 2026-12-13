@@ -188,6 +188,8 @@ struct SettingsView: View {
                     }
                     Text("After this long without input, Henge Helper checks whether an app needs the Mac awake. If it’s free, the Mac can sleep and this device can lock. Tap or press a key to wake it. If it’s still awake a minute later, Henge checks again before pausing and saving it. macOS can also sleep on its own.")
                         .font(.footnote).foregroundStyle(.secondary)
+                    Text("When macOS sleeps, Henge saves a recovery copy even with Instant Resume off. Once saving finishes, you can resume if iPadOS closes Henge. Waking the Mac removes the copy.")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)
                 Section("Appearance") {

@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* Real native bridge and device workers; only the debugger allocation and
@@ -41,6 +42,17 @@ static unsigned threads(void) {
     for (unsigned i = 0; i < n; i++) mach_port_deallocate(mach_task_self(), list[i]);
     vm_deallocate(mach_task_self(), (vm_address_t)list, n * sizeof *list);
     return n;
+}
+/* Mach can still list an exiting worker for a moment, including after failed creation.
+   Require the same baseline on every teardown, with the same bounded wait. */
+static int workers_gone(unsigned baseline) {
+    unsigned n = threads();
+    for (int i = 0; i < 1000 && n > baseline; i++) {
+        usleep(1000);
+        n = threads();
+    }
+    if (n != baseline) fprintf(stderr, "expected %u threads, saw %u\n", baseline, n);
+    return n == baseline;
 }
 static unsigned dead_ports(void) {
     mach_port_name_array_t names;
@@ -106,7 +118,7 @@ int main(void) {
         check("failed boot reports an error", henge_vm_boot(rom, disk, aux, 1, 0, 64, 4, error, sizeof error) != 0);
         check("failed boot allows retry", henge_vm_state() == 0 && henge_vm_can_start());
         check("failed boot closes files", fds() == initial_fds);
-        check("failed boot joins workers", threads() == initial_threads);
+        check("failed boot joins workers", workers_gone(initial_threads));
     }
     for (int i = 0; i < 12; i++) {
         int outcome = i % 3 == 2 ? HENGE_VM_OUTCOME_HOST_STOP : i % 3 == 1 ? HENGE_VM_OUTCOME_RESTART : HENGE_VM_OUTCOME_SHUTDOWN;
@@ -138,8 +150,7 @@ int main(void) {
         check("no disk or network descriptor leak", fds() == initial_fds);
         /* The last CPU thread can still be returning from its callback. Every boot also starts the device-tree scan
            (it waits about a minute to clear vmm-present), which reads guest RAM: it must be gone with the machine. */
-        for (int n = 0; n < 1000 && threads() > initial_threads; n++) usleep(1000);
-        check("no CPU, disk, network or device-tree scan worker leak", threads() == initial_threads);
+        check("no CPU, disk, network or device-tree scan worker leak", workers_gone(initial_threads));
         check("no leaked CPU thread ports", dead_ports() == initial_dead_ports);
     }
     /* A Mac given an identity starts the device-tree scan thread, which reads
@@ -157,8 +168,7 @@ int main(void) {
         for (int n = 0; n < 3000 && henge_vm_state() != 2; n++) usleep(1000);
         check("identity Mac stops", henge_vm_state() == 2);
         check("identity Mac releases RAM", hv_vm_board()->ram == NULL);
-        for (int n = 0; n < 1000 && threads() > initial_threads; n++) usleep(1000);
-        check("no device-tree scan thread outlives the machine", threads() == initial_threads);
+        check("no device-tree scan thread outlives the machine", workers_gone(initial_threads));
         henge_vm_set_identity(NULL, NULL, NULL);
     }
     /* The same with a chosen Mac identity and Apple Account compatibility (the translator's compat hook). */
@@ -174,8 +184,7 @@ int main(void) {
         henge_vm_stop();
         for (int n = 0; n < 3000 && henge_vm_state() != 2; n++) usleep(1000);
         check("Mac identity Mac stops", henge_vm_state() == 2);
-        for (int n = 0; n < 1000 && threads() > initial_threads; n++) usleep(1000);
-        check("no thread outlives the Mac identity machine", threads() == initial_threads);
+        check("no thread outlives the Mac identity machine", workers_gone(initial_threads));
         henge_vm_set_account_compat(0);
         henge_vm_set_identity(NULL, NULL, NULL);
     }
@@ -190,7 +199,7 @@ int main(void) {
         check("cannot pause sleeping CPUs", hv_vm_pause() != 0 && henge_vm_pause(error, sizeof error) != 0);
         char snap[300];
         snprintf(snap, sizeof snap, "%s/sleep.hsnap", dir);
-        check("no file for a sleeping Mac", henge_vm_suspend(snap, "test", error, sizeof error) != 0 && access(snap, F_OK) != 0);
+        check("ordinary Pause cannot race the sleep monitor", henge_vm_suspend(snap, "test", error, sizeof error) != 0 && access(snap, F_OK) != 0);
         uint64_t serial = henge_vm_input_serial();
         henge_vm_key_hid(4, 1);
         for (int n = 0; n < 3000 && henge_vm_sleeping(); n++) usleep(1000);
@@ -210,6 +219,84 @@ int main(void) {
         for (int n = 0; n < 3000 && henge_vm_state() != 2; n++) usleep(1000);
         check("woken Mac stops", henge_vm_state() == 2);
     }
+    /* A guest sleep has a different restart address from a Pause. Store 42 before
+       SYSTEM_SUSPEND, spin if it ever returns, and store 99 only at the wake entry. */
+    {
+        uint32_t suspend[] = {
+            0xd2ae0001, 0xd2800542, 0xf9000022, /* mov x1, #0x70000000; mov x2, #42; str x2, [x1] */
+            0x100000a1, 0xd28001c0, 0xf2b08000, 0xd4000002, 0x14000000, /* adr x1, .+20; PSCI; b . */
+            0xd2ae0001, 0xd2800c62, 0xf9000422, 0x14000000  /* write 99 to RAM + 8; b . */
+        };
+        write_file(rom, suspend, sizeof suspend);
+        char snap[300], part[310], unavailable[300];
+        snprintf(snap, sizeof snap, "%s/sleep.hsnap", dir);
+        snprintf(part, sizeof part, "%s.part", snap);
+        snprintf(unavailable, sizeof unavailable, "%s/missing/sleep.hsnap", dir);
+        enum { relaunch, failed_wake, in_place, interrupt, failed_write };
+        for (int mode = relaunch; mode <= failed_write; mode++) {
+            if (mode == failed_wake && geteuid() == 0) continue;
+            int rc = henge_vm_boot(rom, disk, aux, 1, 0, 64, 2, error, sizeof error);
+            check("sleep recovery boot", rc == 0);
+            if (rc) break;
+            uint64_t generation = henge_vm_generation();
+            henge_vm_set_sleep_save(mode == failed_write ? unavailable : snap, "sleep");
+            for (int n = 0; n < 3000 && !henge_vm_sleeping(); n++) usleep(1000);
+            check("sleeping Mac still belongs to the running session", henge_vm_sleeping() && henge_vm_state() == 1);
+            if (mode != interrupt) {
+                for (int n = 0; n < 5000 && henge_vm_sleep_save_status() == 1; n++) usleep(1000);
+                if (mode == failed_write)
+                    check("write failure leaves the Mac asleep in memory", henge_vm_sleep_save_status() == -1 && henge_vm_sleeping());
+                else
+                    check("sleep publishes a complete file", henge_vm_sleep_save_status() == 2 &&
+                          henge_vm_saved_ok(snap, "sleep", NULL, NULL) == 0 && access(part, F_OK) != 0);
+            }
+            if (mode == relaunch || mode == failed_wake) {
+                if (mode == failed_wake) {
+                    check("deny removing the sleeping Mac's save", chmod(dir, 0500) == 0);
+                    henge_vm_key_hid(4, 1);
+                } else henge_vm_stop();
+                for (int n = 0; n < 3000 && henge_vm_state() != 2; n++) usleep(1000);
+                if (mode == failed_wake) {
+                    check("allow retrying the failed live wake", chmod(dir, 0700) == 0);
+                    check("failed wake reports a recoverable stop", henge_vm_exit_outcome() == HENGE_VM_OUTCOME_ERROR);
+                }
+                check("stopping an asleep Mac releases RAM and keeps its save", henge_vm_state() == 2 &&
+                      hv_vm_board()->ram == NULL && henge_vm_saved_ok(snap, "sleep", NULL, NULL) == 0);
+            }
+            if (mode == relaunch) {
+                rc = henge_vm_resume(rom, disk, aux, 1, 0, 64, 2, snap, "other", error, sizeof error);
+                check("sleep identity mismatch preserves the file", rc != 0 && henge_vm_saved_ok(snap, "sleep", NULL, NULL) == 0);
+                /* Damage only the sleep record. The header and trailer still pass preflight. */
+                int fd = open(snap, O_RDWR);
+                uint32_t header_bytes = 0;
+                char tag[4];
+                if (fd < 0 || pread(fd, &header_bytes, 4, 12) != 4 || pread(fd, tag, 4, header_bytes) != 4 ||
+                    memcmp(tag, "SLEP", 4) || pwrite(fd, "BAD!", 4, header_bytes) != 4) return 1;
+                rc = henge_vm_resume(rom, disk, aux, 1, 0, 64, 2, snap, "sleep", error, sizeof error);
+                check("bad wake record cannot run or lose the save", rc != 0 && strstr(error, "wake address") &&
+                      henge_vm_can_start() && access(snap, F_OK) == 0);
+                if (pwrite(fd, tag, 4, header_bytes) != 4) return 1;
+                close(fd);
+            }
+            if (mode == relaunch || mode == failed_wake) {
+                rc = henge_vm_resume(rom, disk, aux, 1, 0, 64, 2, snap, "sleep", error, sizeof error);
+                if (rc) fprintf(stderr, "sleep resume: %s\n", error);
+                check("relaunch restores a new machine", rc == 0 && henge_vm_generation() == generation + 1);
+                if (rc) break;
+            } else {
+                henge_vm_key_hid(4, 1);
+                for (int n = 0; n < 3000 && henge_vm_sleeping(); n++) usleep(1000);
+                check("input wakes the same machine", !henge_vm_sleeping() && henge_vm_generation() == generation);
+            }
+            volatile uint64_t *markers = (volatile uint64_t *)hv_vm_board()->ram;
+            for (int n = 0; markers && n < 3000 && markers[1] != 99; n++) usleep(1000);
+            check("RAM survives and the guest runs its wake entry", markers && markers[0] == 42 && markers[1] == 99);
+            check("no stale save follows a wake", henge_vm_sleep_save_status() == 0 && access(snap, F_OK) != 0 && access(part, F_OK) != 0);
+            henge_vm_stop();
+            for (int n = 0; n < 3000 && henge_vm_state() != 2; n++) usleep(1000);
+            check("recovered Mac stops", henge_vm_state() == 2);
+        }
+    }
     /* Instant resume: a counter in RAM goes on from where it was saved, in this machine and in a new one. */
     {
         char snap[300];
@@ -228,19 +315,43 @@ int main(void) {
         usleep(20000);
         check("paused: the counter stands still", c1 > 0 && *count == c1);
         check("continue runs it on", henge_vm_continue() == 0 && henge_vm_state() == 1);
+        check("continue consumes its save", access(snap, F_OK) != 0);
         for (int n = 0; n < 1000 && *count == c1; n++) usleep(1000);
         check("continued: the counter moves", *count > c1);
         rc = henge_vm_suspend(snap, "test", error, sizeof error);
         uint64_t c2 = *count;
         check("second suspend saves", rc == 0 && c2 > c1);
-        henge_vm_stop();
+        if (geteuid() != 0) {
+            check("deny removing the in-memory Mac's save", chmod(dir, 0500) == 0);
+            check("failed continue cannot run past the save", henge_vm_continue() != 0 && henge_vm_can_start());
+            check("allow the save to be retried", chmod(dir, 0700) == 0);
+        } else henge_vm_stop();
         check("a paused Mac stops", henge_vm_state() == 2 && hv_vm_board()->ram == NULL);
         uint64_t bytes = 0;
+        uint64_t ram_mb = 0;
+        int cpus = 0;
+        check("preflight reports actual RAM and CPU count", henge_vm_saved_requirements(snap, &ram_mb, &cpus) == 0 &&
+              ram_mb == 64 && cpus == 2);
         check("the save is whole", henge_vm_saved_ok(snap, "test", &bytes, NULL) == 0 && bytes > 0);
         check("another ident is refused", henge_vm_saved_ok(snap, "other", NULL, NULL) != 0);
         rc = henge_vm_resume(rom, disk, aux, 1, 0, 64, 2, snap, "other", error, sizeof error);
         check("resume with another ident fails and leaves it startable", rc != 0 && henge_vm_can_start());
-        check("a failed resume uses the file up too", access(snap, F_OK) != 0);
+        check("wrong settings preserve the file", henge_vm_saved_ok(snap, "test", NULL, NULL) == 0);
+        if (geteuid() != 0) {
+            check("deny reading after preflight", chmod(snap, 0000) == 0);
+            rc = henge_vm_resume(rom, disk, aux, 1, 0, 64, 2, snap, "test", error, sizeof error);
+            check("transient read failure leaves the save", rc != 0 && chmod(snap, 0600) == 0);
+            check("deny removal after loading", chmod(dir, 0500) == 0);
+            rc = henge_vm_resume(rom, disk, aux, 1, 0, 64, 2, snap, "test", error, sizeof error);
+            check("no guest runs if the file cannot be consumed", rc != 0 && henge_vm_can_start() &&
+                  strstr(error, "remove the save") && henge_vm_saved_ok(snap, "test", NULL, NULL) == 0);
+            check("allow removal again", chmod(dir, 0700) == 0);
+        }
+        rc = henge_vm_resume(rom, disk, aux, 1, 0, 64, 2, snap, "test", error, sizeof error);
+        check("retry uses the original counter and consumes the save", rc == 0 && access(snap, F_OK) != 0 &&
+              *(volatile uint64_t *)hv_vm_board()->ram >= c2);
+        henge_vm_stop();
+        for (int n = 0; n < 3000 && henge_vm_state() != 2; n++) usleep(1000);
         /* Save again without the sound card, then resume with the same hardware. */
         henge_vm_set_sound_device(0);
         rc = henge_vm_boot(rom, disk, aux, 1, 0, 64, 2, error, sizeof error);
@@ -288,6 +399,7 @@ int main(void) {
         check("save before the disk changes", rc == 0);
         rc = henge_vm_resume(rom, disk, aux, 1, 0, 64, 2, snap, "test", error, sizeof error);
         check("a changed disk refuses the saved Mac", rc != 0 && strstr(error, "disk has changed") != NULL);
+        check("a rejected save needs explicit discard", access(snap, F_OK) == 0);
         check("refused, it can start from cold", henge_vm_state() == 0 && henge_vm_can_start());
         unlink(snap);
         /* A later build whose device no longer offers what the Mac's driver agreed to (here the network device's send
@@ -307,12 +419,7 @@ int main(void) {
         check("a device that dropped a feature the driver uses refuses the saved Mac",
               rc != 0 && strstr(error, "changed the Mac's network device") != NULL);
         check("refused for its hardware, it can start from cold", henge_vm_state() == 0 && henge_vm_can_start());
-        rc = henge_vm_boot(rom, disk, aux, 1, 0, 64, 2, error, sizeof error);
-        if (hv_vm_board()->net) hv_vm_board()->net->vio.driver_features |= 1;
-        usleep(30000);
-        rc |= henge_vm_suspend(snap, "test", error, sizeof error);
-        henge_vm_stop();
-        rc |= henge_vm_resume(rom, disk, aux, 1, 0, 64, 2, snap, "test", error, sizeof error);
+        rc = henge_vm_resume(rom, disk, aux, 1, 0, 64, 2, snap, "test", error, sizeof error);
         if (rc) fprintf(stderr, "resume: %s\n", error);
         check("the same features resume", rc == 0 && henge_vm_state() == 1);
         henge_vm_stop();
@@ -338,6 +445,6 @@ int main(void) {
     pthread_join(reader, NULL);
     hv_jit_region_close(&jit);
     unlink(rom); unlink(disk); unlink(aux); rmdir(dir);
-    printf("VM lifecycle: 12 power cycles, 3 failed boots and a suspend/resume, %d failures\n", failures);
+    printf("VM lifecycle: power cycles, failed starts, Pause and sleep recovery, %d failures\n", failures);
     return failures != 0;
 }

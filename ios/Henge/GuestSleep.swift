@@ -11,6 +11,12 @@ struct GuestSleep {
     enum Power { case battery, plugged, unknown }
     enum Answer: Int32 { case waiting, clear, system, display, unknown } // host/share.h
     enum Action { case none, askToSleep, checkBeforeSave, save }
+    enum Recovery: Int32 { case failed = -1, none, saving, saved } // henge_vm_sleep_save_status
+
+    func keepScreenAwake(asleep: Bool, recovery: Recovery, lockDuringSleep: Bool) -> Bool {
+        if asleep && recovery == .saving { return true }
+        return !allowLock && !(asleep && lockDuringSleep)
+    }
     private enum Phase {
         case active
         case checking(until: TimeInterval, forSave: Bool)

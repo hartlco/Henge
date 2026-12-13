@@ -6,6 +6,14 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Session recovery
+- A failed resume keeps the saved Mac available for Retry. Only a confirmed
+  Start Up Fresh discards it. Henge restores the saved RAM size and CPU count
+  when they fit and still checks the disk and virtual hardware before running.
+- When macOS goes to sleep, Henge saves a recovery copy even with Instant Resume
+  off. Once the save finishes, Resume can wake the Mac after iPadOS closes Henge.
+  A normal wake uses the Mac already in memory and removes the recovery copy.
+
 ### Guest sleep
 - `pmset sleepnow` and the Mac's idle timer now really suspend it with PSCI
   `SYSTEM_SUSPEND` (`0xc400000e`): the CPU 0 HVC parks the machine, the kicker and
@@ -16,9 +24,8 @@ Every change keeps its original author in the git history.
 - The device tree's `/defaults/sleep-disabled` is cleared at boot instead of using
   `test_sleep_in_vm=1`, which made the kernel skip the PSCI call and only pretend to
   resume.
-- Settings > Sleep lets the screen lock while the Mac is asleep; the session shows a
-  black screen and releases the idle timer. The app refuses to save a machine that is
-  already asleep, so a wake always finds it in memory.
+- Settings > Sleep lets the screen lock while the Mac is asleep. The session shows
+  when it is saving and warns if the sleeping Mac is only in memory.
 
 ### The screen is a Magic Trackpad 2
 - The session's trackpad is no longer a relative mouse: the engine presents it to the Mac as
