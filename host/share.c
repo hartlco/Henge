@@ -38,6 +38,7 @@
 #define TEMP_PREFIX ".henge-put-"
 
 static char root[PATH_MAX];
+static HvPreviewFolder preview_folder;
 static char agent_path[PATH_MAX];
 static char audio_tool_path[PATH_MAX];
 static char helper_path[PATH_MAX];
@@ -1039,6 +1040,23 @@ static int serve_henge(Conn *c, Request *r) {
         if (!helper_version[0]) return respond_empty(c, r, 404, "Not Found");
         return respond(c, r, 200, "OK", "Content-Type: text/plain\r\n", helper_version, strlen(helper_version));
     }
+    if (!strcmp(what, "preview") && !strcmp(r->method, "POST")) {
+        if (!r->helper[0] || r->query[0] || r->chunked || r->length <= 0 || r->length > HV_PREVIEW_BODY) {
+            r->close = 1;
+            return respond_empty(c, r, 400, "Bad Request");
+        }
+        size_t length;
+        char reply[256], *body = body_small(c, r, &length);
+        if (!body) return -1;
+        int status = hv_preview_handle(root, preview_folder, body, length, reply, sizeof reply);
+        free(body);
+        if (status == 204) return respond_empty(c, r, 204, "No Content");
+        if (status != 200) {
+            fprintf(stderr, "henge: preview unavailable (%d)\n", status);
+            return respond_empty(c, r, status, "Preview unavailable");
+        }
+        return respond(c, r, 200, "OK", "Content-Type: application/json\r\n", reply, strlen(reply));
+    }
     if (!strcmp(what, "status") && !strcmp(r->method, "GET")) return status_get(c, r);
     if (!strcmp(what, "sleep") && !strcmp(r->method, "POST")) return sleep_post(c, r);
     if (!strcmp(what, "pause") && (!strcmp(r->method, "POST") || !strcmp(r->method, "PUT"))) return request_post(c, r, HV_SHARE_PAUSE);
@@ -1211,10 +1229,12 @@ static void *listener(void *arg) {
     return NULL;
 }
 
-int hv_share_start(const char *folder, const char *socket_path, const char *agent, const char *audio_tool) {
+int hv_share_start(const char *folder, const char *socket_path, const char *agent, const char *audio_tool, HvPreviewFolder extra) {
     static int started;
     if (started) return 0;
     if (!realpath(folder, root)) return -1;
+    preview_folder = extra;
+    hv_preview_monitor();
     snprintf(agent_path, sizeof agent_path, "%s", agent ? agent : "");
     snprintf(audio_tool_path, sizeof audio_tool_path, "%s", audio_tool ? audio_tool : "");
     struct sockaddr_un addr = {.sun_family = AF_UNIX};

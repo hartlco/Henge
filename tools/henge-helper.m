@@ -6,6 +6,7 @@
 // itself when the Henge app brings a newer version. Installed by "curl -s http://10.0.2.4/.henge/install | sh".
 #import <AppKit/AppKit.h>
 #import "guest-sleep.h"
+#import "guest-preview.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/mount.h>
@@ -36,11 +37,38 @@ static int sendAll(int fd, const void *p, size_t n) {
     return 0;
 }
 
+// Some guests have no route to the private share from Helper's socket even
+// though the system client can reach it. No shell, redirects or user curlrc.
+// Only the small JSON job goes over stdin, never an image or a URL from a file.
+static NSData *previewPost(NSData *body, int *status) {
+    if (!body.length || body.length > HV_PREVIEW_BODY) return nil;
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/curl"];
+    task.arguments = @[@"-q", @"--silent", @"--noproxy", @"*", @"--connect-timeout", @"2",
+                       @"--max-time", @"10", @"--max-filesize", @"4096",
+                       @"-H", @"X-Henge-Helper: " HENGE_HELPER_VERSION, @"-H", @"Content-Type: application/json",
+                       @"--data-binary", @"@-", @"-w", @"%{http_code}", @"http://" HOST HV_PREVIEW_PATH];
+    NSPipe *input = NSPipe.pipe, *output = NSPipe.pipe;
+    [input.fileHandleForWriting writeData:body];
+    [input.fileHandleForWriting closeFile];
+    task.standardInput = input.fileHandleForReading;
+    task.standardOutput = output;
+    if (![task launchAndReturnError:NULL]) return nil;
+    NSData *data = [output.fileHandleForReading readDataToEndOfFile];
+    [task waitUntilExit];
+    if (task.terminationStatus || data.length < 3 || data.length > HV_PREVIEW_BODY) return nil;
+    NSUInteger end = data.length - 3;
+    NSString *code = [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(end, 3)] encoding:NSASCIIStringEncoding];
+    *status = code.intValue;
+    return [data subdataWithRange:NSMakeRange(0, end)];
+}
+
 // One request on its own connection. A plain socket: the server is Henge's own, and URLSession refuses plain HTTP.
 static NSData *request(NSString *method, NSString *path, NSString *type, NSData *body, int *status, unsigned long *seq) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return nil;
-    struct timeval timeout = {.tv_sec = 40};
+    BOOL preview = [path isEqual:@HV_PREVIEW_PATH];
+    struct timeval timeout = {.tv_sec = preview ? 10 : 40};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
     int on = 1;
@@ -49,7 +77,7 @@ static NSData *request(NSString *method, NSString *path, NSString *type, NSData 
     inet_pton(AF_INET, HOST, &addr.sin_addr);
     if (connect(fd, (struct sockaddr *)&addr, sizeof addr) != 0) {
         close(fd);
-        return nil;
+        return preview ? previewPost(body, status) : nil;
     }
     NSString *head = [NSString stringWithFormat:@"%@ %@ HTTP/1.1\r\nHost: " HOST "\r\nX-Henge-Helper: " HENGE_HELPER_VERSION
                                                  "\r\n%@Content-Length: %lu\r\nConnection: close\r\n\r\n",
@@ -65,6 +93,10 @@ static NSData *request(NSString *method, NSString *path, NSString *type, NSData 
     for (;;) {
         ssize_t got = recv(fd, piece, sizeof piece, 0);
         if (got <= 0) break;
+        if (preview && all.length + (NSUInteger)got > HV_PREVIEW_BODY) {
+            close(fd);
+            return nil;
+        }
         [all appendBytes:piece length:(NSUInteger)got];
     }
     close(fd);
@@ -136,6 +168,7 @@ static void shutDown(void) {
 
 @interface Helper : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property(strong) NSStatusItem *item;
+@property(strong) HengePreviews *previews;
 @property(strong) NSDictionary *status;
 @property(strong) NSDate *statusAt, *syncedAt;
 @property NSInteger lastChange;
@@ -627,6 +660,7 @@ static NSMenuItem *info(NSString *title) {
     if (sync && self.syncedAt)
         [menu addItem:info([NSString stringWithFormat:@"Last synced %@", [NSDateFormatter localizedStringFromDate:self.syncedAt dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterShortStyle]])];
     [menu addItem:[self action:@"Open Shared Folder" selector:@selector(openFolder:) on:NO]];
+    [menu addItem:[self action:@"Preview Shared Images…" selector:@selector(previewImages:) on:NO]];
     [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *lighter = [self action:@"Lighter macOS" selector:@selector(toggleLighter:) on:self.lighter];
     lighter.enabled = !self.busy;
@@ -913,6 +947,18 @@ static NSString *const FastFolder = @"/Volumes/My Shared Files";
     task.standardOutput = NSFileHandle.fileHandleWithNullDevice;
     task.standardError = NSFileHandle.fileHandleWithNullDevice;
     [task launchAndReturnError:NULL];
+}
+
+- (void)previewImages:(id)sender {
+    (void)sender;
+    if (!self.fastFolder) {
+        [self alert:@"Shared disk unavailable" text:@"This action needs the My Shared Files disk. You can still open images in macOS Preview." buttons:@[@"OK"]];
+        return;
+    }
+    if (!self.previews) self.previews = [HengePreviews new];
+    [self.previews chooseFrom:FastFolder request:^NSData *(NSData *body, int *status) {
+        return request(@"POST", @HV_PREVIEW_PATH, @"application/json", body, status, NULL);
+    }];
 }
 
 - (void)openFolder:(id)sender {

@@ -761,7 +761,11 @@ static void test_virtio_fs(const char *dir) {
     check("the name finds the card again", fs_lists(fs_lookup(1, "Card", &err, NULL), "card.txt"), 1);
 
     /* Taken away while the Mac runs: gone from the top, the real folder is back, the old node is stale. */
+    int held = hv_virtio_fs_dup_folder("Card");
     hv_virtio_fs_remove_folder("Card");
+    check("revoked folder cannot be opened", hv_virtio_fs_dup_folder("Card") == -ENOENT, 1);
+    check("an outstanding descriptor stays valid", held >= 0 && !faccessat(held, "card.txt", F_OK, 0), 1);
+    if (held >= 0) close(held);
     check("no longer listed", fs_lists(1, "card.txt") == 0 && fs_lookup(top, "card.txt", &err, NULL) == 0 && err == -2, 1);
     uint64_t real = fs_lookup(1, "Card", &err, NULL);
     check("the real folder by that name is back", err == 0 && real != top && fs_lists(real, "card.txt") == 0, 1);

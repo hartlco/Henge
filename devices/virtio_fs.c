@@ -1633,6 +1633,15 @@ int hv_virtio_fs_add_folder(const char *name, const char *path) {
     return 0;
 }
 
+int hv_virtio_fs_dup_folder(const char *name) {
+    pthread_mutex_lock(&extra_mu);
+    int i = extra_by_name(name);
+    int fd = i < 0 ? -ENOENT : fcntl(extras[i].fd, F_DUPFD_CLOEXEC, 0);
+    if (i >= 0 && fd < 0) fd = -errno;
+    pthread_mutex_unlock(&extra_mu);
+    return fd;
+}
+
 void hv_virtio_fs_remove_folder(const char *name) {
     pthread_mutex_lock(&extra_mu);
     int i = name ? extra_by_name(name) : -1;

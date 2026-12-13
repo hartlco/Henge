@@ -77,8 +77,16 @@ int main(void) {
     FILE *f = fopen(helper, "wb");
     fwrite("not really a tarball", 1, 20, f);
     fclose(f);
-    check("server starts", hv_share_start(folder, sock_path, NULL, NULL) == 0);
+    check("server starts", hv_share_start(folder, sock_path, NULL, NULL, NULL) == 0);
     hv_share_set_helper(helper, "1.test");
+
+    const char *tag = "X-Henge-Helper: 1.test\r\n";
+    check("preview requires helper header", http("POST", HV_PREVIEW_PATH, NULL, "{}", 2, NULL, 0, NULL, NULL) == 400);
+    check("preview rejects invalid job", http("POST", HV_PREVIEW_PATH, tag, "[]", 2, NULL, 0, NULL, NULL) == 400);
+    check("preview rejects query", http("POST", HV_PREVIEW_PATH "?extra", tag, "{}", 2, NULL, 0, NULL, NULL) == 400);
+    char large[HV_PREVIEW_BODY + 1] = {0};
+    check("preview limits body", http("POST", HV_PREVIEW_PATH, tag, large, sizeof large, NULL, 0, NULL, NULL) == 400);
+    check("preview needs POST", http("GET", HV_PREVIEW_PATH, tag, NULL, 0, NULL, 0, NULL, NULL) == 404);
 
     /* Items: building, finding, validating. */
     size_t n = 0, len;
