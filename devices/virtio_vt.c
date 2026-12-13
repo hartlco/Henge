@@ -1,8 +1,10 @@
 #include "virtio_vt.h"
 
+#include <Block.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <TargetConditionals.h>
+#include <VideoToolbox/VTCompressionSession.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
@@ -15,6 +17,7 @@
 #include "pvg_lite.h"
 #include "vt_bench.h"
 #include "vt_host.h"
+#include "vt_encoder.h"
 
 #define TO_HOST 0
 #define TO_GUEST 1
@@ -430,9 +433,9 @@ static void trace_message(const char *way, const uint8_t *b, size_t n, uint64_t 
     if (n < at + 0x30) return;
     char line[1024];
     int len = snprintf(line, sizeof line, "hengevm: video: %s %.4s %zu bytes%s:", way, (const char *)b + at + 8, n, at ? " (surfaces)" : "");
-    for (size_t p = at + 0x30; p + 13 <= n && len < (int)sizeof line - 40;) {
+    for (size_t p = at + 0x30; p + 16 <= n && len < (int)sizeof line - 40;) {
         uint32_t size = (uint32_t)b[p] << 24 | (uint32_t)b[p + 1] << 16 | (uint32_t)b[p + 2] << 8 | b[p + 3];
-        if (size < 13 || size > n - p || memcmp(b + p + 4, "para,", 5)) break;
+        if (size < 16 || size > n - p || memcmp(b + p + 4, "para,", 5)) break;
         const uint8_t *v = b + p + 16;
         size_t vn = size - 16;
         char key[4] = {0}, typ[4] = {0};
@@ -708,10 +711,15 @@ static void log_bytes(const char *what, const uint8_t *b, size_t n) {
 }
 
 /* From the host session, any thread: a message for the guest, delivered by CPU 0's next poll. */
-static void to_guest(HvVirtioVt *d, BlockBuffer message) {
+static void to_guest(HvVirtioVt *d, BlockBuffer message, uint32_t gen) {
     if (!message) return;
     CFRetain(message);
     pthread_mutex_lock(&d->mu);
+    if (gen != atomic_load(&d->gen)) {
+        pthread_mutex_unlock(&d->mu);
+        CFRelease(message);
+        return;
+    }
     int full = d->pending_tail - d->pending_head >= HV_VVT_PENDING;
     if (!full) d->pending[d->pending_tail++ % HV_VVT_PENDING] = message;
     pthread_mutex_unlock(&d->mu);
@@ -730,37 +738,67 @@ static void own_send(void *ctx, uint8_t *msg, size_t n) {
         free(msg);
         return;
     }
-    to_guest(d, bb);
+    to_guest(d, bb, d->session_gen);
     CFRelease(bb);
+}
+
+/* A send block can outlive invalidation. The copied blocks share the live flag.
+   Closing first waits out any sender and detaches its target, including stack probes. */
+static OSStatus open_session(SendBlock send, CFTypeRef *session, dispatch_block_t *close) {
+    static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+    __block int live = 1;
+    OSStatus rc = vt.create(^OSStatus(BlockBuffer message) {
+        pthread_mutex_lock(&gate);
+        OSStatus status = live ? send(message) : 0;
+        pthread_mutex_unlock(&gate);
+        return status;
+    }, session);
+    CFTypeRef s = *session;
+    *close = Block_copy(^{
+        pthread_mutex_lock(&gate);
+        live = 0;
+        pthread_mutex_unlock(&gate);
+        if (s) {
+            vt.invalidate(s);
+            vt.complete_invalidate(s);
+            CFRelease(s);
+        }
+    });
+    return rc;
+}
+
+static void close_session(dispatch_block_t close) {
+    if (close) {
+        close();
+        Block_release(close);
+    }
 }
 
 /* Queue only: a new session in place of the old one (made when the device is, again when the guest resets it). */
 static int new_session(HvVirtioVt *d) {
-    if (d->own) {
-        vt_host_reset(d->own);
-        CFDictionaryRemoveAllValues(d->surfaces);
-        atomic_store(&traced, 0);
-        return 0;
-    }
-    CFTypeRef old = d->session;
+    close_session(d->close_session);
+    d->close_session = NULL;
     d->session = NULL;
-    if (old) {
-        vt.invalidate(old);
-        vt.complete_invalidate(old);
-        CFRelease(old);
-    }
+    vt_encoders_reset(d->encoders);
+    if (d->own) vt_host_reset(d->own);
     CFDictionaryRemoveAllValues(d->surfaces);
+    atomic_store(&traced, 0);
+    d->session_gen = atomic_load(&d->gen);
+    if (d->own && !d->encoders) return 0;
+
+    uint32_t gen = d->session_gen;
     CFTypeRef s = NULL;
-    OSStatus rc = vt.create(^OSStatus(BlockBuffer message) {
-        to_guest(d, message);
+    OSStatus rc = open_session(^OSStatus(BlockBuffer message) {
+        to_guest(d, message, gen);
         return 0;
-    }, &s);
+    }, &s, &d->close_session);
     if (rc || !s) {
+        close_session(d->close_session);
+        d->close_session = NULL;
         fprintf(stderr, "hengevm: video: the VideoToolbox host session was refused (%d)\n", (int)rc);
-        return -1;
+        return d->own ? 0 : -1; /* encoding unavailable, Henge still decodes */
     }
     d->session = (void *)s;
-    atomic_store(&traced, 0); /* each boot of the Mac gets its first messages logged */
     return 0;
 }
 
@@ -806,18 +844,28 @@ static void deliver(HvVirtioVt *d, HvVvtJob *j, uint8_t *buf, size_t len, uint32
             } else if (atomic_fetch_add(&d->errors, 1) < 10)
                 fprintf(stderr, "hengevm: video: surface box of %u bytes, not 0x30 (len %zu)\n", size, len);
         }
-        BlockBuffer bb = NULL;
-        if (d->own) rc = missing ? -12902 : vt_host_deliver(d->own, buf, len, surfaces, ids, (int)count);
-        else rc = missing ? -12902 /* kVTParameterErr */ : vt.block_create(NULL, buf, len, kCFAllocatorMalloc, NULL, 0, len, 0, &bb);
-        if (!missing && !d->own) buf = NULL; /* CoreMedia's now, or freed by it */
-        if (!rc && bb) {
-            rc = vt.deliver(d->session, bb, NULL, count ? surfaces : NULL, count ? ids : NULL, count);
-            CFRelease(bb);
+        size_t request_len = len;
+        enum VtRoute route = d->own ? VT_OWN : VT_NATIVE;
+        if (d->own && d->session && !missing) route = vt_encoders_route(d->encoders, &buf, &len);
+        if (missing) rc = -12902;
+        else if (route == VT_REPLY) {
+            own_send(d, buf, len);
+            buf = NULL;
+            rc = 0;
+        } else if (route == VT_OWN) rc = vt_host_deliver(d->own, buf, len, surfaces, ids, (int)count);
+        else {
+            BlockBuffer bb = NULL;
+            rc = vt.block_create(NULL, buf, len, kCFAllocatorMalloc, NULL, 0, len, 0, &bb);
+            if (!rc && bb) {
+                buf = NULL; /* CoreMedia owns it now */
+                rc = vt.deliver(d->session, bb, NULL, count ? surfaces : NULL, count ? ids : NULL, count);
+                CFRelease(bb);
+            } else if (!rc) rc = -12904;
         }
         for (int i = 0; i < 5; i++)
             if (surfaces[i]) CFRelease(surfaces[i]);
         atomic_fetch_add(&d->to_host, 1);
-        atomic_fetch_add(&d->to_host_bytes, len);
+        atomic_fetch_add(&d->to_host_bytes, request_len);
         if (rc && atomic_fetch_add(&d->errors, 1) < 20) fprintf(stderr, "hengevm: video: the host session answered %d\n", (int)rc);
     }
     free(buf);
@@ -961,12 +1009,13 @@ void hv_virtio_vt_quiesce(HvVirtioVt *d) {
 
 void hv_virtio_vt_restored(HvVirtioVt *d) {
     if (!d) return;
+    atomic_fetch_add(&d->gen, 1);
     dispatch_sync((dispatch_queue_t)d->queue, ^{
         drop_pending(d);
         if (new_session(d)) return;
         BlockBuffer bye = NULL;
         if (!vt.terminate_all(&bye) && bye) {
-            to_guest(d, bye);
+            to_guest(d, bye, d->session_gen);
             CFRelease(bye);
         }
     });
@@ -1057,6 +1106,25 @@ typedef struct {
     int n;
 } Probe;
 
+static OSStatus open_probe(Probe *p, CFTypeRef *s, dispatch_block_t *close) {
+    pthread_mutex_init(&p->mu, NULL);
+    p->got = dispatch_semaphore_create(0);
+    return open_session(^OSStatus(BlockBuffer message) {
+        pthread_mutex_lock(&p->mu);
+        if (message && p->n < 16) p->m[p->n++] = (BlockBuffer)CFRetain(message);
+        pthread_mutex_unlock(&p->mu);
+        dispatch_semaphore_signal(p->got);
+        return 0;
+    }, s, close);
+}
+
+static void close_probe(Probe *p, dispatch_block_t close) {
+    close_session(close);
+    while (p->n) CFRelease(p->m[--p->n]);
+    dispatch_release(p->got);
+    pthread_mutex_destroy(&p->mu);
+}
+
 /* The next answer of a type (malloc'd), or NULL after `ns` without one. */
 static uint8_t *probe_take(Probe *p, const char *type, size_t *out_n, uint64_t ns) {
     uint64_t end = now_ns() + ns;
@@ -1067,7 +1135,7 @@ static uint8_t *probe_take(Probe *p, const char *type, size_t *out_n, uint64_t n
             uint8_t *b = n >= 0x30 ? malloc(n) : NULL;
             if (b && !vt.block_copy(p->m[i], 0, n, b)) {
                 at = n >= 0x60 && !memcmp(b + 4, "subs", 4) ? 0x30 : 0;
-                if (!memcmp(b + at + 8, type, 4)) {
+                if (!type || !memcmp(b + at + 8, type, 4)) {
                     CFRelease(p->m[i]);
                     memmove(p->m + i, p->m + i + 1, (size_t)(p->n - i - 1) * sizeof p->m[0]);
                     p->n--;
@@ -1096,8 +1164,59 @@ static OSStatus probe_send(CFTypeRef s, const uint8_t *b, size_t n) {
     return rc;
 }
 
-/* The ID a 'decs' answer lists for a codec (retained), or NULL. */
-static CFStringRef listed_id(const uint8_t *b, size_t n, uint32_t codec) {
+/* If the OS refuses paravirtual encoding, distinguish that from an unavailable
+   hardware encoder for the app itself. Diagnostic only: this never lists a codec. */
+static void own_encoders(void) {
+    void *h = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_LAZY);
+    if (!h) return;
+    __typeof__(&VTCompressionSessionCreate) create = dlsym(h, "VTCompressionSessionCreate");
+    __typeof__(&VTCompressionSessionPrepareToEncodeFrames) prepare = dlsym(h, "VTCompressionSessionPrepareToEncodeFrames");
+    __typeof__(&VTCompressionSessionInvalidate) end = dlsym(h, "VTCompressionSessionInvalidate");
+    CFStringRef *require = dlsym(h, "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder");
+    if (create && prepare && end && require && *require) {
+        const void *keys[] = {*require}, *values[] = {kCFBooleanTrue};
+        CFDictionaryRef spec = CFDictionaryCreate(NULL, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        for (int i = 0; spec && i < 2; i++) {
+            VTCompressionSessionRef session = NULL;
+            OSStatus rc = create(NULL, 1280, 720, i ? 'hvc1' : 'avc1', spec, NULL, NULL, NULL, NULL, &session);
+            if (!rc && session) rc = prepare(session);
+            fprintf(stderr, "hengevm: video: Henge's own %s encoder (hardware required), prepare status %d\n",
+                    i ? "HEVC" : "H.264", (int)rc);
+            if (session) end(session), CFRelease(session);
+        }
+        if (spec) CFRelease(spec);
+    }
+    dlclose(h);
+}
+
+/* One wait budget for both codecs. No guest traffic or guest surfaces in the test. */
+static VtEncoders *probe_encoders(void) {
+    Probe probe = {0}, *p = &probe;
+    CFTypeRef s = NULL;
+    dispatch_block_t close = NULL;
+    OSStatus status = open_probe(p, &s, &close);
+    VtEncoders *e = NULL;
+    if (!status && s) {
+        uint64_t end = now_ns() + NSEC_PER_SEC;
+        e = vt_encoders_probe(^int(const uint8_t *msg, size_t n, uint8_t **reply, size_t *len) {
+            if (now_ns() >= end) return -1;
+            OSStatus rc = probe_send(s, msg, n);
+            uint64_t t = now_ns();
+            if (rc || t >= end) return rc ? rc : -1;
+            *reply = probe_take(p, NULL, len, end - t);
+            return *reply ? 0 : -1;
+        });
+    }
+    close_probe(p, close);
+    if (!e) {
+        fprintf(stderr, "hengevm: video: no hardware encoder for the Mac, keeping software encoding (host %d)\n", (int)status);
+        own_encoders();
+    }
+    return e;
+}
+
+/* The ID a decs answer lists for a codec (retained), or NULL. */
+static CF_RETURNS_RETAINED CFStringRef listed_id(const uint8_t *b, size_t n, uint32_t codec) {
     size_t size = 0, p = find_para(b, n, "para,dec=pls", &size);
     CFDataRef data = p ? CFDataCreate(NULL, b + p + 16, (CFIndex)(size - 16)) : NULL;
     CFPropertyListRef list = data ? CFPropertyListCreateWithData(NULL, data, 0, NULL, NULL) : NULL;
@@ -1161,19 +1280,10 @@ static OSStatus probe_decoders(void) {
         0x4d, 0x71, 0xcd, 0x32, 0xf4, 0xf1, 0x4d, 0xbf, 0xb4, 0x6a, 0x42, 0xae, 0xda, 0x8b, 0xe0, 0x04,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x14, 'p', 'a', 'r', 'a', ',', 'v', 'e', 'r', '=', 'u', '3', '2', 0x00, 0x00, 0x00, 0x04};
-    /* Kept for good (one small block a start): the host could still answer after the session's invalidation. */
-    Probe *p = calloc(1, sizeof *p);
-    if (!p) return 1;
-    pthread_mutex_init(&p->mu, NULL);
-    p->got = dispatch_semaphore_create(0);
+    Probe probe = {0}, *p = &probe;
     CFTypeRef s = NULL;
-    OSStatus started = 1, rc = vt.create(^OSStatus(BlockBuffer message) {
-        pthread_mutex_lock(&p->mu);
-        if (message && p->n < 16) p->m[p->n++] = (BlockBuffer)CFRetain(message);
-        pthread_mutex_unlock(&p->mu);
-        dispatch_semaphore_signal(p->got);
-        return 0;
-    }, &s);
+    dispatch_block_t close = NULL;
+    OSStatus started = 1, rc = open_probe(p, &s, &close);
     size_t n = 0;
     uint8_t *b = !rc && s && !(rc = probe_send(s, ask, sizeof ask)) ? probe_take(p, "decs", &n, 3 * NSEC_PER_SEC) : NULL;
     CFStringRef id = NULL;
@@ -1204,14 +1314,7 @@ static OSStatus probe_decoders(void) {
         else fprintf(stderr, "hengevm: video: the host starts an H.264 decoder for the Mac\n");
         CFRelease(id);
     }
-    if (s) {
-        vt.invalidate(s);
-        vt.complete_invalidate(s);
-        CFRelease(s);
-    }
-    pthread_mutex_lock(&p->mu);
-    while (p->n) CFRelease(p->m[--p->n]);
-    pthread_mutex_unlock(&p->mu);
+    close_probe(p, close);
     if (started && started != 1) own_decoder();
     return started;
 }
@@ -1263,6 +1366,8 @@ HvVirtioVt *hv_virtio_vt_create(HvMachine *m, HvPcie *bus, HvPvgLite *pvg) {
         hv_virtio_vt_destroy(d);
         return NULL;
     }
+    const char *encode = getenv("HV_VT_ENCODE");
+    if (own && (!encode || atoi(encode))) d->encoders = probe_encoders();
     answering_itself = own;
     __block int ok = 0;
     dispatch_sync((dispatch_queue_t)d->queue, ^{ ok = new_session(d) == 0; });
@@ -1295,12 +1400,8 @@ void hv_virtio_vt_destroy(HvVirtioVt *d) {
     hv_pvg_lite_on_unmap(d->pvg, NULL, NULL);
     if (d->queue) {
         dispatch_sync((dispatch_queue_t)d->queue, ^{
-            if (d->session) {
-                vt.invalidate(d->session);
-                vt.complete_invalidate(d->session);
-                CFRelease(d->session);
-                d->session = NULL;
-            }
+            close_session(d->close_session);
+            vt_encoders_destroy(d->encoders);
             vt_host_destroy(d->own);
             d->own = NULL;
             CFDictionaryRemoveAllValues(d->surfaces);

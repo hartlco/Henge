@@ -7,9 +7,9 @@
 #include "virtio.h"
 
 /* Apple's paravirtual VideoToolbox device (PCI 0x106b:0x1a03), the one Apple's own Mac virtual machines give their
-   guests for hardware video decoding. The guest's AppleVideoToolboxParavirtualization driver is a message pipe
-   between the guest's VideoToolbox and the host's; the host half is VideoToolbox's own
-   VTParavirtualizationHostSession (macOS and iPadOS), so this device only carries bytes and never reads them.
+   guests for hardware video codecs. The guest's AppleVideoToolboxParavirtualization driver is a message pipe
+   between the guest's VideoToolbox and the host's. Where the OS refuses paravirtual decoding, Henge can answer
+   decoder messages itself while forwarding encoder sessions to the OS.
 
    Two queues, no device config. Queue 0, guest to host: a readable message and a writable status word. A message
    may start with a 0x30-byte 'subs' box {u32 big-endian size, 'subs', 5 big-endian u64 surface mapping ids}: the
@@ -38,7 +38,10 @@ typedef struct HvVirtioVt {
     struct HvPvgLite *pvg;
     void *queue;            /* dispatch_queue_t: the host session's calls, one at a time, in order */
     void *session;          /* VTParavirtualizationHostSessionRef */
-    void *own;              /* VtHost: Henge answers the Mac itself (devices/vt_host.c), in place of `session` */
+    void *own;              /* VtHost: Henge answers decoder messages itself (devices/vt_host.c) */
+    struct VtEncoders *encoders; /* mixed mode: hosts and session UUIDs for the Apple encoder path */
+    uint32_t session_gen;   /* the current queue-side sessions belong to these rings */
+    void (^close_session)(void); /* cuts off callbacks, then invalidates the Apple session */
     void *surfaces;         /* CFMutableDictionaryRef: mapping id -> IOSurface over guest pages (queue only) */
     HvVvtJob *jobs;
     uint32_t submitted, published;

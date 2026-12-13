@@ -7,13 +7,13 @@ CORE = $(B)/classify.o $(B)/operands.o $(B)/translate.o $(B)/dispatch.o $(B)/mmu
        $(B)/exception.o $(B)/sysreg.o $(B)/machine.o $(B)/scroll_trace.o
 HOST = $(B)/jit_region.o $(B)/enter.o $(B)/disk.o $(B)/csr.o $(B)/legacy_vmm.o $(B)/legacy_vmm_policy.o
 DEV = $(B)/pvg_lite.o $(B)/pvg_metal.o $(B)/pvg_hash.o $(B)/platform.o $(B)/serial.o $(B)/gicv3.o $(B)/timer.o $(B)/pl011.o $(B)/pl031.o $(B)/cfg.o $(B)/bdif.o $(B)/pcie.o \
-      $(B)/virtio.o $(B)/virtio_blk.o $(B)/virtio_net.o $(B)/virtio_input.o $(B)/virtio_snd.o $(B)/virtio_usb.o $(B)/virtio_balloon.o $(B)/virtio_vt.o $(B)/vt_bench.o $(B)/vt_api.o $(B)/vt_host.o $(B)/virtio_fs.o $(B)/virtio_power.o $(B)/xhci.o $(B)/vmapple.o $(B)/aes.o $(B)/pl061.o $(B)/metallib.o
+      $(B)/virtio.o $(B)/virtio_blk.o $(B)/virtio_net.o $(B)/virtio_input.o $(B)/virtio_snd.o $(B)/virtio_usb.o $(B)/virtio_balloon.o $(B)/virtio_vt.o $(B)/vt_bench.o $(B)/vt_api.o $(B)/vt_host.o $(B)/vt_encoder.o $(B)/virtio_fs.o $(B)/virtio_power.o $(B)/xhci.o $(B)/vmapple.o $(B)/aes.o $(B)/pl061.o $(B)/metallib.o
 ENGINE = $(CORE) $(HOST)
 METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_csr $(B)/test_shutdown $(B)/test_net_wait $(B)/test_share $(B)/test_preview \
-        $(B)/test_pvg_hash $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm \
+        $(B)/test_vt_encoder $(B)/test_pvg_hash $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm \
         $(B)/test_guest_sleep $(B)/test_guest_assertions $(B)/test_saved_session
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
@@ -124,6 +124,9 @@ $(B)/test_net_wait: tests/test_net_wait.c $(B)/net_wait.o
 
 $(B)/test_share: tests/test_share.c $(B)/share.o $(B)/preview.o
 	$(CC) $(CFLAGS) $^ $(PREVIEW_LIBS) -o $@
+
+$(B)/test_vt_encoder: tests/test_vt_encoder.c $(B)/vt_encoder.o
+	$(CC) $(CFLAGS) $^ -framework CoreFoundation -o $@
 
 $(B)/test_preview: tests/test_preview.m $(B)/preview.o
 	$(CC) $(CFLAGS) -fobjc-arc $^ $(PREVIEW_LIBS) -o $@
