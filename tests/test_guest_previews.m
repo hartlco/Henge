@@ -20,7 +20,7 @@
 - (NSArray<NSString *> *)pickImages:(NSString *)root local:(BOOL *)local {
     (void)root;
     self.picks++;
-    *local = NO;
+    (void)local; // Accept the proposed default just like confirming without a change.
     return self.selection;
 }
 @end
@@ -60,6 +60,7 @@ int main(void) {
         assert([fm createDirectoryAtPath:root withIntermediateDirectories:NO attributes:nil error:NULL]);
         NSString *original = [root stringByAppendingPathComponent:@"one.jpg"];
         writeImage(original, 0);
+        assert(HengePreviews.useIPadByDefault);
         ScriptedPreviews *p = [ScriptedPreviews new];
         p.selection = @[@"one.jpg"];
         __block int hostCalls = 0;
@@ -100,9 +101,15 @@ int main(void) {
         [p chooseFrom:root request:request]; // menu while completed, then cancel picker
         assert(p.picks == 2 && p.panel && [last isEqual:p.output] && !p.running);
         p.selection = @[@"one.jpg"];
+        HengePreviews.useIPadByDefault = NO;
         [p.choose performClick:nil];
         waitForBatch(p);
         assert(p.picks == 3 && ![last isEqual:p.output]);
+        assert(hostCalls == 2 && [p.status.stringValue containsString:@"1 on Mac"]);
+        [p.ipad performClick:nil];
+        waitForBatch(p);
+        assert(hostCalls == 3 && !HengePreviews.useIPadByDefault);
+        HengePreviews.useIPadByDefault = YES;
 
         [p chooseFrom:root request:request];
         [p.panel close]; // reopen while the worker is still winding down

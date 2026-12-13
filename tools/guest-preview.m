@@ -19,6 +19,17 @@
 
 @implementation HengePreviews
 
+static NSString *const PreviewPreference = @"UseIPadForPreviews";
+
++ (BOOL)useIPadByDefault {
+    NSNumber *saved = [NSUserDefaults.standardUserDefaults objectForKey:PreviewPreference];
+    return !saved || saved.boolValue;
+}
+
++ (void)setUseIPadByDefault:(BOOL)enabled {
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:PreviewPreference];
+}
+
 static double elapsed(uint64_t start) {
     return (clock_gettime_nsec_np(CLOCK_MONOTONIC) - start) / 1e6;
 }
@@ -42,7 +53,7 @@ static NSTextField *label(NSView *view, NSRect frame, NSString *text) {
         return;
     }
     self.choosing = YES;
-    BOOL local = NO;
+    BOOL local = !HengePreviews.useIPadByDefault;
     NSArray *paths = [self pickImages:root local:&local];
     self.choosing = NO;
     if (!paths.count) {
@@ -62,7 +73,8 @@ static NSTextField *label(NSView *view, NSRect frame, NSString *text) {
     picker.allowsMultipleSelection = YES;
     picker.prompt = @"Make Previews";
     picker.message = [NSString stringWithFormat:@"Choose up to %d shared images. RAW files need an embedded preview.", HV_PREVIEW_COUNT];
-    NSButton *local = [NSButton checkboxWithTitle:@"Render in macOS for comparison" target:nil action:nil];
+    NSButton *local = [NSButton checkboxWithTitle:@"Render this batch on Mac" target:nil action:nil];
+    local.state = *forceLocal ? NSControlStateValueOn : NSControlStateValueOff;
     picker.accessoryView = local;
     picker.accessoryViewDisclosed = YES;
     if ([picker runModal] != NSModalResponseOK) return nil;

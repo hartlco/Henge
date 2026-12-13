@@ -661,6 +661,7 @@ static NSMenuItem *info(NSString *title) {
         [menu addItem:info([NSString stringWithFormat:@"Last synced %@", [NSDateFormatter localizedStringFromDate:self.syncedAt dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterShortStyle]])];
     [menu addItem:[self action:@"Open Shared Folder" selector:@selector(openFolder:) on:NO]];
     [menu addItem:[self action:@"Preview Shared Images…" selector:@selector(previewImages:) on:NO]];
+    [menu addItem:[self action:@"Use iPad for Previews" selector:@selector(toggleIPadPreviews:) on:HengePreviews.useIPadByDefault]];
     [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *lighter = [self action:@"Lighter macOS" selector:@selector(toggleLighter:) on:self.lighter];
     lighter.enabled = !self.busy;
@@ -947,6 +948,11 @@ static NSString *const FastFolder = @"/Volumes/My Shared Files";
     task.standardOutput = NSFileHandle.fileHandleWithNullDevice;
     task.standardError = NSFileHandle.fileHandleWithNullDevice;
     [task launchAndReturnError:NULL];
+}
+
+- (void)toggleIPadPreviews:(id)sender {
+    (void)sender;
+    HengePreviews.useIPadByDefault = !HengePreviews.useIPadByDefault;
 }
 
 - (void)previewImages:(id)sender {
