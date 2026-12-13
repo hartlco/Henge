@@ -1634,6 +1634,110 @@ static void test_gic_private_sources(void) {
     }
 }
 
+static HvQos frame_policy(int cpus, const char *mode) {
+    HvQos q = {.on = 1, .settle = 2 * 24000000, .up = 4, .down = 1.5, .thread_up = 0.9,
+               .thread_keep = 0.35, .want = HV_QOS_SLOW, .busy_fg = 2.98};
+    hv_qos_frames_init(&q, cpus, mode, 60);
+    return q;
+}
+
+/* A 100 ms evaluation with two missed refreshes during otherwise 60 Hz drawing. */
+static int frame_step(HvQos *q, uint64_t now, double known, double top, int input) {
+    uint64_t p = q->frame.period;
+    if (p) {
+        hv_qos_frame_shown(&q->frame, now - 5 * p);
+        hv_qos_frame_shown(&q->frame, now - 4 * p);
+        hv_qos_frame_shown(&q->frame, now - 2 * p);
+        hv_qos_frame_shown(&q->frame, now);
+    }
+    int base = hv_qos_apply(q, now, q->busy_fg, top, input, 0);
+    return hv_qos_frame_apply(q, now, base, known);
+}
+
+static void test_frame_boost(void) {
+    const uint64_t s = 24000000, dt = s / 10;
+    /* #52: 2.98 foreground CPUs, busiest thread 76%, no input for 20 seconds. */
+    HvQos off = frame_policy(4, "off"), measure = frame_policy(4, "measure");
+    HvQos four = frame_policy(4, "boost"), six = frame_policy(6, "boost");
+    check("frame: no callbacks by default", off.frame.period, 0);
+    check("frame: six CPUs still measure", six.frame.period, s / 60);
+    int fast = 0;
+    for (int i = 0; i < 200; i++) {
+        uint64_t t = s + i * dt;
+        check("frame: original policy", frame_step(&off, t, 2.98, 0.76, 0), HV_QOS_SLOW);
+        check("frame: observation alone", frame_step(&measure, t, 2.98, 0.76, 0), HV_QOS_SLOW);
+        check("frame: six CPUs keep the original policy", frame_step(&six, t, 2.98, 0.76, 0), HV_QOS_SLOW);
+        int step = frame_step(&four, t, 2.98, 0.76, 0);
+        check("frame: sustained load, bounded burst and cooldown", step, i % 30 >= 3 && i % 30 < 9 ? HV_QOS_FAST : HV_QOS_SLOW);
+        fast += step == HV_QOS_FAST;
+    }
+    check("frame: fast decisions", fast, 42);
+    check("frame: burst count", four.frame.boosts, 7);
+    check("frame: no latch", four.want, HV_QOS_SLOW);
+    four.busy_fg = 0.2;
+    check("frame: settled idle", frame_step(&four, 21 * s, 0.2, 0.1, 0), HV_QOS_SLOW);
+
+    HvQos q = frame_policy(4, "boost");
+    q.busy_fg = 0.1;
+    for (int i = 0; i < 8; i++)
+        check("frame: background indexing", frame_step(&q, s + i * dt, 0.1, 0.1, 0), HV_QOS_SLOW);
+    q.busy_fg = 3.8;
+    for (int i = 0; i < 8; i++)
+        check("frame: unread QoS cannot qualify", frame_step(&q, 2 * s + i * dt, 0, 0.1, 0), HV_QOS_SLOW);
+    for (int i = 0; i < 4; i++)
+        check("frame: just below threshold", frame_step(&q, 3 * s + i * dt, 2.74, 0.5, 0), HV_QOS_SLOW);
+    for (int i = 4; i < 8; i++)
+        check("frame: threshold", frame_step(&q, 3 * s + i * dt, 2.75, 0.5, 0), i == 7 ? HV_QOS_FAST : HV_QOS_SLOW);
+    q.busy_fg = 0;
+    check("frame: idle cuts a burst short", frame_step(&q, 3 * s + 8 * dt, 0, 0, 0), HV_QOS_SLOW);
+    q.busy_fg = 1;
+    check("frame: single busy thread still promotes", frame_step(&q, 4 * s, 1, 0.95, 0), HV_QOS_FAST);
+    check("frame: single thread uses ordinary hysteresis", q.want, HV_QOS_FAST);
+
+    for (int restore = 0; restore <= 1; restore++) {
+        q = frame_policy(4, "boost");
+        q.grace_until = (restore ? 5 : 90) * s;
+        check("frame: startup or restore", frame_step(&q, q.grace_until - dt, 3, 0.6, 0), HV_QOS_FAST);
+        check("frame: start accounting", q.why, 2);
+        check("frame: input takes precedence", frame_step(&q, q.grace_until, 3, 0.6, 1), HV_QOS_FAST);
+        check("frame: input accounting", q.why, 0);
+        check("frame: no extra burst", q.frame.boosts, 0);
+    }
+
+    for (int hz = 30; hz <= 120; hz *= 2) {
+        q = (HvQos){.on = 1};
+        hv_qos_frames_init(&q, 4, "boost", hz);
+        uint64_t p = s / hz;
+        check("frame: configured refresh", q.frame.period, p);
+        for (int i = 0; i < 60; i++) hv_qos_frame_shown(&q.frame, s + i * 2 * p);
+        check("frame: stable half-rate video", q.frame.pressure, 0);
+        for (int i = 0; i <= 30; i++) hv_qos_frame_shown(&q.frame, 6 * s + i * p);
+        check("frame: steady delivery", q.frame.pressure, 0);
+        hv_qos_frame_shown(&q.frame, 6 * s + 32 * p);
+        check("frame: isolated late frame", q.frame.pressure, 0);
+        hv_qos_frame_shown(&q.frame, 6 * s + 34 * p);
+        check("frame: repeated missed deadlines", q.frame.pressure, 6 * s + 34 * p);
+        hv_qos_frame_shown(&q.frame, 6 * s + 33 * p);
+        check("frame: ignore reordered callbacks", q.frame.last, 6 * s + 34 * p);
+        check("frame: idle separated in stats", q.frame.long_gaps, 1);
+        hv_qos_frame_shown(&q.frame, 0);
+        check("frame: changing display resets evidence", q.frame.pressure, 0);
+    }
+    q = frame_policy(4, "boost");
+    for (int i = 0; i < 4; i++) frame_step(&q, s + i * dt, 3, 0.6, 0);
+    check("frame: click during burst", frame_step(&q, s + 4 * dt, 3, 0.6, 1), HV_QOS_FAST);
+    check("frame: click takes over the fast class", q.want, HV_QOS_FAST);
+    check("frame: click cancels the burst", q.frame.until, 0);
+    check("frame: click gets input accounting", q.why, 0);
+    q = frame_policy(4, "boost");
+    frame_step(&q, s, 3, 0.6, 0);
+    frame_step(&q, s + dt, 3, 0.6, 0);
+    frame_step(&q, s + 2 * dt, 3, 0.6, 0);
+    check("frame: pause breaks sustained work", frame_step(&q, 5 * s, 3, 0.6, 0), HV_QOS_SLOW);
+    for (int i = 1; i < 10; i++)
+        check("frame: stale deadlines cannot boost", hv_qos_frame_apply(&q, 5 * s + i * dt, HV_QOS_SLOW, 3), HV_QOS_SLOW);
+}
+
 /* Efficiency cores: input keeps the CPUs fast for its hold; with none, they go slow unless busy beyond what the
    efficiency cores carry, and come back only after settling below the lower mark. */
 static void test_qos_policy(void) {
@@ -1753,6 +1857,7 @@ int main(void) {
     test_virtio_power();
     test_aes();
     test_qos_policy();
+    test_frame_boost();
     /* MSI frame: valid type register, doorbell pends the INTID */
     check("msi type valid", rd32(VMAPPLE_GIC_MSI + 8) >> 31, 1);
     check("msi base", (rd32(VMAPPLE_GIC_MSI + 8) >> 16) & 0x1fff, VMAPPLE_MSI_BASE);

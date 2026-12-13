@@ -1162,6 +1162,25 @@ static void watch_pressure(void) {
     dispatch_resume(src);
 }
 
+static void print_frame_stats(HvFrameBoost *f) {
+    uint64_t gaps[101], total = 0, count = 0;
+    for (int i = 0; i <= 100; i++) {
+        gaps[i] = __atomic_exchange_n(&f->gaps[i], 0, __ATOMIC_RELAXED);
+        total += gaps[i];
+    }
+    int p95 = 0;
+    while (p95 < 100 && (count += gaps[p95]) * 100 < total * 95) p95++;
+    char latency[24] = "n/a";
+    if (total) snprintf(latency, sizeof latency, "%d ms", p95);
+    fprintf(stderr, "  foreground boost: %s, %llu presented gaps <=100 ms, p95 %s, %llu longer (including idle), "
+                    "%llu missing timestamps, cumulative %llu boosts, %llu ms\n",
+            f->enabled ? "boost" : "measure", (unsigned long long)total, latency,
+            (unsigned long long)__atomic_exchange_n(&f->long_gaps, 0, __ATOMIC_RELAXED),
+            (unsigned long long)__atomic_exchange_n(&f->unshown, 0, __ATOMIC_RELAXED),
+            (unsigned long long)__atomic_load_n(&f->boosts, __ATOMIC_RELAXED),
+            (unsigned long long)(__atomic_load_n(&f->ticks, __ATOMIC_RELAXED) / 24000));
+}
+
 static void print_stats(HvCpu *cpu) {
     /* This uses floating point, and the host FP registers hold the guest's state. */
     hv_fp_leave(cpu);
@@ -1253,6 +1272,7 @@ static void print_stats(HvCpu *cpu) {
                     100 * t[2] / all, 100 * t[0] / all, 100 * t[1] / all, 100 * t[4] / all, q->busy, q->busy_fg, q->top_pm / 10.0, q->held ? " (holding fast)" : "",
                     (unsigned long long)(q->switches - last_sw), RATE(qos_moves));
             last_sw = q->switches;
+            if (q->frame.period) print_frame_stats(&q->frame);
         }
         if (m->ncpus > 1) {
             fprintf(stderr, "  cpus:");
