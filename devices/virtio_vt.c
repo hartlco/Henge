@@ -4,7 +4,6 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <TargetConditionals.h>
-#include <VideoToolbox/VTCompressionSession.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
@@ -18,6 +17,7 @@
 #include "vt_bench.h"
 #include "vt_host.h"
 #include "vt_encoder.h"
+#include "vt_direct.h"
 
 #define TO_HOST 0
 #define TO_GUEST 1
@@ -780,11 +780,12 @@ static int new_session(HvVirtioVt *d) {
     d->close_session = NULL;
     d->session = NULL;
     vt_encoders_reset(d->encoders);
+    if (d->direct) vt_direct_reset(d->direct);
     if (d->own) vt_host_reset(d->own);
     CFDictionaryRemoveAllValues(d->surfaces);
     atomic_store(&traced, 0);
     d->session_gen = atomic_load(&d->gen);
-    if (d->own && !d->encoders) return 0;
+    if (d->own && (!d->encoders || d->direct)) return 0;
 
     uint32_t gen = d->session_gen;
     CFTypeRef s = NULL;
@@ -846,13 +847,14 @@ static void deliver(HvVirtioVt *d, HvVvtJob *j, uint8_t *buf, size_t len, uint32
         }
         size_t request_len = len;
         enum VtRoute route = d->own ? VT_OWN : VT_NATIVE;
-        if (d->own && d->session && !missing) route = vt_encoders_route(d->encoders, &buf, &len);
+        if (d->own && (d->session || d->direct) && !missing) route = vt_encoders_route(d->encoders, &buf, &len);
         if (missing) rc = -12902;
         else if (route == VT_REPLY) {
             own_send(d, buf, len);
             buf = NULL;
             rc = 0;
         } else if (route == VT_OWN) rc = vt_host_deliver(d->own, buf, len, surfaces, ids, (int)count);
+        else if (d->direct) rc = vt_direct_deliver(d->direct, buf, len, surfaces, ids, (int)count);
         else {
             BlockBuffer bb = NULL;
             rc = vt.block_create(NULL, buf, len, kCFAllocatorMalloc, NULL, 0, len, 0, &bb);
@@ -1164,31 +1166,6 @@ static OSStatus probe_send(CFTypeRef s, const uint8_t *b, size_t n) {
     return rc;
 }
 
-/* If the OS refuses paravirtual encoding, distinguish that from an unavailable
-   hardware encoder for the app itself. Diagnostic only: this never lists a codec. */
-static void own_encoders(void) {
-    void *h = dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_LAZY);
-    if (!h) return;
-    __typeof__(&VTCompressionSessionCreate) create = dlsym(h, "VTCompressionSessionCreate");
-    __typeof__(&VTCompressionSessionPrepareToEncodeFrames) prepare = dlsym(h, "VTCompressionSessionPrepareToEncodeFrames");
-    __typeof__(&VTCompressionSessionInvalidate) end = dlsym(h, "VTCompressionSessionInvalidate");
-    CFStringRef *require = dlsym(h, "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder");
-    if (create && prepare && end && require && *require) {
-        const void *keys[] = {*require}, *values[] = {kCFBooleanTrue};
-        CFDictionaryRef spec = CFDictionaryCreate(NULL, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-        for (int i = 0; spec && i < 2; i++) {
-            VTCompressionSessionRef session = NULL;
-            OSStatus rc = create(NULL, 1280, 720, i ? 'hvc1' : 'avc1', spec, NULL, NULL, NULL, NULL, &session);
-            if (!rc && session) rc = prepare(session);
-            fprintf(stderr, "hengevm: video: Henge's own %s encoder (hardware required), prepare status %d\n",
-                    i ? "HEVC" : "H.264", (int)rc);
-            if (session) end(session), CFRelease(session);
-        }
-        if (spec) CFRelease(spec);
-    }
-    dlclose(h);
-}
-
 /* One wait budget for both codecs. No guest traffic or guest surfaces in the test. */
 static VtEncoders *probe_encoders(void) {
     Probe probe = {0}, *p = &probe;
@@ -1208,10 +1185,6 @@ static VtEncoders *probe_encoders(void) {
         });
     }
     close_probe(p, close);
-    if (!e) {
-        fprintf(stderr, "hengevm: video: no hardware encoder for the Mac, keeping software encoding (host %d)\n", (int)status);
-        own_encoders();
-    }
     return e;
 }
 
@@ -1367,7 +1340,17 @@ HvVirtioVt *hv_virtio_vt_create(HvMachine *m, HvPcie *bus, HvPvgLite *pvg) {
         return NULL;
     }
     const char *encode = getenv("HV_VT_ENCODE");
-    if (own && (!encode || atoi(encode))) d->encoders = probe_encoders();
+#if TARGET_OS_IPHONE
+    /* Both VM encoder starts failed on iPadOS 27.3. Test the app's hardware
+       sessions directly there, without delaying boot for another VM probe. */
+    if (!encode) encode = "direct";
+#endif
+    if (own && (!encode || strcmp(encode, "0"))) {
+        if (!encode || strcmp(encode, "direct")) d->encoders = probe_encoders();
+        if (!d->encoders)
+            d->direct = vt_direct_create(own_send, d, (dispatch_queue_t)d->queue, &d->encoders);
+        if (!d->encoders) fprintf(stderr, "hengevm: video: no hardware encoder passed, keeping software encoding\n");
+    }
     answering_itself = own;
     __block int ok = 0;
     dispatch_sync((dispatch_queue_t)d->queue, ^{ ok = new_session(d) == 0; });
@@ -1401,6 +1384,7 @@ void hv_virtio_vt_destroy(HvVirtioVt *d) {
     if (d->queue) {
         dispatch_sync((dispatch_queue_t)d->queue, ^{
             close_session(d->close_session);
+            vt_direct_destroy(d->direct);
             vt_encoders_destroy(d->encoders);
             vt_host_destroy(d->own);
             d->own = NULL;

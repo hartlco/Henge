@@ -1,6 +1,7 @@
 #ifndef HENGEVM_VT_ENCODER_H
 #define HENGEVM_VT_ENCODER_H
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -9,6 +10,8 @@
 typedef struct VtEncoders VtEncoders;
 typedef int (^VtExchange)(const uint8_t *msg, size_t n, uint8_t **reply, size_t *len);
 VtEncoders *vt_encoders_probe(VtExchange exchange);
+/* Direct sessions have already encoded a test frame for each entry. */
+VtEncoders *vt_encoders_local(CFArrayRef list);
 void vt_encoders_reset(VtEncoders *e);
 void vt_encoders_destroy(VtEncoders *e);
 

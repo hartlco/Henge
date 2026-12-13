@@ -40,6 +40,7 @@ typedef struct HvVirtioVt {
     void *session;          /* VTParavirtualizationHostSessionRef */
     void *own;              /* VtHost: Henge answers decoder messages itself (devices/vt_host.c) */
     struct VtEncoders *encoders; /* mixed mode: hosts and session UUIDs for the Apple encoder path */
+    void *direct;           /* direct hardware compression sessions on Henge's video queue */
     uint32_t session_gen;   /* the current queue-side sessions belong to these rings */
     void (^close_session)(void); /* cuts off callbacks, then invalidates the Apple session */
     void *surfaces;         /* CFMutableDictionaryRef: mapping id -> IOSurface over guest pages (queue only) */

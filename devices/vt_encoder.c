@@ -85,20 +85,8 @@ static int try_encoder(VtExchange exchange, uint32_t codec, CFStringRef id) {
     return rc;
 }
 
-VtEncoders *vt_encoders_probe(VtExchange exchange) {
-    uuid_t uuid;
-    uuid_generate(uuid);
-    Out o = start("encs", ASKS, uuid, 100);
-    para32(&o, "ver", "u32", 4);
-    CFPropertyListRef list = NULL;
-    uint32_t ver = 0;
-    int rc = ask(exchange, o, &list, &ver);
-    VtEncoders *e = NULL;
-    if (rc || !list || CFGetTypeID(list) != CFArrayGetTypeID() || ver < 4) {
-        fprintf(stderr, "hengevm: video: no host encoder list (status %d, version %u)\n", rc, ver);
-        goto done;
-    }
-    e = calloc(1, sizeof *e);
+static VtEncoders *from_list(CFArrayRef list, uint32_t ver, VtExchange exchange) {
+    VtEncoders *e = calloc(1, sizeof *e);
     if (!e) goto done;
     e->version = ver;
     e->list = CFArrayCreateMutable(NULL, 2, &kCFTypeArrayCallBacks);
@@ -113,9 +101,11 @@ VtEncoders *vt_encoders_probe(VtExchange exchange) {
             !id || CFGetTypeID(id) != CFStringGetTypeID()) continue;
         int i = codec == codecs[0] ? 0 : codec == codecs[1] ? 1 : -1;
         if (i < 0 || e->host_id[i]) continue;
-        rc = try_encoder(exchange, codec, id);
-        fprintf(stderr, "hengevm: video: native %s encoder probe: %d (%s)\n", i ? "HEVC" : "H.264", rc, rc ? "unavailable" : "hardware");
-        if (rc) continue;
+        if (exchange) {
+            int rc = try_encoder(exchange, codec, id);
+            fprintf(stderr, "hengevm: video: VM %s encoder probe: %d (%s)\n", i ? "HEVC" : "H.264", rc, rc ? "unavailable" : "hardware");
+            if (rc) continue;
+        }
         /* The iPad can give the host anonymous IDs. Show the identifiers the Mac
            uses for these codecs and restore the probed ID only on +enc. */
         CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, item);
@@ -126,8 +116,27 @@ VtEncoders *vt_encoders_probe(VtExchange exchange) {
         e->host_id[i] = CFRetain(id);
     }
 done:
-    if (list) CFRelease(list);
     if (e && (!e->list || !CFArrayGetCount(e->list))) vt_encoders_destroy(e), e = NULL;
+    return e;
+}
+
+VtEncoders *vt_encoders_local(CFArrayRef list) {
+    return from_list(list, 6, NULL);
+}
+
+VtEncoders *vt_encoders_probe(VtExchange exchange) {
+    uuid_t uuid;
+    uuid_generate(uuid);
+    Out o = start("encs", ASKS, uuid, 100);
+    para32(&o, "ver", "u32", 4);
+    CFPropertyListRef list = NULL;
+    uint32_t ver = 0;
+    int rc = ask(exchange, o, &list, &ver);
+    VtEncoders *e = NULL;
+    if (rc || !list || CFGetTypeID(list) != CFArrayGetTypeID() || ver < 4) {
+        fprintf(stderr, "hengevm: video: no host encoder list (status %d, version %u)\n", rc, ver);
+    } else e = from_list(list, ver, exchange);
+    if (list) CFRelease(list);
     return e;
 }
 

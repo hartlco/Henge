@@ -106,6 +106,10 @@ targets:
           - "-framework"
           - "CoreVideo"
           - "-framework"
+          - "VideoToolbox"
+          - "-framework"
+          - "CoreMedia"
+          - "-framework"
           - "UniformTypeIdentifiers"
     dependencies:
       # Built-in StikJIT's debugger process. Embedded into PlugIns/.
