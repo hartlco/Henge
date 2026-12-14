@@ -28,6 +28,13 @@
 #define MAX_RELS 8192
 #define JIT_CHUNK_WORDS (256u * 1024) /* 1 MB: CBZ, B.cond and LDR (literal) reach both ways from anywhere in it */
 
+/* The out-of-line exact recheck ends in a cbz back into the hot part, and that cbz
+   reaches imm19 words: -1 MB .. +1 MB. The cold part sits at the far end of a chunk
+   and the access it resumes at near the start of one, so the worst case is
+   JIT_CHUNK_WORDS - 2 words back (see emit_ool and the cross-part patch in
+   hv_translate_place, which writes a 19-bit field without a range check). */
+_Static_assert(JIT_CHUNK_WORDS - 2 <= (1u << 18), "the out-of-line recheck's cbz must reach the hot part");
+
 enum { FIX_LDR, FIX_ADR };
 
 typedef struct {
@@ -1155,9 +1162,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
     uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
-                     /* The exact recheck for a page's last 15 bytes costs 6 words in every access's slow path (on by default,
-                        see machine.c); with HV_RECHECK=0 such an access takes the refill, which sends it to the helper. */
-                     .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= HV_TLB_ADJ + 1, .addr = (uint8_t)addr,
+                     /* Only narrower accesses need an exact recheck: the fast tag already checks all 16 bytes. */
+                     .recheck = hv_knob[HV_K_RECHECK] && !(op.align && op.bytes > 1) && op.bytes <= HV_TLB_ADJ, .addr = (uint8_t)addr,
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
                      .tag_off = tlb + (op.store ? 8 : 0), .retry = retry, .rflags = rflags,
                      .reload = (uint8_t)(live_base && !role ? A + 1 : 0), .reload_slot = slot_of(op.rn)});
@@ -2037,8 +2043,7 @@ static void emit_ool(Emit *e) {
             put(e, SUB_X(o->u, o->addr, o->u));
             put_add_imm(e, o->u, o->u, (int64_t)o->bytes - 1 - HV_TLB_ADJ);
             put(e, UBFM_X(o->u, o->u, HV_TLB_PAGE_BITS, 63));
-            put(e, CBNZ_X(o->u) | 2u << 5); /* cbnz u, +2: a real miss */
-            put(e, B_OP);
+            put(e, CBZ_X(o->u));
             plink(e, e->n - 1, 1, o->at + 1, 0);
         }
         if (o->kind == OOL_GROUP) {

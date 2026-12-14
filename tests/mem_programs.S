@@ -338,6 +338,13 @@ PROGRAM pageend
     stp x4, x5, [x1, #56]
     ldr x12, [x1, #56]
     ldr x13, [x1, #64]
+    // x6 keeps these ungrouped. A 16-byte load fits exactly, then crosses
+    // by one byte. The final halfword fits only after the exact recheck.
+    add x6, x0, #4, lsl #12
+    ldur q0, [x6, #-16]
+    ldur q1, [x6, #-15]
+    stur q0, [x6, #-15]
+    ldurh w14, [x6, #-2]
 END pageend
 
 PROGRAM groups
