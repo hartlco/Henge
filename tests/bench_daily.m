@@ -207,7 +207,7 @@ static void editText(void) {
 
 /* Exercise WebKit rendering and its content process without using a browser
    profile, the network, or a changing public site. */
-static void browse(void) {
+static void browse(NSMutableArray<NSImage *> *snapshots) {
     NSMutableString *html = [NSMutableString stringWithString:
         @"<!doctype html><meta charset=utf-8><style>body{margin:0 auto;width:780px;font:18px system-ui}"
          "img{width:100%;display:block}</style><h1>River walk</h1>"];
@@ -244,6 +244,7 @@ static void browse(void) {
         if (i % 3 == 2) {
             [web takeSnapshotWithConfiguration:nil completionHandler:^(NSImage *image, NSError *err) {
                 CHECK(!err && image.size.width >= 880 && image.size.height >= 580);
+                [snapshots addObject:image];
                 drawn = YES;
             }];
             while (!drawn && deadline.timeIntervalSinceNow > 0) pump(.02);
@@ -253,11 +254,27 @@ static void browse(void) {
     [w close];
 }
 
+/* Hash the visible article after timing. Leave the transient scroll bar
+   and window margins outside the comparison. */
+static void verifyWeb(NSArray<NSImage *> *snapshots) {
+    CHECK(snapshots.count == Count / 3);
+    for (NSImage *snapshot in snapshots) {
+        CGImageRef image = [snapshot CGImageForProposedRect:NULL context:nil hints:nil];
+        CHECK(image);
+        size_t w = CGImageGetWidth(image), h = CGImageGetHeight(image);
+        CGImageRef article = CGImageCreateWithImageInRect(image, CGRectMake(w / 20, 0, w - 2 * (w / 20), h));
+        CHECK(article);
+        fingerprint(article);
+        CGImageRelease(article);
+    }
+}
+
 int main(int argc, char **argv) {
     @autoreleasepool {
         CHECK(argc == 2);
         NSString *mode = @(argv[1]);
         if ([mode isEqual:@"--identify"]) { identify(); return 0; }
+        NSMutableArray *snapshots = [mode isEqual:@"web-check"] ? [NSMutableArray array] : nil;
         uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
         if ([mode isEqual:@"control"]) control();
         else {
@@ -265,13 +282,15 @@ int main(int argc, char **argv) {
             [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
             [NSApp finishLaunching];
             if ([mode isEqual:@"prepare"]) prepare();
-            else if ([mode isEqual:@"web"]) browse();
+            else if (snapshots || [mode isEqual:@"web"]) browse(snapshots);
             else if ([mode isEqual:@"pdf"]) readPDF(NO);
+            else if ([mode isEqual:@"pdf-check"]) readPDF(YES);
             else if ([mode isEqual:@"verify"]) { readPDF(YES); verifyExports(); }
             else if ([mode isEqual:@"text"]) editText();
             else return 2;
         }
         printf("%s ok %.3f ms\n", argv[1], (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start) / 1e6);
+        if (snapshots) verifyWeb(snapshots);
     }
     return 0;
 }

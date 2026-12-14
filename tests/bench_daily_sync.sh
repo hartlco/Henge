@@ -1,5 +1,5 @@
 #!/bin/bash
-# Host: bench_daily_sync.sh profile|lookup SHARE INPUT LOG
+# Host: bench_daily_sync.sh profile|lookup|jit SHARE INPUT LOG
 # Guest: use the same script as HENGE_DAILY_MARK or HENGE_DAILY_SWITCH.
 set -euo pipefail
 
@@ -21,7 +21,8 @@ log=$4
 [[ -d $2 && -f $input && -w $input && -f $log ]]
 case "$mode" in
     profile) start=0; last=$((8*${HENGE_DAILY_ROUNDS:-1})) ;;
-    lookup) start=1; last=8 ;;
+    lookup) start=1; last=8; knob=HV_NATIVE_VIMAGE ;;
+    jit) start=1; last=8; knob=HV_JIT_GATHER ;;
     *) exit 2 ;;
 esac
 dir=$(mktemp -d "$2/daily.XXXXXXXX")
@@ -44,9 +45,12 @@ for ((step=start; step<=last; step++)); do
     else
         read -r enabled < "$request"
         [[ $enabled == 0 || $enabled == 1 ]]
-        echo "knob HV_NATIVE_VIMAGE $enabled" >> "$input"
+        echo "knob $knob $enabled" >> "$input"
         sleep 5
-        if tail -c "+$((offset+1))" "$log" | grep -F 'no knob HV_NATIVE_VIMAGE'; then exit 1; fi
+        if tail -c "+$((offset+1))" "$log" | grep -F "no knob $knob"; then exit 1; fi
+        if [[ $mode == jit ]]; then
+            tail -c "+$((offset+1))" "$log" | grep -F "input: knob $knob $enabled"
+        fi
     fi
     echo "$step" > "$dir/ack-$step"
 done

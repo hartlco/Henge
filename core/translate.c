@@ -66,18 +66,19 @@ typedef struct {
 } Ool;
 
 /* Loads and stores on one base register, close together in a block: the first
-   checks the TLB for their whole range. Consecutive accesses can keep the
-   checked host address in x6. Other groups keep the page's host addend in
-   cpu->gaddend[slot] across intervening instructions. If the check fails,
-   the block runs a plain translation from the first instruction through `end`
-   (copy_at) and comes back after them. See plan_groups. */
+   checks the TLB for their whole range. Consecutive accesses and bounded
+   table reads can keep the checked host address in x6. Other groups keep
+   the page's host addend in cpu->gaddend[slot] across intervening
+   instructions. If the check fails, the block runs a plain translation
+   from the first instruction through `end` (copy_at) and comes back
+   after them. See plan_groups. */
 #define MAX_GROUPS 8
 #define GROUP_SLOTS 4
 #define GROUP_SPAN 4096   /* bytes one group may cover */
 #define GROUP_INSNS 48    /* and instructions */
 typedef struct {
     int32_t lo, hi;       /* bytes touched, relative to the base at the first access */
-    uint8_t store, base, slot, live, consecutive;
+    uint8_t store, base, slot, live, consecutive, gather;
     uint16_t first, last, end;
     uint32_t copy_at;
 } Group;
@@ -1237,8 +1238,8 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     uint32_t retry = e->n; /* a refilled TLB miss runs the access again from here */
     spill(e, s, 3);
 
-    /* Grouped (see Group): plan_groups only puts plain single and pair accesses
-       with an immediate offset on SP or an ordinary register here. */
+    /* Grouped (see Group): immediate single/pair accesses, or a bounded
+       gather whose guest operands all live in ordinary host registers. */
     int role = 0;
     Group *grp = NULL;
     if (!e->nogroup && e->cur_i < HV_MAX_BLOCK_INSNS && e->gid[e->cur_i] >= 0 && e->grp[e->gid[e->cur_i]].live) {
@@ -1273,6 +1274,12 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     } else if (role == 2 && !consecutive) {
         if (!(e->u_prev == grp->slot + 1 && U == 15)) put(e, LDR_X(U, 28, HV_CPU_GADDEND + 8 * grp->slot));
         put(e, op.rn == 31 ? ADD_EXT(A, 31, U, 3, 0) : ADD_LSL(A, op.rn, U, 0)); /* host address of the base */
+    }
+    if (grp && grp->gather) {
+        /* A is the checked table base. Keep the original index, shift and
+           destination, including when a load overwrites its own index. */
+        put(e, (insn & ~(31u << 5)) | (uint32_t)A << 5);
+        return;
     }
     /* Grouped: A + gimm is the host address (the access encodes gimm when it can). */
     int64_t gimm = 0;
@@ -2272,10 +2279,47 @@ static int group_op(const HvMemOp *op) {
            (op->rn == 31 || !is_stolen(op->rn)) && op->bytes <= 64;
 }
 
+static int indexed_ldrh(uint32_t w) {
+    return (w & 0xffe0ec00u) == 0x78606800u; /* LDRH Wt, [Xn, Xm{, LSL #1}] */
+}
+
+/* Eight-bit indices into a halfword table occur in color conversion. Prove
+   the index locally, without reading data or assuming a library or profile.
+   Walk back only through copied operations (at most Rd changes) and LDRH
+   with register offset (only Rt changes). Both name the result in [4:0]. */
+static int gather_read(const uint32_t *code, uint32_t i, const HvMemOp *op) {
+    if (!indexed_ldrh(code[i]) || op->rn == 31 || op->rm == 31 ||
+        is_stolen(op->rn) || is_stolen(op->rm) || is_stolen(op->rt)) return 0;
+    for (uint32_t n = 0; i && n < 8; n++) {
+        uint32_t w = code[--i];
+        if ((w & 31) == op->rm) {
+            if ((w & 0xfffffc00u) == 0x92401c00u) return 1; /* AND Xd, Xn, #255 */
+            if ((w & 0xfffffc00u) == 0x927f1c00u) return !op->shift; /* AND #510, byte offset */
+            unsigned r = (w >> 16) & 63, s = (w >> 10) & 63;
+            return (w & 0xffc00000u) == 0xd3400000u && s >= r && s - r < 8; /* UBFX Xd, Xn, #r, #1..8 */
+        }
+        if (!indexed_ldrh(w) && hv_classify(w) != HV_INSN_COPY) break;
+    }
+    return 0;
+}
+
+/* A gather keeps x6 live through unrenamed bitfield and mask operations.
+   Anything else between the reads starts a fresh range check. */
+static int gather_gap(const uint32_t *code, unsigned first, unsigned end) {
+    for (unsigned j = first; j < end; j++) {
+        uint32_t w = code[j];
+        if (((w & 0xffc00000u) != 0xd3400000u && (w & 0xff800000u) != 0x92000000u) ||
+            is_stolen(w & 31) || is_stolen((w >> 5) & 31)) return 0;
+    }
+    return 1;
+}
+
 static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {
     e->ngrp = 0;
     memset(e->gid, -1, sizeof e->gid);
     if (e->nogroup || e->slow_mem) return;
+    int gathers = hv_knob[HV_K_JIT_GATHER] == 1 && !e->flags && !hv_knob[HV_K_TEST3] &&
+                  !e->m->trace && !e->m->watch_pa && !e->m->watch_va;
     int cur[32];
     int64_t delta[32];
     for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
@@ -2298,15 +2342,18 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
         if (kind != HV_INSN_MEMORY) break;
         HvMemOp op;
         if (hv_mem_decode(insn, &op) != 0) break;
-        if (group_op(&op)) {
+        int gather = gathers && op.mode == HV_ADDR_REG && gather_read(code, i, &op);
+        if (group_op(&op) || gather) {
             int b = op.rn;
-            int64_t off = delta[b] + (op.mode == HV_ADDR_POST ? 0 : op.imm);
+            int64_t off = gather ? 0 : delta[b] + (op.mode == HV_ADDR_POST ? 0 : op.imm);
+            uint32_t bytes = gather ? 512 : op.bytes;
             Group *g = cur[b] >= 0 ? &e->grp[cur[b]] : NULL;
+            if (g && (g->gather != gather || (gather && !gather_gap(code, g->last + 1u, i)))) g = NULL;
             if (g) {
-                int64_t lo = off < g->lo ? off : g->lo, hi = off + op.bytes > g->hi ? off + op.bytes : g->hi;
+                int64_t lo = off < g->lo ? off : g->lo, hi = off + bytes > g->hi ? off + bytes : g->hi;
                 if (hi - lo > GROUP_SPAN || i - g->first > GROUP_INSNS) g = NULL;
                 else {
-                    g->consecutive &= i == g->last + 1u;
+                    g->consecutive &= gather || i == g->last + 1u;
                     g->lo = (int32_t)lo, g->hi = (int32_t)hi, g->last = (uint16_t)i, g->store |= op.store;
                     e->gid[i] = (int8_t)cur[b], e->grole[i] = 2, e->goff[i] = (int32_t)off;
                 }
@@ -2314,8 +2361,8 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
             if (!g && e->ngrp < MAX_GROUPS) {
                 cur[b] = (int)e->ngrp;
                 delta[b] = 0;
-                off = op.mode == HV_ADDR_POST ? 0 : op.imm;
-                e->grp[e->ngrp++] = (Group){.lo = (int32_t)off, .hi = (int32_t)(off + op.bytes), .store = op.store,
+                off = gather || op.mode == HV_ADDR_POST ? 0 : op.imm;
+                e->grp[e->ngrp++] = (Group){.lo = (int32_t)off, .hi = (int32_t)(off + bytes), .store = op.store, .gather = gather,
                                             .base = (uint8_t)b, .consecutive = 1, .first = (uint16_t)i, .last = (uint16_t)i};
                 e->gid[i] = (int8_t)cur[b], e->grole[i] = 1, e->goff[i] = (int32_t)off;
             } else if (!g) {

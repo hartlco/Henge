@@ -13,6 +13,9 @@ DECLARE_PROGRAM(copy_vec);
 DECLARE_PROGRAM(pre_copy);
 DECLARE_PROGRAM(expose);
 DECLARE_PROGRAM(variable);
+DECLARE_PROGRAM(gather_color);
+DECLARE_PROGRAM(gather_unsafe);
+extern const char gather_last[];
 extern const char stream_begin[], stream_finish[];
 
 enum { PAGE = 1 << HV_TLB_PAGE_BITS, PAGES = 4 };
@@ -183,6 +186,70 @@ static int boundaries(void) {
     return bad;
 }
 
+static int gather_emitted(const TestProgram *p, uint32_t flags) {
+    hv_knob[HV_K_JIT_GATHER] = 0;
+    uint32_t normal = words(p, 0, flags);
+    hv_knob[HV_K_JIT_GATHER] = 1;
+    return normal != words(p, 0, flags);
+}
+
+static int gathers(void) {
+    static const TestProgram color = TEST_PROGRAM(gather_color);
+    static const TestProgram unsafe = TEST_PROGRAM(gather_unsafe);
+    hv_knob[HV_K_GROUPS] = 1;
+    int bad = !gather_emitted(&color, 0) || gather_emitted(&unsafe, 0) ||
+              gather_emitted(&color, HV_BLOCK_EL1);
+    m.trace = 1;
+    bad |= gather_emitted(&color, 0);
+    m.trace = 0;
+    m.watch_va = 1;
+    bad |= gather_emitted(&color, 0);
+    m.watch_va = 0;
+    m.watch_pa = 1;
+    bad |= gather_emitted(&color, 0);
+    m.watch_pa = 0;
+    hv_knob[HV_K_TEST3] = 1;
+    bad |= gather_emitted(&color, 0);
+    hv_knob[HV_K_TEST3] = 0;
+    m.slow_mem = 1;
+    bad |= gather_emitted(&color, 0);
+    m.slow_mem = 0;
+    hv_knob[HV_K_GROUPS] = 0;
+    bad |= gather_emitted(&color, 0);
+    hv_knob[HV_K_GROUPS] = 1;
+    for (int on = 0; on <= 1; on++) {
+        hv_knob[HV_K_JIT_GATHER] = on;
+        hv_flush_blocks(&m);
+        /* Table fits, just fits, then straddles two reversed RAM pages.
+           The store can overlap the input, but only after all four reads. */
+        for (int i = 0; i < 256; i++) {
+            unsigned x = i * 0x01010101u ^ 0xffaa5500u;
+            bad |= check(&color, i, 2 * PAGE + 3, x);
+        }
+        bad |= check(&color, PAGE - 512, PAGE - 512, 0xff800100);
+        bad |= check(&color, PAGE - 511, PAGE, 0x00ff01ff);
+        bad |= check(&color, PAGE - 2, 2 * PAGE, 0xff00ff00);
+
+        /* Only the last index faults. Never fault just because the full
+           table would cross a page if all the accessed entries are valid. */
+        bad |= check(&color, sizeof ref - 510, PAGE, 0xfefdfc00);
+        seed_cpu(&init, 97, (uintptr_t)stack + PAGE / 2);
+        init.x[0] = (uintptr_t)ref + sizeof ref - 510;
+        init.x[1] = (uintptr_t)ref;
+        init.x[2] = 0xff000100;
+        m.stop_pc2 = 0x400;
+        bad |= run_jit(&m, &color, &init, &jit, user);
+        m.stop_pc2 = ~0ull;
+        uint16_t entries[2];
+        memcpy(entries, ram[0] + PAGE - 510, sizeof entries);
+        bad |= jit.elr_el1 != (uintptr_t)gather_last || jit.far_el1 != init.x[0] + 510 ||
+               jit.x[3] != entries[1] || jit.x[4] != entries[0] || jit.x[5] != entries[0] ||
+               jit.x[10] != 510 || jit.x[11] != init.x[11];
+    }
+    if (bad) printf("gather: translation, result or precise fault check failed\n");
+    return bad;
+}
+
 int main(void) {
     if (hv_machine_init(&m, 8 << 20)) return 1;
     hv_machine_add_ram(&m, (uintptr_t)stream_begin, stream_finish - stream_begin, (void *)stream_begin, 1);
@@ -230,6 +297,7 @@ int main(void) {
         memset(ram[0], 0, PAGE);
         failed += boundaries();
     }
+    failed += gathers();
     printf("SIMD loops: %d failures\n", failed);
     return failed != 0;
 }

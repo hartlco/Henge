@@ -125,8 +125,8 @@ covers only the tested inputs and profiles.
    The [raw nanoseconds](vimage-strips.csv) retain the initial and warm-up
    runs separately and the single invocation on each Mac path.
 
-The next useful target is work **within one synchronous row**. Profile
-the arithmetic and data movement there before adding another host call.
+The [next experiment](jit-gather.md) profiles work **within one synchronous
+row** and shares a page check across bounded table reads in the JIT.
 The earlier [native lookup experiment](vimage-convert.md#did-the-earlier-native-lookup-help)
 spent most of its helper time outside the library and showed no consistent
 task-level gain.

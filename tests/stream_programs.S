@@ -95,5 +95,51 @@ PROGRAM variable
     b.ne 1b
 END variable
 
+// Use a packed pixel to index a halfword table. Touch the first byte to
+// populate the TLB, and combine scaled indices with an unscaled byte offset.
+PROGRAM gather_color
+    ldrb w9, [x0]
+    ubfx x3, x2, #8, #8
+    and x4, x2, #255
+    ldrh w4, [x0, x4, lsl #1]
+    ldrh w3, [x0, x3, lsl #1]
+    ubfx x5, x2, #16, #8
+    ldrh w5, [x0, x5, lsl #1]
+    lsr x10, x2, #23
+    and x10, x10, #510
+    .globl _gather_last
+_gather_last:
+    ldrh w11, [x0, x10]
+    orr w3, w3, w4, lsl #16
+    orr w5, w5, w11, lsl #16
+    stp w3, w5, [x1]
+END gather_color
+
+// Each pair must stay separate. A 9-bit index cannot be doubled, a
+// halfword result is not a byte, and the base can change between loads.
+PROGRAM gather_unsafe
+    and x3, x2, #255
+    and x4, x2, #510
+    ldrh w8, [x0, x3, lsl #1]
+    ldrh w9, [x0, x4, lsl #1]
+    and x3, x2, #255
+    ldrh w3, [x0, x3, lsl #1]
+    ldrh w9, [x0, x3, lsl #1]
+    and x3, x2, #255
+    ldrh w8, [x0, x3, lsl #1]
+    and x0, x1, #255
+    ldrh w9, [x0, x3, lsl #1]
+    // Wider extracts and operations that need the reserved scratch
+    // registers must also break the group.
+    and x3, x2, #255
+    ldrh w8, [x1, x3, lsl #1]
+    ubfx x3, x2, #11, #9
+    ldrh w9, [x1, x3, lsl #1]
+    and x3, x2, #255
+    ldrh w8, [x1, x3, lsl #1]
+    and x6, x2, #255
+    ldrh w9, [x1, x3, lsl #1]
+END gather_unsafe
+
     .p2align 14
 _stream_finish:
