@@ -1,0 +1,199 @@
+/* Exercise the post-recognition helper with real stage-1 tables. */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include <zlib.h>
+
+#include "dispatch.h"
+#include "mmu.h"
+#include "native_calls.h"
+
+enum { PAGE = 16384, SIZE = 2 * PAGE - 64, CODE = 2, LENGTH = 3, SRC = 4, DST = 8, IN_OFF = 97, OUT_OFF = 113 };
+#define BASE 0x80000000ull
+#define VA(i) (0x180000000ull + (i) * PAGE)
+#define PA(i) (BASE + (i) * PAGE)
+#define ENTRY (VA(CODE) + 0x34dc)
+#define RW (3ull | (1 << 10) | (1 << 6) | (1ull << 54))
+#define RX (3ull | (1 << 10) | (3 << 6))
+
+static HvMachine machine;
+static HvCpu cpu;
+static _Alignas(PAGE) Bytef ram[16][PAGE];
+static uint64_t *leaf = (uint64_t *)ram[1];
+static Bytef plain[SIZE], encoded[SIZE + 100];
+static uLong source_len = sizeof encoded;
+static int scenario, calls;
+enum { NORMAL, REMAP, MUTATE, INTERRUPT, PROTECT, CHANGE_LENGTH, MOVE_CODE };
+
+/* Called instead of host uncompress by the test object only. Deterministically
+   exercise the interval between snapshot and commit, including a remote TLBI. */
+int test_uncompress(Bytef *dst, uLongf *len, const Bytef *src, uLong n) {
+    calls++;
+    assert(!(cpu.pc_state->walk_seq & 1));
+    int rc = uncompress(dst, len, src, n);
+    switch (scenario) {
+    case REMAP:
+        leaf[DST + 1] = PA(14) | RW;
+        assert(hv_tlbi_drop_remote_va(&cpu, VA(DST + 1), 0) == 1);
+        break;
+    case MUTATE: ram[6][IN_OFF] ^= 1; break;
+    case INTERRUPT: cpu.exit_req = 1; break;
+    case PROTECT: leaf[DST] |= 1 << 7; break;
+    case CHANGE_LENGTH: ram[LENGTH][0] ^= 1; break;
+    case MOVE_CODE: leaf[CODE] = PA(15) | RX; break;
+    }
+    /* A host library may change the live floating-point environment. */
+    __asm__ volatile("msr fpcr, xzr\nmsr fpsr, xzr");
+    return rc;
+}
+
+static void reset(void) {
+    scenario = NORMAL;
+    cpu.exit_req = 0;
+    cpu.el = 0;
+    cpu.pc = ENTRY;
+    cpu.x[0] = VA(DST) + OUT_OFF;
+    cpu.x[1] = VA(LENGTH);
+    cpu.x[2] = VA(SRC) + IN_OFF;
+    cpu.x[3] = source_len;
+    cpu.x[30] = VA(12);
+    cpu.nzcv = 0xb0000000;
+    cpu.sctlr_el1 = 1;
+    cpu.tcr_el1 = 28 | (2u << 14);
+    cpu.mair_el1 = 0xff;
+    cpu.cpacr_el1 = 3u << 20;
+    cpu.ttbr0_el1 = BASE;
+    ((uint64_t *)ram[0])[(VA(0) >> 25) & 2047] = PA(1) | 3;
+    leaf[CODE] = PA(CODE) | RX;
+    leaf[LENGTH] = PA(LENGTH) | RW;
+    uLong cap = SIZE + 7;
+    memcpy(ram[LENGTH], &cap, sizeof cap);
+    /* Unaligned buffers, with adjacent virtual pages in reverse PA order. */
+    memset(&ram[DST], 0x5a, sizeof ram - DST * PAGE);
+    for (int i = 0; i < 3; i++) {
+        leaf[SRC + i] = PA(6 - i) | RW;
+        leaf[DST + i] = PA(10 - i) | RW;
+    }
+    for (size_t i = 0; i < source_len; i++)
+        ram[6 - (i + IN_OFF) / PAGE][(i + IN_OFF) % PAGE] = encoded[i];
+}
+
+static int invoke(void) {
+    cpu.fpcr = 1 << 22;
+    cpu.fpsr = 1 << 4;
+    hv_fp_enter(&cpu);
+    int ok = hv_native_call(&cpu, ENTRY, PA(CODE) >> 14);
+    hv_fp_leave(&cpu);
+    assert(cpu.fpcr == (1 << 22) && cpu.fpsr == (1 << 4));
+    cpu.fpcr = cpu.fpsr = 0;
+    hv_fp_enter(&cpu);
+    assert(cpu.nzcv == 0xb0000000 && !(cpu.pc_state->walk_seq & 1));
+    return ok;
+}
+
+static void reject(void) {
+    uint64_t regs[31], cap;
+    memcpy(regs, cpu.x, sizeof regs);
+    memcpy(&cap, ram[LENGTH], sizeof cap);
+    assert(!invoke());
+    assert(cpu.pc == ENTRY && !memcmp(regs, cpu.x, sizeof regs));
+    if (scenario == CHANGE_LENGTH) cap ^= 1;
+    assert(!memcmp(&cap, ram[LENGTH], sizeof cap));
+    for (int i = DST; i < 16; i++)
+        for (int j = 0; j < PAGE; j++) assert(ram[i][j] == 0x5a);
+    reset();
+}
+
+int main(void) {
+    assert(!hv_machine_init(&machine, 1 << 20));
+    assert(!hv_machine_add_ram(&machine, BASE, sizeof ram, ram, 0));
+    hv_cpu_reset(&cpu, &machine);
+    uint32_t state = 42;
+    for (size_t i = 0; i < SIZE; i++) {
+        state = state * 1664525u + 1013904223u;
+        plain[i] = state >> 24;
+    }
+    assert(compress2(encoded, &source_len, plain, SIZE, 1) == Z_OK && source_len + IN_OFF > 2 * PAGE);
+    reset();
+
+    /* Same prologue and offset but the rest of the page is unrelated. */
+    HvBlock b = {.va = ENTRY, .pa = PA(CODE) + 0x34dc};
+    uint32_t *insn = (uint32_t *)(ram[CODE] + 0x34dc);
+    insn[0] = 0xd503237f;
+    insn[1] = 0xd10083ff;
+    assert(!hv_native_entry(&machine, &b, insn, 2));
+    assert(!hv_native_entry(&machine, &b, insn, 1));
+
+    hv_knob[HV_K_NATIVE_CALLS] = 0;
+    reject();
+    hv_knob[HV_K_NATIVE_CALLS] = 1;
+    cpu.el = 1; reject();
+    cpu.cpacr_el1 = 0; reject();
+    cpu.exit_req = 1; reject();
+    cpu.tcr_el1 = 28; reject();
+    cpu.x[30] |= 1; reject();
+    cpu.x[1]++; reject();
+    cpu.x[0] = 0; reject();
+    cpu.x[1] = 0; reject();
+    cpu.x[2] = 0; reject();
+    cpu.x[2] = ~0ull - 10; reject();
+    cpu.x[3] = 32769; reject();
+    cpu.x[3] = 0; reject();
+    cpu.x[0] = cpu.x[2]; reject();
+    cpu.x[0] = cpu.x[1]; reject();
+    leaf[DST] = leaf[SRC + 1]; reject();
+    leaf[DST + 1] = leaf[DST]; reject();
+    leaf[DST + 2] = 0; reject();
+    leaf[DST + 1] |= 1 << 7; reject();
+    leaf[DST + 1] &= ~(1ull << 54); reject(); /* executable output */
+    leaf[SRC + 2] = 0; reject();
+    leaf[SRC] &= ~(1ull << 6); reject(); /* kernel only */
+    leaf[SRC] &= ~(1ull << 10); reject(); /* access flag fault */
+    leaf[LENGTH] |= 1 << 7; reject();
+    leaf[CODE] = PA(13) | RX; reject();
+    leaf[SRC] |= 1 << 2; reject(); /* Device memory */
+    leaf[DST] = PA(99) | RW; reject(); /* no RAM */
+    machine.ram[0].readonly = 1; reject();
+    machine.ram[0].readonly = 0;
+    machine.ram[0].code_pages[DST] = 1; reject();
+    machine.ram[0].code_pages[DST] = 0;
+    ram[LENGTH][1] = 0x80; reject(); /* capacity over the limit */
+    memset(ram[LENGTH], 0, sizeof(uLong)); reject();
+    assert(!calls);
+
+    ram[6][IN_OFF] ^= 1; reject();
+    ram[LENGTH][1] = 0; reject();
+    for (int i = REMAP; i <= MOVE_CODE; i++) {
+        scenario = i;
+        reject();
+    }
+    hv_mmu_bulk_begin(&cpu);
+    assert(hv_tlbi_drop_remote_va(&cpu, VA(DST), 0) == 0);
+    assert(hv_tlbi_drop_remote_range(&cpu, VA(SRC), 3, 0) == 0);
+    hv_mmu_bulk_end(&cpu);
+    assert(hv_tlbi_drop_remote_range(&cpu, VA(SRC), 3, 0) == 1);
+
+    uint64_t regs[30];
+    memcpy(regs, &cpu.x[1], sizeof regs);
+    assert(invoke());
+    assert(!memcmp(regs, &cpu.x[1], sizeof regs));
+    assert(cpu.x[0] == Z_OK && cpu.pc == VA(12) && cpu.exit_reason == HV_EXIT_BRANCH);
+    uLong len;
+    memcpy(&len, ram[LENGTH], sizeof len);
+    assert(len == SIZE);
+    for (size_t i = 0; i < SIZE; i++)
+        assert(ram[10 - (i + OUT_OFF) / PAGE][(i + OUT_OFF) % PAGE] == plain[i]);
+    assert(ram[10][OUT_OFF - 1] == 0x5a && ram[8][SIZE + OUT_OFF - 2 * PAGE] == 0x5a);
+    HvNativeStats s = hv_cpu_stats(&cpu)->native;
+    assert(s.handled == 1 && s.bytes == SIZE && s.failed == 2 && s.interrupted == 2);
+    assert(s.calls == s.handled + s.failed + s.unsupported + s.unmapped + s.interrupted);
+    /* The next invocation must never reuse the previous destination. */
+    reset();
+    leaf[DST + 1] = PA(14) | RW;
+    assert(invoke());
+    assert(!memcmp(ram[14], plain + PAGE - OUT_OFF, PAGE));
+    for (int i = 0; i < PAGE; i++) assert(ram[9][i] == 0x5a);
+    hv_machine_free(&machine);
+    puts("native calls: ok");
+    return 0;
+}

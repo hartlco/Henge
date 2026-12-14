@@ -16,6 +16,7 @@
 #include <dispatch/dispatch.h>
 #include "memop.h"
 #include "mmu.h"
+#include "native_calls.h"
 #include "sysreg.h"
 #include "translate.h"
 
@@ -912,6 +913,8 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     case HV_OP_STREAM:
         hv_tlb_stream_pair(cpu, cpu->x[info->insn & 31], cpu->x[info->insn >> 5]);
         return 0;
+    case HV_OP_NATIVE:
+        return hv_native_call(cpu, info->pc, info->insn);
     case HV_OP_MRS:
         return hv_sysreg_mrs(cpu, info->insn, info->pc);
     case HV_OP_MSR:
@@ -1198,6 +1201,7 @@ static void print_stats(HvCpu *cpu) {
     static HvStats total; /* only CPU 0 prints */
     hv_stats_total(m, &total);
     HvStats *s = &total;
+    hv_native_report(&s->native, &last->native);
 #define RATE(f) ((double)(s->f - last->f) / dt)
     fprintf(stderr,
             "stats %5.0fs: blocks %.2fM/s, translated %.0f/s (again: va %.0f%% va+pa %.0f%%; %.0f%% of time, %.1f insns, %.1fx), slow mem %.0fK/s, mrs %.0fK/s msr %.0fK/s sys %.0fK/s, "

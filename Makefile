@@ -4,7 +4,7 @@ CFLAGS = -std=c11 -Wall -Wextra -O3 -g -Icore -Ihost -Idevices
 B = build
 
 CORE = $(B)/classify.o $(B)/operands.o $(B)/translate.o $(B)/dispatch.o $(B)/mmu.o $(B)/memop.o \
-       $(B)/exception.o $(B)/sysreg.o $(B)/machine.o $(B)/scroll_trace.o
+       $(B)/exception.o $(B)/sysreg.o $(B)/machine.o $(B)/scroll_trace.o $(B)/native_calls.o
 HOST = $(B)/jit_region.o $(B)/enter.o $(B)/disk.o $(B)/csr.o $(B)/legacy_vmm.o $(B)/legacy_vmm_policy.o
 DEV = $(B)/pvg_lite.o $(B)/pvg_metal.o $(B)/pvg_hash.o $(B)/platform.o $(B)/serial.o $(B)/gicv3.o $(B)/timer.o $(B)/pl011.o $(B)/pl031.o $(B)/cfg.o $(B)/bdif.o $(B)/pcie.o \
       $(B)/virtio.o $(B)/virtio_blk.o $(B)/virtio_net.o $(B)/virtio_input.o $(B)/virtio_snd.o $(B)/virtio_usb.o $(B)/virtio_balloon.o $(B)/virtio_vt.o $(B)/vt_bench.o $(B)/vt_api.o $(B)/vt_host.o $(B)/vt_encoder.o $(B)/vt_direct.o $(B)/virtio_fs.o $(B)/virtio_power.o $(B)/xhci.o $(B)/vmapple.o $(B)/aes.o $(B)/pl061.o $(B)/metallib.o
@@ -12,7 +12,7 @@ ENGINE = $(CORE) $(HOST)
 VIDEO_LIBS = -framework VideoToolbox -framework CoreVideo -framework CoreMedia
 METAL_LIBS = $(VIDEO_LIBS) -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers
 
-TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem $(B)/test_stream \
+TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem $(B)/test_stream $(B)/test_native_calls \
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_csr $(B)/test_shutdown $(B)/test_net_wait $(B)/test_share $(B)/test_preview \
         $(B)/test_vt_encoder $(B)/test_vt_host $(B)/test_pvg_hash $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm \
         $(B)/test_guest_sleep $(B)/test_guest_assertions $(B)/test_saved_session $(B)/test_app_switch $(B)/test_session_start \
@@ -22,7 +22,7 @@ all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
 # Mac-only test tool: the same machine with the CPU on Hypervisor.framework, for comparing runs.
 $(B)/hengevm-ref: host/hvf_ref.c host/hvf_ref.entitlements $(ENGINE) $(DEV)
-	$(CC) $(CFLAGS) host/hvf_ref.c $(ENGINE) $(DEV) -framework Hypervisor $(METAL_LIBS) -o $@
+	$(CC) $(CFLAGS) host/hvf_ref.c $(ENGINE) $(DEV) -framework Hypervisor $(METAL_LIBS) -lz -o $@
 	codesign -s - -f --entitlements host/hvf_ref.entitlements $@
 
 # Mac-only graphics device (ParavirtualizedGraphics.framework, as QEMU uses it).
@@ -114,10 +114,15 @@ $(B)/test_jit_region: tests/test_jit_region.c $(B)/jit_region.o
 $(B)/test_operands: tests/test_operands.c tests/operand_cases.s $(B)/operands.o
 	$(CC) $(CFLAGS) $^ -o $@
 $(B)/test_mmu: tests/test_mmu.c $(ENGINE)
-	$(CC) $(CFLAGS) tests/test_mmu.c $(ENGINE) -o $@
+	$(CC) $(CFLAGS) tests/test_mmu.c $(ENGINE) -lz -o $@
+
+# Interpose only in this test to change guest mappings while host zlib runs.
+$(B)/test_native_calls: tests/test_native_calls.c core/native_calls.c $(filter-out $(B)/native_calls.o,$(ENGINE))
+	$(CC) $(CFLAGS) -Duncompress=test_uncompress -c core/native_calls.c -o $(B)/native_calls_test.o
+	$(CC) $(CFLAGS) $< $(B)/native_calls_test.o $(filter %.o,$^) -lz -o $@
 
 $(B)/test_shutdown: tests/test_shutdown.c $(ENGINE)
-	$(CC) $(CFLAGS) $^ -o $@
+	$(CC) $(CFLAGS) $^ -lz -o $@
 
 # Native app lifecycle with real devices and networking; no restore assets.
 $(B)/test_dns_lifecycle: tests/test_dns_lifecycle.c $(B)/dns_proxy.o
@@ -180,11 +185,11 @@ test-vm-lifecycle: $(B)/test_vm_lifecycle
 .PHONY: test-vm-lifecycle
 
 $(B)/test_pvg_lifecycle: tests/test_pvg_lifecycle.m $(ENGINE) $(DEV)
-	$(CC) $(CFLAGS) -fobjc-arc $^ $(METAL_LIBS) -o $@
+	$(CC) $(CFLAGS) -fobjc-arc $^ $(METAL_LIBS) -lz -o $@
 
 # Saved Metal pipelines across sessions (needs a GPU, so not in TESTS): make build/test_pvg_archive && build/test_pvg_archive
 $(B)/test_pvg_archive: tests/test_pvg_archive.m $(ENGINE) $(DEV)
-	$(CC) $(CFLAGS) -fobjc-arc $^ $(METAL_LIBS) -o $@
+	$(CC) $(CFLAGS) -fobjc-arc $^ $(METAL_LIBS) -lz -o $@
 
 $(B)/test_hvsparse: tests/test_hvsparse.c host/hvsparse.c host/hvsparse.h | $(B)
 	$(CC) $(CFLAGS) -Dlseek=test_sparse_seek -c host/hvsparse.c -o $(B)/sparse_test.o
@@ -195,7 +200,7 @@ $(B)/hvsparse: tools/hvsparse_main.c host/hvsparse.c host/hvsparse.h | $(B)
 
 # Block-level tests: test_X.c plus X_programs.S, run natively and through the JIT.
 $(B)/test_devices: tests/test_devices.c tests/devices_programs.S tests/harness.S tests/harness.h $(ENGINE) $(DEV)
-	$(CC) $(CFLAGS) -Itests tests/test_devices.c tests/devices_programs.S tests/harness.S $(ENGINE) $(DEV) $(METAL_LIBS) -o $@
+	$(CC) $(CFLAGS) -Itests tests/test_devices.c tests/devices_programs.S tests/harness.S $(ENGINE) $(DEV) $(METAL_LIBS) -lz -o $@
 # The device-tree identity rewrite, on crafted blobs (no machine needed).
 $(B)/test_pvg_hash: tests/test_pvg_hash.c $(B)/pvg_hash.o | $(B)
 	$(CC) $(CFLAGS) tests/test_pvg_hash.c $(B)/pvg_hash.o -o $@
@@ -211,13 +216,16 @@ $(B)/test_serial: tests/test_serial.c devices/serial.c devices/serial.h | $(B)
 	$(CC) $(CFLAGS) tests/test_serial.c devices/serial.c -o $@
 
 $(B)/test_legacy_vmm: tests/test_legacy_vmm.c host/legacy_vmm.h $(ENGINE) | $(B)
-	$(CC) $(CFLAGS) tests/test_legacy_vmm.c $(ENGINE) -o $@
+	$(CC) $(CFLAGS) tests/test_legacy_vmm.c $(ENGINE) -lz -o $@
 $(B)/test_%: tests/test_%.c tests/%_programs.S tests/harness.S tests/harness.h $(ENGINE)
-	$(CC) $(CFLAGS) -Itests tests/test_$*.c tests/$*_programs.S tests/harness.S $(ENGINE) -o $@
+	$(CC) $(CFLAGS) -Itests tests/test_$*.c tests/$*_programs.S tests/harness.S $(ENGINE) -lz -o $@
 
 # Standalone client for measuring the translator inside a macOS guest.
 $(B)/bench_stream: tests/bench_stream.c | $(B)
 	$(CC) $(CFLAGS) -arch arm64 -mmacosx-version-min=13 -fno-builtin-memcpy $< -framework Accelerate -lz -o $@
+
+$(B)/bench_native_calls: tests/bench_native_calls.c | $(B)
+	$(CC) $(CFLAGS) -arch arm64 -mmacosx-version-min=13 $< -lz -o $@
 
 test: all
 	@ulimit -s 65520; for t in $(TESTS); do echo "== $$t"; $$t || exit 1; done # a test keeps a whole HvCpu (2 MB of TLB and more) on its stack
@@ -404,4 +412,4 @@ test-hardware-shortcuts: $(B)/test_hardware_shortcuts
 # What one replay submit costs, with no guest: hand-built execs, timed. Needs a
 # GPU, so not in `make test` (as test_pvg_lifecycle is not).
 $(B)/test_pvg_replay_cost: tests/test_pvg_replay_cost.m $(ENGINE) $(DEV)
-	$(CC) $(CFLAGS) -fobjc-arc $^ $(METAL_LIBS) -o $@
+	$(CC) $(CFLAGS) -fobjc-arc $^ $(METAL_LIBS) -lz -o $@

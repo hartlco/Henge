@@ -788,6 +788,14 @@ static void walk_end(HvCpu *cpu) {
     if (cpu->pc_state) __atomic_add_fetch(&cpu->pc_state->walk_seq, 1, __ATOMIC_RELEASE);
 }
 
+void hv_mmu_bulk_begin(HvCpu *cpu) {
+    walk_begin(cpu, HV_WALK_ANY);
+}
+
+void hv_mmu_bulk_end(HvCpu *cpu) {
+    walk_end(cpu);
+}
+
 /* Buffers a multiple of 256 MiB apart can evict each other on every load
    and store. Keep the output in the normal EL0 slot, with the usual code,
    ROM and watchpoint protections. Use one otherwise unused entry as scratch

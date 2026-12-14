@@ -31,6 +31,11 @@ typedef struct HvWalk {
 /* el is the EL whose permissions apply (0 for LDTR/STTR at EL1). */
 void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out);
 
+/* A bounded helper may use several plain walks under one invalidation
+   barrier. No nested TLB fills, blocking waits or retained host pointers. */
+void hv_mmu_bulk_begin(HvCpu *cpu);
+void hv_mmu_bulk_end(HvCpu *cpu);
+
 void hv_tlb_flush(HvCpu *cpu);
 void hv_tlb_flush_va(HvCpu *cpu, uint64_t va);
 void hv_tlb_flush_user(HvCpu *cpu);

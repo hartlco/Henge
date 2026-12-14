@@ -26,6 +26,7 @@ enum {
     HV_OP_COMPAT,      /* the verified account-compatibility instruction */
     HV_OP_WFE,         /* waits for the exclusive monitor's word to change (or a request); the block carries on */
     HV_OP_STREAM,      /* resolve two different stream pages sharing a TLB slot */
+    HV_OP_NATIVE,      /* insn holds the physical page number of a verified entry */
 };
 
 #define HV_MAX_BLOCK_INSNS 128
