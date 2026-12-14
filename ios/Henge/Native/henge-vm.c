@@ -444,14 +444,6 @@ static int lock_running(void) {
     pthread_rwlock_unlock(&api_lock);
     return 0;
 }
-void henge_vm_shorter_boosts(int enabled) {
-    if (getenv("HV_EFFICIENCY_ADAPTIVE") || !lock_running()) return; /* explicit tuning wins */
-    HvQos *q = &hv_vm_machine()->qos;
-    int mode = enabled ? HV_BOOST_TYPING | HV_BOOST_SCROLL : 0;
-    if (__atomic_exchange_n(&q->adaptive, mode, __ATOMIC_RELAXED) != mode)
-        fprintf(stderr, "henge: shorter input boosts on battery %s\n", mode ? "active" : "inactive");
-    pthread_rwlock_unlock(&api_lock);
-}
 void henge_vm_stop(void) {
     if (state == 4) { /* paused: its CPU threads have ended already, so nothing calls on_exit */
         pthread_rwlock_wrlock(&api_lock);

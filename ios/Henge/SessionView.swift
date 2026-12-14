@@ -76,7 +76,6 @@ struct SessionView: View {
     @AppStorage("henge.guestSleep") private var guestSleep = true
     @AppStorage(GuestSleep.batteryKey) private var batteryMinutes = GuestSleep.defaultMinutes
     @AppStorage(GuestSleep.pluggedKey) private var pluggedMinutes = 0
-    @AppStorage(EngineTuning.boostKey) private var shorterBoosts = false
     @AppStorage(GuestSleep.lockKey) private var displayLock = Device.isPad ? GuestSleep.DisplayLock.battery : .never
     @AppStorage("henge.guestSleep.lockHintShown") private var lockHintShown = false
     @State private var showLockHint = false
@@ -275,9 +274,7 @@ struct SessionView: View {
             if followsPointer { await followPointer() }
         }
         .onChange(of: pointerNeeded) { PointerLock.set(!pointerNeeded) }
-        .onChange(of: shorterBoosts) { updateBoosts() }
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.batteryStateDidChangeNotification)) { _ in
-            updateBoosts()
             if state == 1 && UIApplication.shared.applicationState == .active { resetAutoSleep() }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -392,11 +389,6 @@ struct SessionView: View {
         case .charging, .full: .plugged
         default: .unknown
         }
-    }
-
-    private func updateBoosts() {
-        guard Device.isPad, bootRAM > 0 else { return }
-        henge_vm_shorter_boosts(shorterBoosts && powerSource == .battery ? 1 : 0)
     }
 
     private func updateIdleTimer() {
@@ -823,9 +815,6 @@ struct SessionView: View {
                     LabeledContent("Up", value: "\(Int(Date().timeIntervalSince(started))) s")
                 }
                 memoryNote
-                if Device.isPad {
-                    Section("Performance") { BatteryBoostControl() }
-                }
                 Section("Display") {
                     if refreshHz > 0 {
                         LabeledContent("Mac display", value: "\(mac.screen.width) × \(mac.screen.height) · \(refreshHz) Hz")
@@ -1062,7 +1051,6 @@ struct SessionView: View {
         }
         HengeLog.log("session", "virtual sound device \(bootSound ? "on" : "off")")
         bootRAM = ram
-        updateBoosts()
         InstantResume.protectSleep(of: mac, ramMB: ram, cpus: bootCPUs, sound: bootSound)
         QuickActions.offerPause(for: mac)
         started = Date()
@@ -1210,7 +1198,6 @@ struct SessionView: View {
             if result == 1 || result == 4 { state = result }
             resumeBlocked = result == 4
             if resumeBlocked { showDetails = false }
-            updateBoosts()
         }
     }
 

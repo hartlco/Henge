@@ -63,7 +63,6 @@ int henge_vm_state(void);
 int henge_vm_sleeping(void);
 void henge_vm_allow_wake(int allowed);
 const char *henge_vm_last_wake(void);
-void henge_vm_shorter_boosts(int enabled);
 /* Configure automatic sleep recovery after a successful boot or resume. Independent of background Pause. */
 void henge_vm_set_sleep_save(const char *path, const char *ident);
 int henge_vm_sleep_save_status(void); /* 0 disabled/awake, 1 saving, 2 saved, -1 failed */

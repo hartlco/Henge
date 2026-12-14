@@ -232,8 +232,6 @@ static int task_read(HvPvgLite *p, uint32_t task, uint64_t off, void *to, uint32
 static void display_swap(HvPvgLite *p, uint64_t mapping, const uint32_t *args) {
     uint8_t *d = p->display_pa ? hv_phys_ptr(p->m, p->display_pa, 0x4000) : NULL;
     if (!d) return;
-    if (__atomic_load_n(&p->m->qos.adaptive, __ATOMIC_RELAXED) & HV_BOOST_SCROLL)
-        hv_qos_scroll_frame(&p->m->qos, mach_absolute_time());
     memcpy(d + 0xf80, args + 4, 16); /* gamma table offset, length */
     memcpy(d + 0xf90, args + 8, 8);  /* gamma entries, sum */
     {   /* m4 fork: say what the gamma table is whenever it changes (colour is washed out without it) */

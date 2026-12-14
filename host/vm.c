@@ -1346,9 +1346,7 @@ static void rctrl_hold(int *owner, int down) {
 
 void hv_vm_key(uint16_t code, int down) {
     if (!begin_input(down)) return;
-    int typing = (code >= 2 && code <= 13) || (code >= 16 && code <= 27) || (code >= 30 && code <= 41) ||
-                 (code >= 43 && code <= 53) || code == 57;
-    hv_qos_input_for(&m, typing ? HV_BOOST_TYPING : HV_BOOST_DEFAULT);
+    hv_qos_input(&m);
     if (code == LINUX_KEY_RIGHTCTRL) rctrl_hold(&rctrl_user, down);
     else hv_xhci_key_linux(board.usb, code, down);
     end_input();
@@ -1356,8 +1354,7 @@ void hv_vm_key(uint16_t code, int down) {
 
 void hv_vm_key_hid(uint8_t usage, int down) {
     if (!begin_input(down)) return;
-    int typing = (usage >= 4 && usage <= 39) || (usage >= 44 && usage <= 56);
-    hv_qos_input_for(&m, typing ? HV_BOOST_TYPING : HV_BOOST_DEFAULT);
+    hv_qos_input(&m);
     if (usage == HID_RIGHT_CONTROL) rctrl_hold(&rctrl_user, down);
     else hv_xhci_key(board.usb, usage, down);
     end_input();
@@ -1472,7 +1469,7 @@ static void wheel_now(void *ctx) {
 }
 static void wheel_async(uint16_t axis, int amount) {
     if (!begin_input(1)) return;
-    hv_qos_input_for(&m, HV_BOOST_SCROLL);
+    hv_qos_input(&m);
     wake_display();
     int64_t packed = (int64_t)((uint64_t)(uint32_t)amount << 32 | axis);
     dispatch_async_f(pointer_queue(), (void *)(intptr_t)packed, wheel_now);
@@ -1484,7 +1481,7 @@ void hv_vm_mouse_hwheel(int dx) { wheel_async(HV_REL_HWHEEL, dx); }
 void hv_vm_scroll_step(int dx, int dy) {
     if (!begin_input(1)) return;
     HvWheelTicket ticket = hv_scroll_trace_wheel();
-    hv_qos_input_for(&m, HV_BOOST_SCROLL);
+    hv_qos_input(&m);
     wake_display();
     /* The pointer queue orders wheel steps with clicks. Discard steps
        older than one wheel interval, including during a slow click. */
@@ -1519,7 +1516,7 @@ void hv_vm_touch_frame(uint32_t ts_ms) {
 void hv_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms) {
     if (!begin_input(phase != 2)) return;
     if (phase != 2) hv_scroll_trace_input(); /* 2: the fingers lift */
-    hv_qos_input_for(&m, HV_BOOST_SCROLL);
+    hv_qos_input(&m);
     wake_display();
     hv_xhci_scroll_pair(board.usb, id, phase, left, right, y, ts_ms);
     end_input();

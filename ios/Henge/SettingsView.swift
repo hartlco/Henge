@@ -12,16 +12,6 @@ struct HardwareScrollPicker: View {
     }
 }
 
-struct BatteryBoostControl: View {
-    @AppStorage(EngineTuning.boostKey) private var shorter = false
-
-    var body: some View {
-        Toggle("Shorter boosts on battery", isOn: $shorter)
-        Text("Let the CPU slow down sooner after typing or scrolling. This takes effect immediately on battery. Turn it off if input feels less responsive.")
-            .font(.footnote).foregroundStyle(.secondary)
-    }
-}
-
 struct SettingsView: View {
     private enum Page: Hashable { case keyboard }
 
@@ -149,7 +139,6 @@ struct SettingsView: View {
                     .listRowBackground(Desk.card)
                 }
                 Section("Performance") {
-                    if Device.isPad { BatteryBoostControl() }
                     Picker("Mac refresh rate", selection: $refreshRate) {
                         Text("30 Hz").tag(30)
                         Text("60 Hz").tag(60)
