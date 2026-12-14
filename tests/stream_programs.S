@@ -7,6 +7,61 @@
     .globl _stream_begin, _stream_finish
 _stream_begin:
 
+// Compare a lookahead, and address both buffers by the same byte index.
+PROGRAM indexed
+1:  add x7, x0, x9
+    add x13, x1, x9
+    ldp q8, q9, [x7]
+    tbl.16b v8, {v8}, v16
+    rev64.16b v9, v9
+    stp q8, q9, [x13]
+    add x7, x10, #2
+    add x10, x10, #1
+    add x9, x9, #32
+    cmp x7, x2
+    b.ls 1b
+END indexed
+
+// Both memory operands have a negative displacement. The output address
+// uses a register normally reserved as scratch in translated blocks.
+PROGRAM indexed_offset
+1:  add x14, x0, x9
+    add x15, x1, x9
+    ldp q3, q4, [x14, #-16]
+    eor.16b v4, v3, v4
+    stp q3, q4, [x15, #-16]
+    add x14, x10, #1
+    add x10, x10, #1
+    add x9, x9, #32
+    cmp x14, x2
+    b.lo 1b
+END indexed_offset
+
+PROGRAM refill_scratch
+    cbz x2, 1f
+    ldrb w9, [x0]
+    add w6, w6, w9
+    ldrb w15, [x0, #1]
+    add w6, w6, w15
+    str w6, [x1]
+1:
+END refill_scratch
+
+PROGRAM refill
+    cbz x2, 1f
+    ldrb w9, [x0]
+    mov w11, #1
+    ldrb w15, [x0, #1]
+    add w10, w15, w9, lsl #8
+    cmp w10, #256
+    .globl _refill_last
+_refill_last:
+    ldrb w15, [x0, #2]
+    add w10, w15, w10, lsl #8
+    str w10, [x1]
+1:
+END refill
+
 PROGRAM brighten
 1:  ldp q0, q1, [x0, #-32]
     ldp q2, q3, [x0], #64

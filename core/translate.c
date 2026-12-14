@@ -763,8 +763,8 @@ static int superblocks(void) {
 
 /* The block may go on past a conditional branch at pc: the next instruction is
    in the same page and the block is not long already. */
-static int go_on(Emit *e, uint64_t pc) {
-    return ((pc + 4) & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page && e->cur_i + 1 < 48;
+static int go_on(const Emit *e, uint64_t pc, uint32_t i) {
+    return ((pc + 4) & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page && i + 1 < 48;
 }
 
 /* Calls and returns the way the host's CPU can predict them. It keeps a stack of return
@@ -913,6 +913,71 @@ static int plan_stream(const uint32_t *body, uint32_t n, Stream s[2]) {
     return subs;
 }
 
+/* A second counted form uses a common byte offset for both addresses and
+   compares a lookahead against the element count. Keep the two base registers
+   constant from the guest's point of view. The temporary input address is
+   overwritten with the lookahead before the branch. */
+typedef struct {
+    int index, count, limit, addr[2], advance, ahead;
+    uint32_t used;
+} StreamIndex;
+
+static int plan_indexed_stream(uint32_t *body, uint32_t n, Stream s[2], StreamIndex *p) {
+    if (n < 8 || (body[0] & 0xffe0fc00u) != 0x8b000000u) return 0;
+    p->index = (body[0] >> 16) & 31;
+    for (int i = 0; i < 2; i++) {
+        if ((body[i] & 0xfffffc00u) != (0x8b000000u | p->index << 16)) return 0;
+        p->addr[i] = body[i] & 31;
+        s[i] = (Stream){.base = (body[i] >> 5) & 31, .lo = INT32_MAX, .hi = INT32_MIN};
+    }
+    const uint32_t *tail = body + n - 4;
+    p->count = (tail[0] >> 5) & 31;
+    p->limit = (tail[3] >> 16) & 31;
+    /* ADD Xtmp,Xcount,#ahead; ADD Xcount,Xcount,#advance;
+       ADD Xindex,Xindex,#step; CMP Xtmp,Xlimit. */
+    if ((tail[0] & 0xffc003ffu) != (0x91000000u | p->count << 5 | p->addr[0]) ||
+        (tail[1] & 0xffc003ffu) != (0x91000000u | p->count << 5 | p->count) ||
+        (tail[2] & 0xffc003ffu) != (0x91000000u | p->index << 5 | p->index) ||
+        tail[3] != (0xeb00001fu | p->limit << 16 | p->addr[0] << 5)) return 0;
+    p->ahead = (tail[0] >> 10) & 4095;
+    p->advance = (tail[1] >> 10) & 4095;
+    int step = (tail[2] >> 10) & 4095;
+    if (!step || step > 256 || (step & (step - 1))) return 0;
+    int regs[] = {s[0].base, s[1].base, p->index, p->count, p->limit, p->addr[0], p->addr[1]};
+    p->used = 0;
+    for (int i = 0; i < 7; i++) {
+        int r = regs[i];
+        if (r == 31 || (p->used & (1u << r)) || (i < 5 && is_stolen(r))) return 0;
+        p->used |= 1u << r;
+    }
+    for (uint32_t j = 2; j < n - 4; j++) {
+        uint32_t w = body[j];
+        if ((w & 0x9e000000) == 0x0e000000 && !hv_gpr_fields(w)) continue;
+        HvMemOp op;
+        if (hv_classify(w) != HV_INSN_MEMORY || hv_mem_decode(w, &op) ||
+            !op.vec || op.mode != HV_ADDR_OFFSET || (op.kind != HV_MEM_SINGLE && op.kind != HV_MEM_PAIR) ||
+            op.rn != p->addr[op.store]) return 0;
+        Stream *q = &s[op.store];
+        if (op.imm < q->lo) q->lo = (int)op.imm;
+        if (op.imm + op.bytes > q->hi) q->hi = (int)(op.imm + op.bytes);
+        body[j] = (w & ~(31u << 5)) | q->base << 5;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (s[i].lo == INT32_MAX || s[i].hi - s[i].lo > GROUP_SPAN) return 0;
+        s[i].step = step;
+    }
+    /* The only remaining uses of the temporary input register are the ADD
+       and CMP. x15 is free until the next exit check. */
+    body[n - 4] = (tail[0] & ~31u) | 15;
+    body[n - 1] = (tail[3] & ~(31u << 5)) | 15 << 5;
+    return 1;
+}
+
+static void stream_slot(Emit *e, int slot, int base, const StreamIndex *p) {
+    if (p) put(e, ADD_LSL(15, base, p->index, 0));
+    put_tlb_slot(e, slot, p ? 15 : base, 0);
+}
+
 static uint32_t stream_exit_check(Emit *e) {
     put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 15); /* ldr w15, [x28, #exit_req] */
     put(e, 0x35000000u | 15); /* cbnz w15 */
@@ -927,13 +992,17 @@ static void put_stream_loop(Emit *e, const uint32_t *code, uint32_t n, uint32_t 
     uint32_t body[STREAM_INSNS];
     memcpy(body, code, n * sizeof *body); /* emit exactly the words we checked */
     int subs = plan_stream(body, n, s);
-    if (subs < 0) return;
-    int counter = body[subs] & 31;
+    StreamIndex idx;
+    if (subs < 0 && (hv_knob[HV_K_INDEXED_STREAMS] != 1 || e->m->watch_pa || e->m->watch_va ||
+                     !plan_indexed_stream(body, n, s, &idx))) return;
+    StreamIndex *p = subs < 0 ? &idx : NULL;
+    int counter = p ? p->count : (int)(body[subs] & 31);
 
     /* x6 and x7 keep the TLB slots, x15 is scratch. Borrow two registers
        for the remaining iteration counts and, if needed, another for a
        counter that normally lives in the HvCpu, e.g. x6 in vDSP. */
     uint32_t used = 1u << 6 | 1u << 7 | 1u << 15 | 1u << counter | 1u << s[0].base | 1u << s[1].base;
+    if (p) used |= p->used;
     uint8_t room[3];
     int nr = is_stolen(counter) ? 3 : 2;
     for (int i = 0; i < nr; i++) room[i] = pick(&used);
@@ -941,30 +1010,36 @@ static void put_stream_loop(Emit *e, const uint32_t *code, uint32_t n, uint32_t 
     put(e, 0x54000000u | (cond ^ 1));
     /* Avoid setup for short copies. This is only a cost estimate. The
        actual stopping condition is always the guest's own branch. */
-    uint32_t small = 0, dec = (body[subs] >> 10) & 4095;
+    uint32_t small = 0, dec = p ? 0 : (body[subs] >> 10) & 4095;
     if (!is_stolen(counter) && dec && !(dec & (dec - 1))) {
         put(e, UBFM_X(15, counter, __builtin_ctz(dec) + 2, 63)); /* fewer than four decrements */
         small = e->n;
         put(e, CBZ_X(15));
     }
     uint32_t skip = stream_exit_check(e);
-    put_tlb_slot(e, 6, s[0].base, 0);
-    put_tlb_slot(e, 7, s[1].base, 0);
+    stream_slot(e, 6, s[0].base, p);
+    stream_slot(e, 7, s[1].base, p);
     /* Different pages sharing a slot: get a one-use input mapping before
        borrowing any guest registers. Even then check both ranges below. */
     put(e, SUB_X(15, 6, 7));
     uint32_t distinct = e->n;
     put(e, CBNZ_X(15));
-    put(e, 0xca000000u | s[0].base << 16 | s[1].base << 5 | 15); /* eor */
-    put(e, UBFM_X(15, 15, HV_TLB_PAGE_BITS, 63));
-    uint32_t same = e->n;
-    put(e, CBZ_X(15));
-    put_helper(e, e->cur_pc, s[0].base | s[1].base << 5, HV_OP_STREAM);
+    uint32_t same = 0;
+    if (!p) {
+        put(e, 0xca000000u | s[0].base << 16 | s[1].base << 5 | 15); /* eor */
+        put(e, UBFM_X(15, 15, HV_TLB_PAGE_BITS, 63));
+        same = e->n;
+        put(e, CBZ_X(15));
+    }
+    uint32_t offset = p ? (uint32_t)(p->index + 1) << 10 : 0;
+    put_helper(e, e->cur_pc, s[0].base | s[1].base << 5 | offset, HV_OP_STREAM);
     put_add_imm(e, 6, 28, hv_stream_scratch() * sizeof(HvTlbEntry));
-    put_tlb_slot(e, 7, s[1].base, 0);
+    stream_slot(e, 7, s[1].base, p);
     link_here(e, distinct, 0);
-    link_here(e, same, 0);
+    if (same) link_here(e, same, 0);
     spill(e, room, nr);
+    if (p) for (int i = 0; i < 2; i++)
+        put(e, ADD_LSL(s[i].base, s[i].base, p->index, 0));
     uint32_t miss[6], nm = 0;
     const uint32_t tag[] = {HV_CPU_TLB, HV_CPU_TLB + 8};
     for (int i = 0; i < 2; i++) {
@@ -988,7 +1063,7 @@ static void put_stream_loop(Emit *e, const uint32_t *code, uint32_t n, uint32_t 
         put(e, UBFM_X(r, r, (uint32_t)__builtin_ctz(s[i].step), 63));
     }
     int left = room[0], tmp = room[1];
-    /* All checks passed. The loop's SUBS will set NZCV. */
+    /* All checks passed. The loop's SUBS or CMP will set NZCV. */
     put(e, 0xeb00001fu | tmp << 16 | left << 5); /* cmp left, tmp */
     put(e, 0x9a803000u | tmp << 16 | left << 5 | left); /* csel left, left, tmp, lo */
     for (int i = 0; i < 2; i++) {
@@ -997,12 +1072,14 @@ static void put_stream_loop(Emit *e, const uint32_t *code, uint32_t n, uint32_t 
     }
     if (is_stolen(counter)) put(e, LDR_X(room[2], 28, slot_of(counter)));
     uint32_t again = e->n;
-    for (uint32_t i = 0; i < n; i++) {
+    for (uint32_t i = p ? 2 : 0; i < n; i++) {
         uint32_t w = body[i];
         if (is_stolen(counter) && (int)i == subs)
             w = (w & ~1023u) | room[2] << 5 | room[2];
         put(e, w);
     }
+
+    if (p) for (int i = 0; i < 2; i++) put_add_imm(e, s[i].base, s[i].base, s[i].step);
 
     /* Only this CPU can refill these slots or change the addends, and
        nothing here calls out. Other CPUs can invalidate either tag. Check
@@ -1025,7 +1102,19 @@ static void put_stream_loop(Emit *e, const uint32_t *code, uint32_t n, uint32_t 
         put(e, LDR_X(15, (6 + i), HV_CPU_TLB + 24));
         put(e, SUB_X(s[i].base, s[i].base, 15));
     }
+    if (p) {
+        /* Recreate both temporary results from the last finished iteration.
+           A failed range check must leave them completely untouched. */
+        for (int i = 0; i < 2; i++) {
+            int rd = p->addr[i], r = is_stolen(rd) ? 15 : rd;
+            if (i) put_add_imm(e, r, s[1].base, -s[1].step);
+            else put_add_imm(e, r, p->count, p->ahead - p->advance);
+            if (is_stolen(rd)) put(e, STR_X(r, 28, slot_of(rd)));
+        }
+    }
     for (uint32_t i = 0; i < nm; i++) link_here(e, miss[i], 0);
+    if (p) for (int i = 0; i < 2; i++)
+        put(e, SUB_X(s[i].base, s[i].base, p->index));
     unspill(e, room, nr);
     link_here(e, skip, 0);
     if (small) link_here(e, small, 0);
@@ -1058,7 +1147,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         if (hoist) put_hoisted_check(e, 0x54000000u | cond, target, pc);
         put(e, 0x54000000u | cond);
         put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
-        if (superblocks() && go_on(e, pc)) return 0;
+        if (superblocks() && go_on(e, pc, e->cur_i)) return 0;
         put_branch_exit(e, pc + 4, 1);
         return 1;
     }
@@ -1072,7 +1161,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         if (hoist) put_hoisted_check(e, bare, target, pc);
         put(e, bare);
         put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
-        if (superblocks() && go_on(e, pc)) return 0;
+        if (superblocks() && go_on(e, pc, e->cur_i)) return 0;
         put_branch_exit(e, pc + 4, 1);
         return 1;
     }
@@ -1082,7 +1171,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     put(e, (bare & ~0x1fu) | s);
     put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .nrestore = 1, .restore = {s}, .plain = 1});
     unspill(e, &s, 1);
-    if (superblocks() && go_on(e, pc)) return 0;
+    if (superblocks() && go_on(e, pc, e->cur_i)) return 0;
     put_branch_exit(e, pc + 4, 1);
     return 1;
 }
@@ -2314,12 +2403,31 @@ static int gather_gap(const uint32_t *code, unsigned first, unsigned end) {
     return 1;
 }
 
+/* Byte-at-a-time bit readers often start after a length check. The checked
+   pointer in x6 survives intervening ALU work unless the ALU needs x6 or
+   a stand-in for a guest register without its own host register. */
+static int refill_gap(const uint32_t *code, unsigned first, unsigned end) {
+    for (unsigned i = first; i < end; i++) {
+        if (hv_classify(code[i]) != HV_INSN_COPY) return 0;
+        uint32_t fields = hv_gpr_fields(code[i]);
+        for (int f = 0; f < 4; f++) {
+            if (!(fields & (1u << f))) continue;
+            uint32_t r = hv_field_reg(code[i], f);
+            if (r == 6 || r == 18 || r == 28) return 0;
+        }
+    }
+    return 1;
+}
+
 static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va) {
     e->ngrp = 0;
     memset(e->gid, -1, sizeof e->gid);
     if (e->nogroup || e->slow_mem) return;
     int gathers = hv_knob[HV_K_JIT_GATHER] == 1 && !e->flags && !hv_knob[HV_K_TEST3] &&
                   !e->m->trace && !e->m->watch_pa && !e->m->watch_va;
+    int refills = hv_knob[HV_K_JIT_REFILL] == 1 && superblocks() && !e->flags && !hv_knob[HV_K_TEST3] &&
+                  !e->m->trace && !e->m->watch_pa && !e->m->watch_va;
+    int after_branch = 0;
     int cur[32];
     int64_t delta[32];
     for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
@@ -2339,11 +2447,18 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
             continue;
         }
         if (kind == HV_INSN_PREFETCH) continue;
+        if (refills && kind == HV_INSN_BRANCH && (insn & 0x7c000000) != 0x14000000 && go_on(e, va + 4ull * i, i)) {
+            /* No group crosses a branch, even on a fallthrough path. */
+            for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
+            after_branch = 1;
+            continue;
+        }
         if (kind != HV_INSN_MEMORY) break;
         HvMemOp op;
         if (hv_mem_decode(insn, &op) != 0) break;
-        int gather = gathers && op.mode == HV_ADDR_REG && gather_read(code, i, &op);
-        if (group_op(&op) || gather) {
+        int gather = !after_branch && gathers && op.mode == HV_ADDR_REG && gather_read(code, i, &op);
+        int byte_read = (insn & 0xffc00000u) == 0x39400000u; /* LDRB unsigned offset */
+        if (gather || ((!after_branch || byte_read) && group_op(&op))) {
             int b = op.rn;
             int64_t off = gather ? 0 : delta[b] + (op.mode == HV_ADDR_POST ? 0 : op.imm);
             uint32_t bytes = gather ? 512 : op.bytes;
@@ -2353,7 +2468,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                 int64_t lo = off < g->lo ? off : g->lo, hi = off + bytes > g->hi ? off + bytes : g->hi;
                 if (hi - lo > GROUP_SPAN || i - g->first > GROUP_INSNS) g = NULL;
                 else {
-                    g->consecutive &= gather || i == g->last + 1u;
+                    g->consecutive &= gather || i == g->last + 1u || (after_branch && refill_gap(code, g->last + 1u, i));
                     g->lo = (int32_t)lo, g->hi = (int32_t)hi, g->last = (uint16_t)i, g->store |= op.store;
                     e->gid[i] = (int8_t)cur[b], e->grole[i] = 2, e->goff[i] = (int32_t)off;
                 }

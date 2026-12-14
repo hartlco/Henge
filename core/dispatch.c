@@ -910,9 +910,12 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     switch (info->op) {
     case HV_OP_MEM:
         return hv_mem_emulate(cpu, info->insn, info->pc);
-    case HV_OP_STREAM:
-        hv_tlb_stream_pair(cpu, cpu->x[info->insn & 31], cpu->x[info->insn >> 5]);
+    case HV_OP_STREAM: {
+        uint32_t index = info->insn >> 10; /* register + 1, or zero for direct pointers */
+        uint64_t offset = index ? cpu->x[index - 1] : 0;
+        hv_tlb_stream_pair(cpu, cpu->x[info->insn & 31] + offset, cpu->x[(info->insn >> 5) & 31] + offset);
         return 0;
+    }
     case HV_OP_VIMAGE_PROFILE:
     case HV_OP_VIMAGE_FORMAT:
     case HV_OP_VIMAGE_INFO:

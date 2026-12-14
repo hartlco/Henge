@@ -1,5 +1,5 @@
 #!/bin/bash
-# Host: bench_daily_sync.sh profile|lookup|jit SHARE INPUT LOG
+# Host: bench_daily_sync.sh profile|lookup|jit|images SHARE INPUT LOG
 # Guest: use the same script as HENGE_DAILY_MARK or HENGE_DAILY_SWITCH.
 set -euo pipefail
 
@@ -23,6 +23,7 @@ case "$mode" in
     profile) start=0; last=$((8*${HENGE_DAILY_ROUNDS:-1})) ;;
     lookup) start=1; last=8; knob=HV_NATIVE_VIMAGE ;;
     jit) start=1; last=8; knob=HV_JIT_GATHER ;;
+    images) start=1; last=16 ;;
     *) exit 2 ;;
 esac
 dir=$(mktemp -d "$2/daily.XXXXXXXX")
@@ -42,6 +43,15 @@ for ((step=start; step<=last; step++)); do
             sleep 0.25
         done
         tail -c "+$((offset+1))" "$log" | grep -F "vImage mark $step:"
+    elif [[ $mode == images ]]; then
+        read -r bits < "$request"
+        [[ $bits =~ ^[0-3]$ ]]
+        refill=$((bits & 1))
+        indexed=$((bits >> 1))
+        printf 'knob HV_JIT_REFILL %s\nknob HV_INDEXED_STREAMS %s\n' "$refill" "$indexed" >> "$input"
+        sleep 5
+        tail -c "+$((offset+1))" "$log" | grep -F "input: knob HV_JIT_REFILL $refill"
+        tail -c "+$((offset+1))" "$log" | grep -F "input: knob HV_INDEXED_STREAMS $indexed"
     else
         read -r enabled < "$request"
         [[ $enabled == 0 || $enabled == 1 ]]

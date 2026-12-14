@@ -231,6 +231,10 @@ $(B)/bench_daily: tests/bench_daily.m | $(B)
 	$(CC) -Wall -Wextra -O2 -arch arm64 -mmacosx-version-min=13 -fobjc-arc $< -o $@ \
 	    -framework AppKit -framework ImageIO -framework PDFKit -framework WebKit -framework Accelerate
 
+$(B)/bench_jpeg: tests/bench_jpeg.m | $(B)
+	$(CC) -Wall -Wextra -O2 -arch arm64 -mmacosx-version-min=13 -fobjc-arc $< -o $@ \
+	    -framework Foundation -framework ImageIO -framework CoreGraphics -framework Accelerate
+
 $(B)/bench_frameworks: tests/bench_frameworks.m | $(B)
 	$(CC) -Wall -Wextra -O2 -arch arm64 -mmacosx-version-min=13 -fobjc-arc $< -o $@ \
 	    -framework AppKit -framework ImageIO -framework Accelerate -framework CoreML -framework Vision -lz
