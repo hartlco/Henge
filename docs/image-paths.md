@@ -33,11 +33,23 @@ This command uses Vision's text recognition request. It makes no change
 to Core ML predictions made by other Mac applications. Model selection
 and compute placement remain with the system.
 
-## How the translator experiments work
+## Image loop optimizations
 
-Both switches default to zero. Set them at VM startup, or change them
-through the existing runtime knob command, which invalidates translated
-blocks.
+Starting with iPad build 237, Henge enables both optimizations by default.
+Build 236 and the Mac command-line host default to both off.
+
+To compare on iPad, shut down the virtual Mac. In **Files → On My iPad →
+Henge**, edit `henge-env.txt` one level above **Shared**. Add either or
+both lines below, then start the Mac again.
+
+```text
+HV_INDEXED_STREAMS=0
+HV_JIT_REFILL=0
+```
+
+Remove those lines and start the Mac again to restore the defaults.
+The runtime knob command also lets you change either switch during a
+test and invalidates translated blocks.
 
 * `HV_JIT_REFILL=1` lets the memory group planner start a fresh read
   group after a conditional branch in a user-mode superblock. It covers
@@ -91,7 +103,7 @@ whole application depends on how much time it spends permuting pixels.
 JPEG changes were small and the two broader tasks were within 1% in
 either direction. The two JPEG hashes, all three padded channel buffers
 and 18 PDF renders matched in every trial. The five image hashes also
-matched the Mac-hosted runs. Both switches remain opt-in.
+matched the Mac-hosted runs.
 
 ### Mac-hosted image tasks
 
