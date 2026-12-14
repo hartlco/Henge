@@ -2424,9 +2424,11 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     uint32_t max = avail < HV_MAX_BLOCK_INSNS ? avail : HV_MAX_BLOCK_INSNS;
     /* A rejected call resumes at the first ordinary instruction, including
        on chained entries. No extra guest instructions or permanent patch. */
-    if (hv_knob[HV_K_NATIVE_CALLS] == 1 && !e->slow_mem && !e->no_ijc &&
-        hv_native_entry(m, b, code, avail))
-        put_helper(e, b->va, (uint32_t)(b->pa >> HV_TLB_PAGE_BITS), HV_OP_NATIVE);
+    if ((hv_knob[HV_K_NATIVE_CALLS] == 1 || hv_knob[HV_K_PROFILE_VIMAGE] == 1) &&
+        !e->slow_mem && !e->no_ijc) {
+        int op = hv_native_entry(m, b, code, avail);
+        if (op) put_helper(e, b->va, (uint32_t)(b->pa >> HV_TLB_PAGE_BITS), op);
+    }
     plan_groups(e, code, max, b->va);
     uint32_t i = 0;
     int ended = 0;

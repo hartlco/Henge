@@ -1,0 +1,52 @@
+#!/bin/bash
+# Host: bench_daily_sync.sh profile|lookup SHARE INPUT LOG
+# Guest: use the same script as HENGE_DAILY_MARK or HENGE_DAILY_SWITCH.
+set -euo pipefail
+
+if [[ $1 =~ ^[0-9]+$ ]]; then
+    [[ $HENGE_DAILY_SESSION =~ ^daily\.[[:alnum:]]+$ ]]
+    url="http://10.0.2.4/$HENGE_DAILY_SESSION"
+    printf '%s\n' "$2" | curl -fsS --noproxy '*' -T - "$url/request-$1"
+    for i in {1..240}; do
+        if [[ $(curl -fs --noproxy '*' "$url/ack-$1") == "$1" ]]; then exit 0; fi
+        sleep 0.5
+    done
+    echo "No acknowledgement for step $1" >&2
+    exit 1
+fi
+
+mode=$1
+input=$3
+log=$4
+[[ -d $2 && -f $input && -w $input && -f $log ]]
+case "$mode" in
+    profile) start=0; last=$((8*${HENGE_DAILY_ROUNDS:-1})) ;;
+    lookup) start=1; last=8 ;;
+    *) exit 2 ;;
+esac
+dir=$(mktemp -d "$2/daily.XXXXXXXX")
+echo "In the guest shell run export HENGE_DAILY_SESSION=${dir##*/}"
+for ((step=start; step<=last; step++)); do
+    request="$dir/request-$step"
+    deadline=$((SECONDS+600))
+    until [[ -s $request ]]; do
+        if (( SECONDS >= deadline )); then echo "Missing step $step" >&2; exit 1; fi
+        sleep 0.25
+    done
+    offset=$(wc -c < "$log")
+    if [[ $mode == profile ]]; then
+        echo "knob HV_VIMAGE_MARK $step" >> "$input"
+        for attempt in {1..120}; do
+            if tail -c "+$((offset+1))" "$log" | grep -F "vImage mark $step:" >/dev/null; then break; fi
+            sleep 0.25
+        done
+        tail -c "+$((offset+1))" "$log" | grep -F "vImage mark $step:"
+    else
+        read -r enabled < "$request"
+        [[ $enabled == 0 || $enabled == 1 ]]
+        echo "knob HV_NATIVE_VIMAGE $enabled" >> "$input"
+        sleep 5
+        if tail -c "+$((offset+1))" "$log" | grep -F 'no knob HV_NATIVE_VIMAGE'; then exit 1; fi
+    fi
+    echo "$step" > "$dir/ack-$step"
+done

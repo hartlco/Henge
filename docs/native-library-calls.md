@@ -50,6 +50,8 @@ racing to modify the same data. The helper does not emulate instruction
 tracing, a guest allocator, stack growth or time spent inside the library.
 It cannot accelerate streaming zlib, a bundled codec or a framework that
 manages objects and callbacks. Image and color processing remain untouched.
+The [vImage workload study](vimage-convert.md) measures where real Mac
+frameworks use a converter and how calls differ from one task to another.
 
 ## Reproduce the comparison
 

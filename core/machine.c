@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "mmu.h"
+#include "native_calls.h"
 #include "sysreg.h"
 
 extern void hv_exit(void);
@@ -27,9 +28,14 @@ static int init_rest(HvMachine *m);
 
 int hv_knob[HV_K_COUNT];
 int hv_xjump_call;
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_STREAM_LOOPS", "HV_NATIVE_CALLS"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_JIT_SEGMENTS", "HV_TLB_FLUSH_ALL", "HV_STREAM_LOOPS", "HV_NATIVE_CALLS", "HV_PROFILE_VIMAGE"};
 
+static uint64_t proc_offs[5];
 static void knobs_init(void) {
+    proc_offs[0] = 0x3d8, proc_offs[1] = 0x18, proc_offs[2] = 0x5dd, proc_offs[3] = 0x4b0, proc_offs[4] = 0x1e6;
+    const char *e = getenv("HV_PROC_OFFS");
+    if (e) sscanf(e, "%lli,%lli,%lli", (long long *)&proc_offs[0], (long long *)&proc_offs[1], (long long *)&proc_offs[2]);
+    if ((e = getenv("HV_THREAD_QOS_OFFS"))) sscanf(e, "%lli,%lli", (long long *)&proc_offs[3], (long long *)&proc_offs[4]);
     for (int i = 0; i < HV_K_COUNT; i++)
         hv_knob[i] = getenv(hv_knob_names[i]) ? atoi(getenv(hv_knob_names[i])) : 0;
     if (getenv("HV_NO_RAS") && !*getenv("HV_NO_RAS")) hv_knob[HV_K_NO_RAS] = 1;
@@ -48,6 +54,11 @@ static void knobs_init(void) {
 }
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {
+    /* A measurement boundary must leave the translation cache warm. */
+    if (!strcmp(name, "HV_VIMAGE_MARK") && hv_knob[HV_K_PROFILE_VIMAGE] == 1) {
+        hv_vimage_mark(m, value);
+        return 1;
+    }
     for (int i = 0; i < HV_K_COUNT; i++)
         if (!strcmp(name, hv_knob_names[i])) {
             hv_knob[i] = value;
@@ -238,19 +249,24 @@ static int read_kva(HvCpu *cpu, uint64_t va, void *out, size_t n) {
     return 0;
 }
 
+/* The same best-effort attribution for periodic samples and vImage entries. */
+uint64_t hv_guest_process(HvCpu *cpu, char name[24]) {
+    uint64_t thread = cpu->tpidr_el1, tro, proc;
+    char raw[24];
+    if (!(cpu->sctlr_el1 & 1) || thread >> 48 != 0xffff ||
+        read_kva(cpu, thread + proc_offs[0], &tro, 8) || tro >> 48 != 0xffff ||
+        read_kva(cpu, tro + proc_offs[1], &proc, 8) || proc >> 48 != 0xffff ||
+        read_kva(cpu, proc + proc_offs[2], raw, sizeof raw - 1) || !raw[0]) return 0;
+    raw[sizeof raw - 1] = 0;
+    for (int i = 0; raw[i]; i++) if (raw[i] < 0x20 || raw[i] >= 0x7f) return 0;
+    memcpy(name, raw, sizeof raw);
+    return proc;
+}
+
 /* w: the time since the last sampling round (ticks), which this sample stands for. */
 static void proc_sample(HvCpu *cpu, uint64_t w) {
     HvPerCpu *p = cpu->pc_state;
     if (!p) return;
-    static uint64_t offs[5];
-    static int got;
-    if (!got) {
-        offs[0] = 0x3d8, offs[1] = 0x18, offs[2] = 0x5dd, offs[3] = 0x4b0, offs[4] = 0x1e6;
-        const char *e = getenv("HV_PROC_OFFS");
-        if (e) sscanf(e, "%lli,%lli,%lli", (long long *)&offs[0], (long long *)&offs[1], (long long *)&offs[2]);
-        if ((e = getenv("HV_THREAD_QOS_OFFS"))) sscanf(e, "%lli,%lli", (long long *)&offs[3], (long long *)&offs[4]);
-        got = 1;
-    }
     HvProcSample *t = p->procs;
     if (!t) {
         if (!(t = calloc(HV_PROC_SLOTS, sizeof *t))) return;
@@ -261,25 +277,17 @@ static void proc_sample(HvCpu *cpu, uint64_t w) {
         for (int i = 0; i < HV_PROC_SLOTS; i++) __atomic_store_n(&t[i].n, 0, __ATOMIC_RELAXED), t[i].el1 = t[i].low = 0, t[i].proc = 0;
         p->proc_gen = gen;
     }
-    uint64_t thread = cpu->tpidr_el1, tro = 0, proc = 0;
+    uint64_t thread = cpu->tpidr_el1, proc = 0;
     char name[24] = "?";
     int qos = 0, idle = __atomic_load_n(&p->in_wait, __ATOMIC_RELAXED);
     if (idle) {
         strlcpy(name, "(idle wait)", sizeof name); /* the guest's idle loop, waiting in place */
         proc = 1;
-    } else if (cpu->sctlr_el1 & 1 && thread >> 48 == 0xffff && !read_kva(cpu, thread + offs[0], &tro, 8) && tro >> 48 == 0xffff &&
-        !read_kva(cpu, tro + offs[1], &proc, 8) && proc >> 48 == 0xffff) {
-        char raw[24];
-        if (!read_kva(cpu, proc + offs[2], raw, sizeof raw - 1)) {
-            raw[sizeof raw - 1] = 0;
-            int ok = raw[0] != 0;
-            for (int i = 0; raw[i]; i++) ok &= raw[i] >= 0x20 && raw[i] < 0x7f;
-            if (ok) memcpy(name, raw, sizeof name);
-        }
+    } else if ((proc = hv_guest_process(cpu, name))) {
         uint32_t policy;
         int16_t base_pri;
         /* Only where the name read right: the offsets fit this kernel. */
-        if (name[0] != '?' && !read_kva(cpu, thread + offs[3], &policy, 4) && !read_kva(cpu, thread + offs[4], &base_pri, 2))
+        if (name[0] != '?' && !read_kva(cpu, thread + proc_offs[3], &policy, 4) && !read_kva(cpu, thread + proc_offs[4], &base_pri, 2))
             qos = hv_guest_qos(policy, base_pri);
     }
     if (!idle) { /* only the kicker writes these */
@@ -369,6 +377,13 @@ void hv_qos_pointer(HvMachine *m) {
 }
 
 static int init_rest(HvMachine *m) {
+    const char *prefix = getenv("HV_VIMAGE_PROCS");
+    for (int i = 0; prefix && *prefix && i < HV_VIMAGE_GROUPS; i++) {
+        size_t n = strcspn(prefix, ",");
+        if (!n || n >= sizeof m->vimage_procs[i]) break;
+        memcpy(m->vimage_procs[i], prefix, n);
+        prefix = prefix[n] ? prefix + n + 1 : NULL;
+    }
     qos_init(m);
     pthread_mutex_init(&m->big_mu, NULL);
     pthread_cond_init(&m->big_cv, NULL);

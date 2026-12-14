@@ -227,6 +227,10 @@ $(B)/bench_stream: tests/bench_stream.c | $(B)
 $(B)/bench_native_calls: tests/bench_native_calls.c | $(B)
 	$(CC) $(CFLAGS) -arch arm64 -mmacosx-version-min=13 $< -lz -o $@
 
+$(B)/bench_daily: tests/bench_daily.m | $(B)
+	$(CC) -Wall -Wextra -O2 -arch arm64 -mmacosx-version-min=13 -fobjc-arc $< -o $@ \
+	    -framework AppKit -framework ImageIO -framework PDFKit -framework WebKit -framework Accelerate
+
 test: all
 	@ulimit -s 65520; for t in $(TESTS); do echo "== $$t"; $$t || exit 1; done # a test keeps a whole HvCpu (2 MB of TLB and more) on its stack
 

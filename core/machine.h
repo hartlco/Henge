@@ -72,6 +72,12 @@ typedef struct HvNativeStats {
     uint64_t calls, handled, bytes, copied, unsupported, unmapped, interrupted, failed, ticks, zlib_ticks;
 } HvNativeStats;
 
+/* Observations at vImageConvert_AnyToAny entry, before guest execution. */
+#define HV_VIMAGE_GROUPS 12
+typedef struct HvVImageStats {
+    uint64_t calls, queries, unreadable, tiny, medium, large, pixels, rows, in_place, scratch;
+} HvVImageStats;
+
 /* Counters for --stats: where the time goes. */
 typedef struct HvStats {
     uint64_t blocks, translations, block_flushes;
@@ -141,6 +147,8 @@ typedef struct HvStats {
     uint64_t retrans_va, retrans_vapa; /* translations of a VA (and VA+PA) translated before: diagnostics */
     uint64_t helper[12];      /* by HV_OP_* */
     HvNativeStats native;
+    HvVImageStats vimage[1 + HV_VIMAGE_GROUPS]; /* all calls, then optional process groups */
+    uint64_t vimage_unknown;
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
     uint64_t wfi, wfi_ticks;  /* WFI exits, host ticks spent asleep */
 } HvStats;
@@ -258,6 +266,8 @@ typedef struct HvProcSample {
 #define HV_PROC_SLOTS 32
 /* --stats: the kicker, about once a millisecond: which guest process each running CPU has (not one asleep in WFI). */
 void hv_proc_sample_all(struct HvMachine *m);
+/* Best-effort XNU attribution. On failure return 0 and leave name alone. */
+uint64_t hv_guest_process(HvCpu *cpu, char name[24]);
 /* The QoS class xnu gives a guest thread (1 maintenance .. 6 user interactive), from its effective policy and base
    priority as thread_get_ipc_propagate_attr reads them. */
 int hv_guest_qos(uint32_t effective_policy, int base_pri);
@@ -448,6 +458,7 @@ typedef struct HvMachine {
        count (days of uptime) macOS 12 took the user as idle for that long and put itself to sleep while
        still starting up: its window server never drew. */
     uint64_t cntvoff;
+    char vimage_procs[HV_VIMAGE_GROUPS][24]; /* optional guest process prefixes */
     HvQos qos;           /* efficiency cores: see HvQos */
     int kernel_named; /* the guest kernel's version string has been looked for (print_stats) */
 } HvMachine;
@@ -563,7 +574,7 @@ int hv_ic_ivau_drops(void);
 /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
-enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_JITSEGS, HV_K_FLUSHALL, HV_K_STREAM_LOOPS, HV_K_NATIVE_CALLS, HV_K_COUNT };
+enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_JITSEGS, HV_K_FLUSHALL, HV_K_STREAM_LOOPS, HV_K_NATIVE_CALLS, HV_K_PROFILE_VIMAGE, HV_K_COUNT };
 extern int hv_knob[HV_K_COUNT];
 /* A direct branch to another page calls hv_xjump_call_thunk for the cache lookup and does the final branch itself,
    so the CPU predicts each site's target on its own instead of all of them at the thunk's one BR. HV_XJUMP_CALL=0:

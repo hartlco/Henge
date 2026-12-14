@@ -1,4 +1,5 @@
 /* Exercise the post-recognition helper with real stage-1 tables. */
+#include <Accelerate/Accelerate.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -105,8 +106,68 @@ static void reject(void) {
     reset();
 }
 
+static void check_profile(void) {
+    reset();
+    cpu.pc = VA(CODE) + 0x8b8;
+    cpu.x[0] = 1; /* An opaque converter must never be dereferenced. */
+    cpu.x[1] = VA(LENGTH) + PAGE - 16;
+    cpu.x[2] = VA(DST);
+    cpu.x[3] = 0;
+    cpu.x[4] = kvImageDoNotTile;
+    uint64_t plane[] = {VA(48), 1, 512, 2048}; /* No pixel mapping. */
+    memcpy(ram[LENGTH] + PAGE - 16, plane, 16);
+    memcpy(ram[6], plane + 2, 16);
+    memcpy(ram[10], plane, sizeof plane);
+    HvVImageStats *s = &hv_cpu_stats(&cpu)->vimage[0];
+    assert(!hv_knob[HV_K_PROFILE_VIMAGE]);
+    hv_vimage_observe(&cpu, cpu.pc, PA(CODE) >> 14);
+    assert(!s->calls && !hv_knob_set(&machine, "HV_VIMAGE_MARK", 0));
+    hv_knob[HV_K_PROFILE_VIMAGE] = 1;
+    uint32_t *insn = (uint32_t *)(ram[CODE] + 0x8b8);
+    insn[0] = 0xd503237f;
+    insn[1] = 0xa9ba6ffc;
+    HvBlock b = {.va = cpu.pc, .pa = PA(CODE) + 0x8b8};
+    assert(!hv_native_entry(&machine, &b, insn, 2)); /* Wrong page digest. */
+    uint32_t page = PA(CODE) >> 14;
+    hv_vimage_observe(&cpu, cpu.pc, page + 1);
+    assert(!s->calls);
+    uint64_t regs[31];
+    memcpy(regs, cpu.x, sizeof regs);
+    cpu.fpcr = 1 << 22;
+    cpu.fpsr = 1 << 4;
+    hv_fp_enter(&cpu);
+    hv_vimage_observe(&cpu, cpu.pc, page);
+    hv_fp_leave(&cpu);
+    assert(cpu.fpcr == (1 << 22) && cpu.fpsr == (1 << 4));
+    hv_fp_enter(&cpu);
+    assert(cpu.pc == b.va && !memcmp(regs, cpu.x, sizeof regs) && cpu.nzcv == 0xb0000000);
+    assert(s->calls == 1 && s->rows == 1 && s->in_place == 1 && s->tiny == 1);
+    assert(!memcmp(ram[10], plane, sizeof plane));
+    cpu.x[2] = cpu.x[1]; /* Aliased descriptors straddling noncontiguous pages. */
+    cpu.x[3] = 1;
+    for (unsigned i = 0; i < 2; i++) {
+        uint64_t h = 32 + i;
+        memcpy(ram[LENGTH] + PAGE - 8, &h, sizeof h);
+        hv_vimage_observe(&cpu, cpu.pc, page);
+    }
+    assert(s->medium == 1 && s->large == 1 && s->scratch == 2 && s->pixels == 512 * 66);
+    memset(ram[6], 0xff, 8);
+    hv_vimage_observe(&cpu, cpu.pc, page); /* Malformed dimensions. */
+    leaf[SRC] = 0;
+    hv_vimage_observe(&cpu, cpu.pc, page);
+    cpu.x[4] |= kvImageGetTempBufferSize;
+    hv_vimage_observe(&cpu, cpu.pc, page); /* A query needs no descriptor read. */
+    assert(s->unreadable == 2 && s->queries == 1 && s->calls == 6);
+    assert(hv_cpu_stats(&cpu)->vimage_unknown == 6 && !hv_cpu_stats(&cpu)->vimage[1].calls);
+    assert(!(cpu.pc_state->walk_seq & 1));
+    int flush = machine.flush_pending;
+    assert(hv_knob_set(&machine, "HV_VIMAGE_MARK", 42) && machine.flush_pending == flush);
+}
+
 int main(void) {
     /* A fresh VM honors the opt-out. Removing it restores the default. */
+    assert(!unsetenv("HV_PROFILE_VIMAGE"));
+    assert(!setenv("HV_VIMAGE_PROCS", "bench_daily,com.apple.WebKit", 1));
     assert(!setenv("HV_NATIVE_CALLS", "0", 1));
     assert(!hv_machine_init(&machine, 1 << 20));
     assert(hv_knob[HV_K_NATIVE_CALLS] == 0);
@@ -114,6 +175,8 @@ int main(void) {
     assert(!unsetenv("HV_NATIVE_CALLS"));
     assert(!hv_machine_init(&machine, 1 << 20));
     assert(hv_knob[HV_K_NATIVE_CALLS] == 1);
+    assert(!strcmp(machine.vimage_procs[0], "bench_daily") && !strcmp(machine.vimage_procs[1], "com.apple.WebKit"));
+    assert(!machine.vimage_procs[2][0]);
     assert(!hv_machine_add_ram(&machine, BASE, sizeof ram, ram, 0));
     hv_cpu_reset(&cpu, &machine);
     uint32_t state = 42;
@@ -201,6 +264,7 @@ int main(void) {
     assert(invoke());
     assert(!memcmp(ram[14], plain + PAGE - OUT_OFF, PAGE));
     for (int i = 0; i < PAGE; i++) assert(ram[9][i] == 0x5a);
+    check_profile();
     hv_machine_free(&machine);
     puts("native calls: ok");
     return 0;

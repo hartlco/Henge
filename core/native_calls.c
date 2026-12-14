@@ -1,5 +1,6 @@
 #include "native_calls.h"
 
+#include <Accelerate/Accelerate.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <mach/mach_time.h>
 #include <stdio.h>
@@ -9,42 +10,60 @@
 
 #include "dispatch.h"
 #include "mmu.h"
+#include "translate.h"
 
-/* uncompress in /usr/lib/libz.1.dylib. The dyld cache slide preserves
-   offsets within a page. A different layout or any changed byte is a miss. */
 /* Bound scratch space and interrupt latency. Larger calls lost at p95
    when a pending kick forced a second decode in the guest. */
 enum { PAGE = 1 << HV_TLB_PAGE_BITS, LIMIT = 32 * 1024 };
+
+/* The dyld cache slide preserves offsets within each page. Match the
+   complete page at translation time for both substitution and profiling. */
 static const struct {
-    unsigned offset;
+    unsigned offset, second, op;
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
 } entries[] = {
-    {0x34dc, { /* 15.6.1 (24G90) */
+    /* uncompress in /usr/lib/libz.1.dylib */
+    {0x34dc, 0xd10083ff, HV_OP_NATIVE, { /* 15.6.1 (24G90) */
         0x1b, 0xb2, 0x28, 0xa1, 0xb1, 0xb6, 0x11, 0xa8, 0xfc, 0x1b, 0xfe, 0x11, 0x65, 0xf7, 0xca, 0x87,
         0xcb, 0x1c, 0x71, 0x25, 0x49, 0x07, 0x70, 0x94, 0x95, 0xef, 0x19, 0x05, 0xe7, 0x5d, 0x81, 0x1d,
     }},
-    {0x04dc, { /* 15.8.3 (24H241) */
+    {0x04dc, 0xd10083ff, HV_OP_NATIVE, { /* 15.8.3 (24H241) */
         0x10, 0xde, 0x8c, 0x00, 0x08, 0x21, 0x80, 0x3d, 0x31, 0x9d, 0x24, 0x82, 0xdc, 0xa7, 0x17, 0x71,
         0x0f, 0xed, 0x25, 0xeb, 0x8f, 0x03, 0x74, 0xa4, 0x2d, 0xf9, 0x79, 0xf9, 0x40, 0x34, 0x30, 0xe0,
+    }},
+    /* vImageConvert_AnyToAny in Accelerate */
+    {0x08b8, 0xa9ba6ffc, HV_OP_VIMAGE_PROFILE, { /* 15.6.1 (24G90) */
+        0xac, 0xb1, 0xfb, 0x39, 0x85, 0xe2, 0xfd, 0xed, 0x35, 0xc3, 0x4c, 0xd5, 0x34, 0xb7, 0x12, 0xd7,
+        0x56, 0x78, 0xef, 0xb0, 0x93, 0x1e, 0xaa, 0x25, 0x13, 0x9a, 0x91, 0x3c, 0xed, 0xd6, 0x39, 0x14,
+    }},
+    {0x08b8, 0xa9ba6ffc, HV_OP_VIMAGE_PROFILE, { /* 15.8.3 (24H241) */
+        0x71, 0x18, 0xb2, 0x09, 0xab, 0xdf, 0xc2, 0x8f, 0xc9, 0x0f, 0x47, 0x38, 0x3c, 0xe8, 0xb2, 0xde,
+        0xae, 0x63, 0x6a, 0x73, 0xf2, 0x2d, 0xc0, 0x86, 0xc4, 0x48, 0xa9, 0x29, 0x31, 0x50, 0x6b, 0xf7,
     }},
 };
 
 int hv_native_entry(HvMachine *m, const HvBlock *b, const uint32_t *code, uint32_t avail) {
     unsigned off = b->va & (PAGE - 1);
     if (b->flags || b->va - 0x180000000ull >= 0x100000000ull ||
-        avail < 2 || code[0] != 0xd503237f || code[1] != 0xd10083ff ||
+        avail < 2 || code[0] != 0xd503237f ||
         (b->pa & (PAGE - 1)) != off || (b->pa >> HV_TLB_PAGE_BITS) > UINT32_MAX ||
         m->trace || m->watch_pa || m->watch_va ||
         m->stop_pc != ~0ull || m->stop_pc2 != ~0ull) return 0;
 
     /* lookup() has protected the page against code writes. The ordinary
        block generation handles invalidation, including chained entries. */
+    uint8_t hash[CC_SHA256_DIGEST_LENGTH];
+    int hashed = 0;
     for (unsigned i = 0; i < sizeof entries / sizeof *entries; i++) {
-        if (entries[i].offset != off) continue;
-        const uint8_t *page = hv_phys_ptr(m, b->pa - off, PAGE);
-        uint8_t hash[CC_SHA256_DIGEST_LENGTH];
-        return page && page + off == (const uint8_t *)code &&
-               CC_SHA256(page, PAGE, hash) && !memcmp(hash, entries[i].digest, sizeof hash);
+        if (entries[i].offset != off || entries[i].second != code[1]) continue;
+        int knob = entries[i].op == HV_OP_NATIVE ? HV_K_NATIVE_CALLS : HV_K_PROFILE_VIMAGE;
+        if (hv_knob[knob] != 1) continue;
+        if (!hashed) {
+            const uint8_t *page = hv_phys_ptr(m, b->pa - off, PAGE);
+            if (!page || page + off != (const uint8_t *)code || !CC_SHA256(page, PAGE, hash)) return 0;
+            hashed = 1;
+        }
+        if (!memcmp(hash, entries[i].digest, sizeof hash)) return entries[i].op;
     }
     return 0;
 }
@@ -104,6 +123,88 @@ static int append(HvCpu *cpu, Plan *p, uint64_t va, size_t len, HvAccess acc) {
 
 static void *ptr(HvCpu *cpu, Span span) {
     return hv_phys_ptr(cpu->m, span.pa, span.n);
+}
+
+/* The converter is an opaque guest object. Observe only the first source
+   and destination descriptors, never the converter, scratch or pixel data.
+   The arrays may alias, and a descriptor may straddle a page boundary. */
+typedef struct {
+    uint64_t data, height, width, row_bytes;
+} ImagePlane;
+
+static int read_plane(HvCpu *cpu, uint64_t va, ImagePlane *plane) {
+    Plan p = {0};
+    if ((va & 7) || !user_range(va, sizeof *plane) ||
+        !append(cpu, &p, va, sizeof *plane, HV_ACC_READ)) return 0;
+    uint8_t *dst = (uint8_t *)plane;
+    for (unsigned i = 0; i < p.count; i++) {
+        memcpy(dst, ptr(cpu, p.spans[i]), p.spans[i].n);
+        dst += p.spans[i].n;
+    }
+    return plane->data && plane->row_bytes && plane->height && plane->width &&
+           plane->width <= UINT32_MAX / plane->height;
+}
+
+static void count_conversion(HvVImageStats *s, int query, int readable,
+                             const ImagePlane *src, const ImagePlane *dst, int scratch) {
+    s->calls++;
+    if (query) {
+        s->queries++;
+    } else if (!readable) {
+        s->unreadable++;
+    } else {
+        uint64_t pixels = dst->width * dst->height;
+        s->pixels += pixels;
+        s->rows += dst->height == 1;
+        s->in_place += src->data == dst->data;
+        s->scratch += scratch;
+        if (pixels <= 512) s->tiny++;
+        else if (pixels <= 16384) s->medium++;
+        else s->large++;
+    }
+}
+
+void hv_vimage_observe(HvCpu *cpu, uint64_t pc, uint32_t page) {
+    if (hv_knob[HV_K_PROFILE_VIMAGE] != 1 || cpu->el || !cpu->pc_state ||
+        !(cpu->sctlr_el1 & 1) || ((cpu->tcr_el1 >> 14) & 3) != 2) return;
+    int query = cpu->x[4] & kvImageGetTempBufferSize;
+    ImagePlane src, dst;
+    hv_fp_leave(cpu);
+    hv_mmu_bulk_begin(cpu);
+    int mapped = entry_mapped(cpu, pc, page);
+    int readable = mapped && !query && read_plane(cpu, cpu->x[1], &src) && read_plane(cpu, cpu->x[2], &dst);
+    char name[24];
+    int grouped = mapped && cpu->m->vimage_procs[0][0];
+    int known = grouped && hv_guest_process(cpu, name);
+    hv_mmu_bulk_end(cpu);
+    if (mapped) {
+        HvStats *stats = hv_cpu_stats(cpu);
+        count_conversion(&stats->vimage[0], query, readable, &src, &dst, cpu->x[3] != 0);
+        if (grouped && !known) stats->vimage_unknown++;
+        for (int i = 0; known && i < HV_VIMAGE_GROUPS; i++) {
+            const char *prefix = cpu->m->vimage_procs[i];
+            if (!*prefix) break;
+            if (!strncmp(name, prefix, strlen(prefix))) {
+                count_conversion(&stats->vimage[i + 1], query, readable, &src, &dst, cpu->x[3] != 0);
+                break;
+            }
+        }
+    }
+    hv_fp_enter(cpu);
+}
+
+void hv_vimage_mark(const HvMachine *m, int mark) {
+    HvStats total;
+    hv_stats_total(m, &total);
+    for (int i = HV_VIMAGE_GROUPS; i >= 0; i--) {
+        const HvVImageStats *s = &total.vimage[i];
+        if (i && !s->calls) continue;
+        /* Print the overall counts last so readers can acknowledge the marker. */
+        fprintf(stderr, "vImage %s %d: group %d calls %llu queries %llu unreadable %llu tiny %llu medium %llu "
+                "large %llu pixels %llu rows %llu in_place %llu scratch %llu unknown %llu\n",
+                i ? "detail" : "mark", mark, i, s->calls, s->queries, s->unreadable, s->tiny, s->medium,
+                s->large, s->pixels, s->rows, s->in_place, s->scratch, total.vimage_unknown);
+    }
 }
 
 static int snapshot(HvCpu *cpu, Plan *p, uint64_t pc, uint32_t page, Bytef *src, uLong *cap, HvNativeStats *s) {
