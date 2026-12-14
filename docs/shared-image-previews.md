@@ -2,6 +2,8 @@
 
 In the macOS menu bar, open **Henge Helper → Preview Shared Images…**. Select up to 16 files in **My Shared Files**, including folders added in Henge. The Helper needs the AppleVirtIOFS disk and updates from the running Henge build. If the menu is missing, check the Helper version and the connection to Henge.
 
+For text from a screenshot or document, use [Recognize Text in Image…](image-paths.md#reading-a-document-or-screenshot). It opens selectable text and leaves the shared folder unchanged.
+
 **Use iPad for Previews** is checked by default in Henge Helper, just below **Preview Shared Images…**. Uncheck it to render new selections in macOS. The Helper remembers this choice between launches. In the file picker, **Render this batch on Mac** changes only the current run.
 
 A contact sheet fills as the images arrive. Once the batch finishes, use **Run on iPad** or **Run on Mac** to render the same selection again without changing the saved default. The panel shows the elapsed time and how many images each system rendered. Use **Choose Images…** or the menu command to change the selection. Cancelling the picker keeps the previous results. While work is in progress, the menu command brings the active batch forward.

@@ -1,5 +1,8 @@
 # Which Mac library calls would be worth moving to iPadOS?
 
+See [JPEG, channel permutations and reading text](image-paths.md) for
+the implementation and guest benchmarks that followed this survey.
+
 For [issue 55](https://github.com/hartlco/Henge/issues/55), **start with
 an explicit, reusable operation**. For documents, try recognizing text on
 a page through Henge Helper. For photos, measure a cache of the existing
