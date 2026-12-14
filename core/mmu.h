@@ -61,6 +61,8 @@ int hv_tlb_check_all(HvCpu *cpu); /* one page: stashes lose only its entries */
 void hv_ijc_drop_va(HvCpu *cpu, uint64_t va, int asid);
 /* Translated code's TLB miss: walk and fill without the full helper (see mmu.c). */
 int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags);
+/* Temporary input translation for a loop whose output uses the same slot. */
+void hv_tlb_stream_pair(HvCpu *cpu, uint64_t src, uint64_t dst);
 struct HvBlock;
 void hv_ijc_fill(HvCpu *cpu, struct HvBlock *b);
 int hv_ijc_fill_checked(HvCpu *cpu, struct HvBlock *b); /* only if the TLB still maps it (0: not cached) */

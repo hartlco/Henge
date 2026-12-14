@@ -146,6 +146,41 @@ int main(void) {
         failures++;
     }
 
+    /* A streaming loop's two pages share a slot. Check tagged user
+       addresses, permission changes and a physical remap of the input. */
+    {
+        uint32_t el = cpu.el;
+        cpu.el = 0;
+        pt_next = 2 * 65536;
+        cpu.ttbr0_el1 = alloc_table();
+        const uint64_t src = 0x34000000, dst = src + ((uint64_t)HV_TLB_SIZE << HV_TLB_PAGE_BITS);
+        const uint64_t tagged = src | 0xb400000000000000ull;
+        uint64_t *rd = map(cpu.ttbr0_el1, 14, 48, src, 3, PT_PA | PAGE | AF | AP(3), 0);
+        uint64_t *wr = map(cpu.ttbr0_el1, 14, 48, dst, 3, (PT_PA + 0x4000) | PAGE | AF | AP(1), 0);
+        HvTlbEntry *in = &cpu.tlb[hv_stream_scratch()];
+        HvTlbEntry *out = hv_tlb_ent(&cpu, (dst >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 0);
+        hv_tlb_stream_pair(&cpu, tagged, dst);
+        checks++;
+        if (in->read_tag != tagged - HV_TLB_ADJ || tagged + in->addend != (uintptr_t)pt ||
+            out->write_tag != dst - HV_TLB_ADJ || dst + out->addend != (uintptr_t)pt + 0x4000)
+            printf("  FAIL tagged stream mapping\n"), failures++;
+        *rd = (PT_PA + 0x8000) | PAGE | AF | AP(3);
+        *wr |= AP(2); /* now read-only */
+        hv_tlb_flush_va(&cpu, src);
+        hv_tlb_flush_va(&cpu, dst);
+        hv_tlb_stream_pair(&cpu, tagged, dst);
+        checks++;
+        if (in->read_tag != tagged - HV_TLB_ADJ || tagged + in->addend != (uintptr_t)pt + 0x8000 ||
+            out->write_tag != HV_TLB_INVALID)
+            printf("  FAIL stream remap or read-only output\n"), failures++;
+        *rd &= ~AP(1); /* now privileged */
+        hv_tlb_flush_va(&cpu, src);
+        hv_tlb_stream_pair(&cpu, tagged, dst);
+        checks++;
+        if (in->read_tag != HV_TLB_INVALID) printf("  FAIL privileged stream input\n"), failures++;
+        cpu.el = el;
+    }
+
     /* 4 KB granule, 39-bit TTBR0 (levels 1-3): pages, 2 MB and 1 GB blocks. */
     pt_next = 2 * 65536;
     uint64_t r4 = alloc_table();

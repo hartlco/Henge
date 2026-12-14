@@ -909,6 +909,9 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     switch (info->op) {
     case HV_OP_MEM:
         return hv_mem_emulate(cpu, info->insn, info->pc);
+    case HV_OP_STREAM:
+        hv_tlb_stream_pair(cpu, cpu->x[info->insn & 31], cpu->x[info->insn >> 5]);
+        return 0;
     case HV_OP_MRS:
         return hv_sysreg_mrs(cpu, info->insn, info->pc);
     case HV_OP_MSR:

@@ -55,6 +55,47 @@ between the ones that are.
 
 Guest and host both use 16 KB pages, so guest RAM maps onto host pages directly.
 
+### Native SIMD loops
+
+For short user-mode loops that read one buffer and write another, Henge can
+run the original ARM64 loads, vector operations and stores on host pointers.
+This covers patterns used by macOS memory copies and some Accelerate routines.
+The first iteration uses the usual translation. On a taken branch back to
+the start, Henge checks the input's read permission and the output's write
+permission, and counts how many complete iterations fit in both current pages.
+For a counter in a host register and a power-of-two decrement, it skips
+setup when the counter has fewer than four decrements left. The original
+branch decides when the loop ends.
+
+The translator accepts only fixed strides and operations that cannot observe
+the substituted pointers. It keeps the original access order even for
+overlapping buffers. Every iteration checks for pending exits and invalidated
+translations. Before leaving the loop Henge restores the guest addresses.
+Misses, device accesses and page crossings use the ordinary translation,
+which can take a fault at the original instruction. `HV_STREAM_LOOPS=0`
+disables the optimization. Kernel code, tracing and the forced slow memory
+path always use the ordinary translation.
+
+Buffers spaced a multiple of 256 MiB apart can map different pages to the
+same software TLB slot. In this case only, Henge walks the input page
+again and keeps that read mapping as scratch for one run. The output
+stays in the normal slot. Remote invalidation of **either** page clears
+that slot's write tag, which the loop checks every iteration. The scratch
+mapping is never looked up by a later run. Ordinary memory accesses use
+the same TLB index and instruction sequence as before.
+
+Run `make build/test_stream && build/test_stream` on an Apple silicon Mac
+for register, memory and exception checks. For timings, build
+`make build/bench_stream` and run the resulting macOS executable inside
+the guest. Compare identical runs with the setting off and on. On the Mac
+test host, `knob HV_STREAM_LOOPS 0` and `knob HV_STREAM_LOOPS 1` in
+`HV_INPUT_FILE` each clear the translation cache. The benchmark discards
+one warm-up per operation, prints milliseconds for the listed number of
+passes and calculates a CRC32 outside the timed interval. Repeated tiles
+and full 12-megapixel images exercise different working sets. The separate
+`vDSP-conflict` case places two 1 MiB buffers exactly 256 MiB apart. It
+measures that specific worst case and should be reported separately.
+
 ## Device model
 
 The machine follows the memory map and devices of QEMU's open-source `vmapple`

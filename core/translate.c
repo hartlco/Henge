@@ -115,6 +115,7 @@ typedef struct {
     uint8_t grole[HV_MAX_BLOCK_INSNS];  /* 1: its first access, 2: a later one */
     int32_t goff[HV_MAX_BLOCK_INSNS];   /* the access's address minus the base at the group's first */
     uint32_t after[HV_MAX_BLOCK_INSNS]; /* where each instruction's translation ends */
+    const uint32_t *code;               /* guest instructions from the block start */
     uint32_t cur_i;
     uint32_t copy_live;                 /* guest x6, x7 or x15 still in its own host register after copied instructions */
     uint32_t mem_live;                  /* copy_live as the load or store being translated found it */
@@ -857,6 +858,179 @@ static void put_hoisted_check(Emit *e, uint32_t bare, uint64_t target, uint64_t 
     if (!p0) cold_off(e);
 }
 
+/* A counted SIMD loop can run on host pointers as far as the nearer page
+   boundary. The ordinary translation does the first iteration (and any that
+   cannot use RAM directly). On its taken back edge we know the exact access
+   ranges to check for the next iteration, including earlier writebacks. */
+typedef struct {
+    int base, lo, hi, step; /* [lo, hi) relative to the incoming base */
+} Stream;
+
+#define STREAM_INSNS 64
+
+/* One input and one output. Only constant-offset vector memory, vector-only
+   arithmetic, pointer increments and one SUBS on a separate counter. Nothing
+   else can observe a host pointer, alter the stride, or use incoming NZCV.
+   Return the index of the SUBS, or -1 for an ordinary translation. */
+static int plan_stream(const uint32_t *body, uint32_t n, Stream s[2]) {
+    int subs = -1;
+    for (int i = 0; i < 2; i++) s[i] = (Stream){.base = -1, .lo = INT32_MAX, .hi = INT32_MIN};
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t w = body[i];
+        if ((w & 0x9e000000) == 0x0e000000 && !hv_gpr_fields(w)) continue; /* Advanced SIMD, no GPR */
+        int rn = (w >> 5) & 31;
+        if (rn == 31) return -1;
+        if ((w & 0x7fc00000) == 0x71000000 && (int)(w & 31) == rn) { /* subs w/xN, w/xN, #imm */
+            if (subs >= 0) return -1;
+            subs = (int)i;
+            continue;
+        }
+        if (is_stolen(rn)) return -1;
+        if ((w & 0xffc00000) == 0x91000000 && (int)(w & 31) == rn) { /* add xN, xN, #imm */
+            if (rn != s[0].base && rn != s[1].base) return -1;
+            s[rn == s[1].base ? 1 : 0].step += (w >> 10) & 4095;
+            continue;
+        }
+        HvMemOp op;
+        if (hv_classify(w) != HV_INSN_MEMORY || hv_mem_decode(w, &op) || !op.vec || op.rm != 31 ||
+            op.mode == HV_ADDR_REG || (op.kind != HV_MEM_SINGLE && op.kind != HV_MEM_PAIR &&
+                                       op.kind != HV_MEM_VEC_MULTI)) return -1;
+        Stream *p = &s[op.store];
+        if (p->base != -1 && p->base != rn) return -1;
+        p->base = rn;
+        int off = p->step + (op.mode == HV_ADDR_POST ? 0 : (int)op.imm);
+        if (off < p->lo) p->lo = off;
+        if (off + (int)op.bytes > p->hi) p->hi = off + (int)op.bytes;
+        if (op.mode == HV_ADDR_POST || op.mode == HV_ADDR_PRE) p->step += (int)op.imm;
+    }
+    if (subs < 0 || s[0].base == s[1].base) return -1;
+    int counter = body[subs] & 31;
+    for (int i = 0; i < 2; i++)
+        if (s[i].base < 0 || s[i].base == counter || s[i].step <= 0 || s[i].step > 256 || (s[i].step & (s[i].step - 1)) ||
+            s[i].hi - s[i].lo > GROUP_SPAN) return -1;
+    return subs;
+}
+
+static uint32_t stream_exit_check(Emit *e) {
+    put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 15); /* ldr w15, [x28, #exit_req] */
+    put(e, 0x35000000u | 15); /* cbnz w15 */
+    return e->n - 1;
+}
+
+static void put_stream_loop(Emit *e, const uint32_t *code, uint32_t n, uint32_t cond) {
+    if (n < 3 || n > STREAM_INSNS || (e->flags & (HV_BLOCK_EL1 | HV_BLOCK_FPOFF)) ||
+        e->slow_mem || e->no_ijc || e->m->trace || hv_knob[HV_K_TEST3]) return;
+
+    Stream s[2];
+    uint32_t body[STREAM_INSNS];
+    memcpy(body, code, n * sizeof *body); /* emit exactly the words we checked */
+    int subs = plan_stream(body, n, s);
+    if (subs < 0) return;
+    int counter = body[subs] & 31;
+
+    /* x6 and x7 keep the TLB slots, x15 is scratch. Borrow two registers
+       for the remaining iteration counts and, if needed, another for a
+       counter that normally lives in the HvCpu, e.g. x6 in vDSP. */
+    uint32_t used = 1u << 6 | 1u << 7 | 1u << 15 | 1u << counter | 1u << s[0].base | 1u << s[1].base;
+    uint8_t room[3];
+    int nr = is_stolen(counter) ? 3 : 2;
+    for (int i = 0; i < nr; i++) room[i] = pick(&used);
+    uint32_t fallthrough = e->n;
+    put(e, 0x54000000u | (cond ^ 1));
+    /* Avoid setup for short copies. This is only a cost estimate. The
+       actual stopping condition is always the guest's own branch. */
+    uint32_t small = 0, dec = (body[subs] >> 10) & 4095;
+    if (!is_stolen(counter) && dec && !(dec & (dec - 1))) {
+        put(e, UBFM_X(15, counter, __builtin_ctz(dec) + 2, 63)); /* fewer than four decrements */
+        small = e->n;
+        put(e, CBZ_X(15));
+    }
+    uint32_t skip = stream_exit_check(e);
+    put_tlb_slot(e, 6, s[0].base, 0);
+    put_tlb_slot(e, 7, s[1].base, 0);
+    /* Different pages sharing a slot: get a one-use input mapping before
+       borrowing any guest registers. Even then check both ranges below. */
+    put(e, SUB_X(15, 6, 7));
+    uint32_t distinct = e->n;
+    put(e, CBNZ_X(15));
+    put(e, 0xca000000u | s[0].base << 16 | s[1].base << 5 | 15); /* eor */
+    put(e, UBFM_X(15, 15, HV_TLB_PAGE_BITS, 63));
+    uint32_t same = e->n;
+    put(e, CBZ_X(15));
+    put_helper(e, e->cur_pc, s[0].base | s[1].base << 5, HV_OP_STREAM);
+    put_add_imm(e, 6, 28, hv_stream_scratch() * sizeof(HvTlbEntry));
+    put_tlb_slot(e, 7, s[1].base, 0);
+    link_here(e, distinct, 0);
+    link_here(e, same, 0);
+    spill(e, room, nr);
+    uint32_t miss[6], nm = 0;
+    const uint32_t tag[] = {HV_CPU_TLB, HV_CPU_TLB + 8};
+    for (int i = 0; i < 2; i++) {
+        int slot = 6 + i, r = room[i];
+        put(e, LDR_X(15, slot, tag[i]));
+        miss[nm++] = e->n;
+        put(e, 0x36000000u | 15); /* tbz x15, #0: invalid */
+        /* Check both ends against this tag, without disturbing NZCV on
+           failure. A negative displacement may reach into the prior page. */
+        put(e, SUB_X(r, s[i].base, 15));
+        put_add_imm(e, r, r, s[i].lo - HV_TLB_ADJ);
+        put(e, UBFM_X(15, r, HV_TLB_PAGE_BITS, 63));
+        miss[nm++] = e->n;
+        put(e, CBNZ_X(15));
+        put_add_imm(e, r, r, s[i].hi - s[i].lo - 1);
+        put(e, UBFM_X(15, r, HV_TLB_PAGE_BITS, 63));
+        miss[nm++] = e->n;
+        put(e, CBNZ_X(15));
+        /* Further complete iterations = (page mask - last byte) / step. */
+        put(e, 0xd2400000u | (HV_TLB_PAGE_BITS - 1) << 10 | r << 5 | r); /* eor r, r, #0x3fff */
+        put(e, UBFM_X(r, r, (uint32_t)__builtin_ctz(s[i].step), 63));
+    }
+    int left = room[0], tmp = room[1];
+    /* All checks passed. The loop's SUBS will set NZCV. */
+    put(e, 0xeb00001fu | tmp << 16 | left << 5); /* cmp left, tmp */
+    put(e, 0x9a803000u | tmp << 16 | left << 5 | left); /* csel left, left, tmp, lo */
+    for (int i = 0; i < 2; i++) {
+        put(e, LDR_X(15, (6 + i), HV_CPU_TLB + 24));
+        put(e, ADD_LSL(s[i].base, s[i].base, 15, 0));
+    }
+    if (is_stolen(counter)) put(e, LDR_X(room[2], 28, slot_of(counter)));
+    uint32_t again = e->n;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t w = body[i];
+        if (is_stolen(counter) && (int)i == subs)
+            w = (w & ~1023u) | room[2] << 5 | room[2];
+        put(e, w);
+    }
+
+    /* Only this CPU can refill these slots or change the addends, and
+       nothing here calls out. Other CPUs can invalidate either tag. Check
+       both low bits and clear the result on page-count underflow. */
+    _Static_assert((HV_TLB_ADJ & 1) && !(HV_TLB_INVALID & 1), "only valid TLB tags are odd");
+    put_add_imm(e, left, left, -1);
+    uint32_t requested = stream_exit_check(e);
+    put(e, LDR_X(15, 6, tag[0]));
+    put(e, LDR_X(tmp, 7, tag[1]));
+    put(e, 0x8a000000u | tmp << 16 | 15 << 5 | 15); /* and x15, x15, tmp */
+    put(e, 0x8a60fc00u | left << 16 | 15 << 5 | 15); /* bic x15, x15, left, lsr #63 */
+    uint32_t stop = e->n;
+    put(e, 0x36000000u | 15); /* tbz x15, #0, stop */
+    put(e, 0x54000000u | cond);
+    patch_branch(&e->w[e->n - 1], (int64_t)again - (e->n - 1));
+    link_here(e, stop, 0);
+    link_here(e, requested, 0);
+    if (is_stolen(counter)) put(e, STR_X(room[2], 28, slot_of(counter)));
+    for (int i = 0; i < 2; i++) {
+        put(e, LDR_X(15, (6 + i), HV_CPU_TLB + 24));
+        put(e, SUB_X(s[i].base, s[i].base, 15));
+    }
+    for (uint32_t i = 0; i < nm; i++) link_here(e, miss[i], 0);
+    unspill(e, room, nr);
+    link_here(e, skip, 0);
+    if (small) link_here(e, small, 0);
+    link_here(e, fallthrough, 0);
+    /* The original conditional branch now handles exits and page changes. */
+}
+
 /* Ends the block (returns 1), or 0 for a conditional branch the block goes on past. */
 static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     if ((insn & 0x7c000000) == 0x14000000) { /* B, BL */
@@ -869,12 +1043,15 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         return 1;
     }
     if ((insn & 0xff000000) == 0x54000000) { /* B.cond, BC.cond */
-        uint64_t target = pc + (sext((insn >> 5) & 0x7ffff, 19) << 2);
+        uint64_t target = pc + sext((insn >> 5) & 0x7ffff, 19) * 4;
         uint32_t cond = insn & 0xf;
         if (cond >= 14) {
             put_branch_exit(e, target, 1);
             return 1;
         }
+        if (target == pc - 4ull * e->cur_i && !(insn & 16) && hv_knob[HV_K_STREAM_LOOPS] &&
+            target != e->m->stop_pc && target != e->m->stop_pc2)
+            put_stream_loop(e, e->code, e->cur_i, cond);
         int hoist = hoist_check(e, target, pc);
         if (hoist) put_hoisted_check(e, 0x54000000u | cond, target, pc);
         put(e, 0x54000000u | cond);
@@ -2236,6 +2413,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->page = b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
     e->no_ijc = !m->chain;
     e->m = m;
+    e->code = code;
     e->nogroup = nogroup;
     e->u_live = e->u_prev = 0;
     e->copy_live = 0;

@@ -115,7 +115,7 @@ typedef struct HvCpu {
     uint64_t cntv_cval;      /* 0x578 */
     /* 0x580: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing.
-       [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
+       Table 3 holds no cached translations. Entry 0 is scratch for hv_tlb_stream_pair. */
     HvTlbEntry tlb[HV_TLB_SIZE * 4] __attribute__((aligned(128))); /* four tables; where an entry is: hv_tlb_code */
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from the HvCpu, as the
@@ -332,6 +332,7 @@ extern int hv_tlb_tmajor;
 static inline uint32_t hv_tlb_code(uint32_t slot, int table) {
     return hv_tlb_tmajor ? (uint32_t)table << HV_TLB_BITS | slot : slot << 2 | (uint32_t)table;
 }
+static inline uint32_t hv_stream_scratch(void) { return hv_tlb_code(0, 3); }
 static inline HvTlbEntry *hv_tlb_ent(HvCpu *cpu, uint32_t slot, int table) { return &cpu->tlb[hv_tlb_code(slot, table)]; }
 
 #endif

@@ -788,6 +788,38 @@ static void walk_end(HvCpu *cpu) {
     if (cpu->pc_state) __atomic_add_fetch(&cpu->pc_state->walk_seq, 1, __ATOMIC_RELEASE);
 }
 
+/* Buffers a multiple of 256 MiB apart can evict each other on every load
+   and store. Keep the output in the normal EL0 slot, with the usual code,
+   ROM and watchpoint protections. Use one otherwise unused entry as scratch
+   for this run's input only. Never reuse it, even for the same addresses.
+
+   Both pages MUST have the same slot. A remote TLBI of either invalidates
+   that whole slot regardless of the tag (hv_tlbi_drop_remote_va/range).
+   The loop retests the write tag every iteration and cannot refill it.
+   Bracket both walks together so an invalidation racing setup sees them. */
+void hv_tlb_stream_pair(HvCpu *cpu, uint64_t src, uint64_t dst) {
+    HvTlbEntry *in = &cpu->tlb[hv_stream_scratch()];
+    in->read_tag = HV_TLB_INVALID;
+    if (cpu->el || (((src ^ dst) >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1))) return;
+    uint32_t slot = (dst >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+    HvTlbEntry *out = hv_tlb_ent(cpu, slot, 0);
+    walk_begin(cpu, HV_WALK_ANY);
+    HvWalk w;
+    hv_mmu_walk(cpu, src, HV_ACC_READ, 0, &w);
+    if (!w.fsc && w.r && w.block_size > PAGE_MASK) {
+        void *page = hv_phys_ptr(cpu->m, w.pa & ~PAGE_MASK, PAGE_MASK + 1);
+        if (page) {
+            in->read_tag = (src & ~PAGE_MASK) - HV_TLB_ADJ;
+            in->addend = (int64_t)((uint64_t)(uintptr_t)page - (src & ~PAGE_MASK));
+            if (out->write_tag != (dst & ~PAGE_MASK) - HV_TLB_ADJ) {
+                hv_mmu_walk(cpu, dst, HV_ACC_WRITE, 0, &w);
+                if (!w.fsc) tlb_fill(cpu, dst, 0, &w);
+            }
+        }
+    }
+    walk_end(cpu);
+}
+
 static HvRam *ram_of_host(HvMachine *m, const uint8_t *host);
 
 uint32_t hv_mmu_access(HvCpu *cpu, uint64_t va, HvAccess acc, int el, uint64_t *pa) {
