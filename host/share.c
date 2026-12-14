@@ -1164,16 +1164,20 @@ static int serve_henge(Conn *c, Request *r) {
             return respond_empty(c, r, 400, "Bad Request");
         }
         size_t length;
-        char reply[256], *body = body_small(c, r, &length);
+        char *body = body_small(c, r, &length);
         if (!body) return -1;
-        int status = hv_preview_handle(root, preview_folder, body, length, reply, sizeof reply);
+        char *reply = malloc(HV_PREVIEW_REPLY);
+        int status = reply ? hv_preview_handle(root, preview_folder, body, length, reply, HV_PREVIEW_REPLY) : 503;
         free(body);
-        if (status == 204) return respond_empty(c, r, 204, "No Content");
-        if (status != 200) {
-            fprintf(stderr, "henge: preview unavailable (%d)\n", status);
-            return respond_empty(c, r, status, "Preview unavailable");
+        if (status == 200) {
+            int rc = respond(c, r, 200, "OK", "Content-Type: application/json\r\n", reply, strlen(reply));
+            free(reply);
+            return rc;
         }
-        return respond(c, r, 200, "OK", "Content-Type: application/json\r\n", reply, strlen(reply));
+        free(reply);
+        if (status == 204) return respond_empty(c, r, 204, "No Content");
+        fprintf(stderr, "henge: preview unavailable (%d)\n", status);
+        return respond_empty(c, r, status, "Preview unavailable");
     }
     if (!strcmp(what, "status") && !strcmp(r->method, "GET")) return status_get(c, r);
     if (!strcmp(what, "sleep") && !strcmp(r->method, "POST")) return sleep_post(c, r);

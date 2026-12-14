@@ -10,7 +10,7 @@ DEV = $(B)/pvg_lite.o $(B)/pvg_metal.o $(B)/pvg_hash.o $(B)/platform.o $(B)/seri
       $(B)/virtio.o $(B)/virtio_blk.o $(B)/virtio_net.o $(B)/virtio_input.o $(B)/virtio_snd.o $(B)/virtio_usb.o $(B)/virtio_balloon.o $(B)/virtio_vt.o $(B)/vt_bench.o $(B)/vt_api.o $(B)/vt_host.o $(B)/vt_encoder.o $(B)/vt_direct.o $(B)/virtio_fs.o $(B)/virtio_power.o $(B)/xhci.o $(B)/vmapple.o $(B)/aes.o $(B)/pl061.o $(B)/metallib.o
 ENGINE = $(CORE) $(HOST)
 VIDEO_LIBS = -framework VideoToolbox -framework CoreVideo -framework CoreMedia
-METAL_LIBS = $(VIDEO_LIBS) -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers
+METAL_LIBS = $(VIDEO_LIBS) -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework ImageIO -framework Vision -framework UniformTypeIdentifiers
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem $(B)/test_stream $(B)/test_native_calls \
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_csr $(B)/test_shutdown $(B)/test_net_wait $(B)/test_share $(B)/test_preview \
@@ -67,8 +67,8 @@ $(B)/henge-agent.gz: $(B)/henge-agent
 
 # Henge Helper, the menu bar app inside macOS (tools/henge-helper.m), as share.c serves it: Henge Helper.app in a
 # .tar.gz, ad hoc signed. Its version is a hash of its sources, so any change reaches each Mac (it updates itself).
-PREVIEW_LIBS = -framework Foundation -framework ImageIO -framework CoreGraphics -framework UniformTypeIdentifiers
-HELPER_SRC = tools/henge-helper.m tools/guest-preview.m tools/guest-preview.h host/preview.m host/preview.h tools/guest-sleep.h tools/henge-helper-Info.plist tools/guest-quiet-mac.sh
+PREVIEW_LIBS = -framework Foundation -framework ImageIO -framework Vision -framework CoreGraphics -framework UniformTypeIdentifiers
+HELPER_SRC = tools/henge-helper.m tools/guest-preview.m tools/guest-preview.h tools/guest-request.h host/preview.m host/preview.h tools/guest-sleep.h tools/henge-helper-Info.plist tools/guest-quiet-mac.sh
 HELPER_VERSION = 1.$(shell cat $(HELPER_SRC) | shasum | cut -c1-8)
 $(B)/henge-helper.tar.gz: $(HELPER_SRC)
 	@rm -rf $(B)/helper && mkdir -p "$(B)/helper/Henge Helper.app/Contents/MacOS" "$(B)/helper/Henge Helper.app/Contents/Resources"
@@ -91,7 +91,7 @@ $(B)/share.o: host/share.c host/share.h host/preview.h | $(B)
 
 $(B)/hengevm: host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_wait.o $(B)/dns_proxy.o $(B)/share.o $(B)/preview.o $(B)/kwindow_probe.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a
 	$(CC) $(CFLAGS) host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_wait.o $(B)/dns_proxy.o $(B)/share.o $(B)/preview.o $(B)/kwindow_probe.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a -lz -lcompression -framework Foundation -framework CFNetwork -framework Security -framework SystemConfiguration -framework IOKit $(SLIRP_LIBS) -framework AudioToolbox -framework ParavirtualizedGraphics -framework Metal -framework IOSurface \
-	    -framework Foundation -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -framework CoreFoundation \
+	    -framework Foundation -framework CoreGraphics -framework ImageIO -framework Vision -framework UniformTypeIdentifiers -framework CoreFoundation \
 	    -framework AppKit -framework QuartzCore $(VIDEO_LIBS) -o $@
 
 # mmu.c: no SIMD (hv_tlb_refill runs with the guest's SIMD registers live).
@@ -149,7 +149,7 @@ $(B)/test_preview: tests/test_preview.m $(B)/preview.o
 	$(CC) $(CFLAGS) -fobjc-arc $^ $(PREVIEW_LIBS) -o $@
 
 # Opens real windows. Run separately in a graphical Mac session.
-$(B)/test_guest_previews: tests/test_guest_previews.m tools/guest-preview.m tools/guest-preview.h host/preview.m host/preview.h | $(B)
+$(B)/test_guest_previews: tests/test_guest_previews.m tools/guest-preview.m tools/guest-preview.h tools/guest-request.h host/preview.m host/preview.h | $(B)
 	$(CC) $(CFLAGS) -mmacosx-version-min=13.0 -Itools -fobjc-arc $(filter %.m,$^) $(PREVIEW_LIBS) -framework AppKit -o $@
 	codesign -f -s - $@
 

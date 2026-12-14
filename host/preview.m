@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <Vision/Vision.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdatomic.h>
@@ -46,17 +47,19 @@ static bool available(unsigned start) {
     return !suspended && start == generation;
 }
 
-// Permit just JPEG and HEIC decodes. For camera RAW ask for an embedded
-// thumbnail only. Never ask the host to develop the original.
-static NSData *thumbnail(NSData *data, unsigned start) {
+// Decode an oriented, bounded image. RAW previews only use embedded
+// thumbnails. Recognition also supports screenshots, but never RAW files.
+static CGImageRef copyImage(NSData *data, unsigned start, BOOL recognize) {
     NSDictionary *options = @{(id)kCGImageSourceShouldCache: @NO};
     CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, (__bridge CFDictionaryRef)options);
-    if (!src) return nil;
+    if (!src) return NULL;
     NSString *type = (__bridge NSString *)CGImageSourceGetType(src);
     UTType *uti = type ? [UTType typeWithIdentifier:type] : nil;
     BOOL raw = [uti conformsToType:UTTypeRAWImage];
     CGImageRef image = NULL;
-    if (raw || [uti conformsToType:UTTypeJPEG] || [uti conformsToType:UTTypeHEIC]) {
+    size_t limit = recognize ? 2560 : 1280;
+    if ((recognize ? [uti conformsToType:UTTypePNG] : raw) ||
+        [uti conformsToType:UTTypeJPEG] || [uti conformsToType:UTTypeHEIC]) {
         size_t index = CGImageSourceGetPrimaryImageIndex(src);
         NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, index, NULL));
         uint64_t w = [props[(id)kCGImagePropertyPixelWidth] unsignedLongLongValue];
@@ -64,18 +67,26 @@ static NSData *thumbnail(NSData *data, unsigned start) {
         if (w && h && w <= 20000 && h <= 20000 && w * h <= 110000000 && available(start)) {
             options = @{(id)kCGImageSourceCreateThumbnailFromImageAlways: @(!raw),
                         (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
-                        (id)kCGImageSourceThumbnailMaxPixelSize: @1280,
+                        (id)kCGImageSourceThumbnailMaxPixelSize: @(limit),
                         (id)kCGImageSourceShouldCacheImmediately: @YES};
             image = CGImageSourceCreateThumbnailAtIndex(src, index, (__bridge CFDictionaryRef)options);
         }
     }
     CFRelease(src);
+    if (image && (CGImageGetWidth(image) > limit || CGImageGetHeight(image) > limit || !available(start))) {
+        CGImageRelease(image);
+        return NULL;
+    }
+    return image;
+}
+
+static NSData *thumbnail(NSData *data, unsigned start) {
+    CGImageRef image = copyImage(data, start, NO);
     if (!image) return nil;
     size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
     // Flatten into SDR sRGB. Don't copy private EXIF/GPS or rotate twice.
     CGColorSpaceRef rgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef ctx = width <= 1280 && height <= 1280 && available(start) ?
-        CGBitmapContextCreate(NULL, width, height, 8, 0, rgb, (CGBitmapInfo)kCGImageAlphaNoneSkipLast) : NULL;
+    CGContextRef ctx = CGBitmapContextCreate(NULL, width, height, 8, 0, rgb, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
     CGColorSpaceRelease(rgb);
     if (ctx) CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), image);
     CGImageRelease(image);
@@ -94,6 +105,24 @@ static NSData *thumbnail(NSData *data, unsigned start) {
     }
     CGImageRelease(image);
     return ok && out.length && out.length <= HV_PREVIEW_JPEG_MAX ? out : nil;
+}
+
+static NSData *recognizeText(NSData *data, unsigned start, BOOL accurate) {
+    CGImageRef image = copyImage(data, start, YES);
+    if (!image) return nil;
+    VNRecognizeTextRequest *request = [VNRecognizeTextRequest new];
+    request.recognitionLevel = accurate ? VNRequestTextRecognitionLevelAccurate : VNRequestTextRecognitionLevelFast;
+    if (@available(macOS 13, iOS 16, *)) request.automaticallyDetectsLanguage = YES;
+    VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:image options:@{}];
+    CGImageRelease(image);
+    if (!available(start) || ![handler performRequests:@[request] error:NULL]) return nil;
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (VNRecognizedTextObservation *observation in request.results) {
+        NSString *line = [observation topCandidates:1].firstObject.string;
+        if (line.length) [lines addObject:line];
+    }
+    return [NSJSONSerialization dataWithJSONObject:@{@"text":[lines componentsJoinedByString:@"\n"]}
+                                            options:0 error:NULL];
 }
 
 static int openInput(int root, HvPreviewFolder extra, NSString *path) {
@@ -119,14 +148,22 @@ static int render(int root, HvPreviewFolder extra, NSDictionary *job, char *repl
     uint64_t then = clock_gettime_nsec_np(CLOCK_MONOTONIC);
     unsigned start = generation;
     NSString *path = job[@"path"], *batch = job[@"batch"];
-    if (![path isKindOfClass:NSString.class] || ![batch isKindOfClass:NSString.class] ||
-        ![[[NSUUID alloc] initWithUUIDString:batch].UUIDString isEqual:batch]) return 400;
-    for (NSString *key in @[@"slot", @"size", @"seconds", @"nanos", @"changed", @"changedNanos"]) {
+    BOOL recognize = [job[@"op"] isEqual:@"recognize"];
+    if (![path isKindOfClass:NSString.class]) return 400;
+    if (recognize && job[@"quality"] && ![job[@"quality"] isEqual:@"fast"] && ![job[@"quality"] isEqual:@"accurate"]) return 400;
+    if (!recognize && (![batch isKindOfClass:NSString.class] ||
+        ![[[NSUUID alloc] initWithUUIDString:batch].UUIDString isEqual:batch])) return 400;
+    for (NSString *key in @[@"size", @"seconds", @"nanos", @"changed", @"changedNanos"]) {
         NSNumber *n = job[key];
         if (![n isKindOfClass:NSNumber.class] || ![n isEqualToNumber:@(n.longLongValue)]) return 400;
     }
-    long long slot = [job[@"slot"] longLongValue];
-    if (slot < 1 || slot > HV_PREVIEW_COUNT) return 400;
+    long long slot = 0;
+    if (!recognize) {
+        NSNumber *index = job[@"slot"];
+        if (![index isKindOfClass:NSNumber.class] || ![index isEqualToNumber:@(index.longLongValue)]) return 400;
+        slot = index.longLongValue;
+        if (slot < 1 || slot > HV_PREVIEW_COUNT) return 400;
+    }
     if (!available(start)) return 503;
 
     int fd = openInput(root, extra, path);
@@ -151,9 +188,9 @@ static int render(int root, HvPreviewFolder extra, NSDictionary *job, char *repl
     close(fd);
     if (!available(start)) return 503;
     if (pos != (size_t)st.st_size) return 409;
-    NSData *jpeg = thumbnail(data, start);
+    NSData *result = recognize ? recognizeText(data, start, [job[@"quality"] isEqual:@"accurate"]) : thumbnail(data, start);
     if (!available(start)) return 503;
-    if (!jpeg) return 415;
+    if (!result) return 415;
 
     // Re-resolve after decoding to catch replacement or a share being revoked.
     fd = openInput(root, extra, path);
@@ -166,6 +203,13 @@ static int render(int root, HvPreviewFolder extra, NSDictionary *job, char *repl
         now.st_ctimespec.tv_nsec == st.st_ctimespec.tv_nsec;
     close(fd);
     if (!same) return 409;
+    if (recognize) {
+        if (result.length >= capacity || result.length >= HV_PREVIEW_REPLY) return 413;
+        memcpy(reply, result.bytes, result.length);
+        reply[result.length] = 0;
+        return 200;
+    }
+    NSData *jpeg = result;
 
     // The caller can only choose a slot in an existing batch under the main
     // share. Publish atomically and never replace a file (even a symlink).
@@ -222,7 +266,8 @@ int hv_preview_handle(const char *root, HvPreviewFolder extra, const void *body,
         id job = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
         if ([job isKindOfClass:NSDictionary.class] && [job[@"op"] isEqual:@"complete"]) {
             status = report(job);
-        } else if ([job isKindOfClass:NSDictionary.class] && [job[@"op"] isEqual:@"render"]) {
+        } else if ([job isKindOfClass:NSDictionary.class] &&
+                   ([job[@"op"] isEqual:@"render"] || [job[@"op"] isEqual:@"recognize"])) {
             int dir = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
             if (dir >= 0) {
                 status = render(dir, extra, job, reply, capacity);

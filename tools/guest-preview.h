@@ -8,3 +8,7 @@ typedef NSData *(^HengePreviewRequest)(NSData *body, int *status);
 @property(class) BOOL useIPadByDefault;
 - (void)chooseFrom:(NSString *)root request:(HengePreviewRequest)request;
 @end
+
+@interface HengeTextRecognition : NSObject <NSWindowDelegate>
+- (void)chooseFrom:(NSString *)root request:(HengePreviewRequest)request;
+@end

@@ -106,7 +106,10 @@ int main(void) {
         assert(!symlink(card.fileSystemRepresentation, [root stringByAppendingPathComponent:@"link"].fileSystemRepresentation));
         assert(!symlink(heic.fileSystemRepresentation, [root stringByAppendingPathComponent:@"file"].fileSystemRepresentation));
         for (NSString *path in @[heic, @"../External/test.heic", @"link/test.heic", @"file", @"file\0more", @"./test.jpg"]) {
-            assert(render(job(heic, path, 2)) != 200);
+            j = job(heic, path, 2);
+            assert(render(j) != 200);
+            j[@"op"] = @"recognize";
+            assert(render(j) != 200);
         }
         remaining = 1; // Card disappears between opening and publication.
         j = job(heic, @"Card/test.heic", 2);
@@ -115,7 +118,16 @@ int main(void) {
         assert(render(j) == 200);
         NSString *bad = [root stringByAppendingPathComponent:@"bad.jpg"];
         assert([@"broken" writeToFile:bad atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
-        assert(render(job(bad, @"bad.jpg", 3)) == 415);
+        j = job(bad, @"bad.jpg", 3);
+        assert(render(j) == 415);
+        j[@"op"] = @"recognize";
+        [j removeObjectsForKeys:@[@"slot", @"batch"]];
+        j[@"quality"] = @42;
+        assert(render(j) == 400);
+        j[@"quality"] = @"fast";
+        assert(render(j) == 415);
+        j[@"nanos"] = @(-1);
+        assert(render(j) == 409);
         assert(!truncate(bad.fileSystemRepresentation, HV_PREVIEW_MAX_BYTES + 1));
         assert(render(job(bad, @"bad.jpg", 3)) == 409);
         NSString *occupied = [out stringByAppendingPathComponent:@"03.jpg"];

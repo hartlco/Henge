@@ -127,29 +127,38 @@ static NSTextField *label(NSView *view, NSRect frame, NSString *text) {
 
 // Gather all versions before the first decode so a later slot cannot silently
 // pick up a file changed while the earlier ones were being rendered.
-static NSData *jobBody(NSString *root, NSString *path, NSString *batch, NSUInteger slot) {
+static NSData *jobBody(NSString *root, NSString *path, NSString *batch, NSUInteger slot, BOOL accurate) {
     struct stat st;
     if (lstat([root stringByAppendingPathComponent:path].fileSystemRepresentation, &st) ||
         !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > HV_PREVIEW_MAX_BYTES) return nil;
-    NSDictionary *job = @{@"op":@"render", @"path":path, @"batch":batch, @"slot":@(slot), @"size":@(st.st_size),
-                          @"seconds":@(st.st_mtimespec.tv_sec), @"nanos":@(st.st_mtimespec.tv_nsec),
-                          @"changed":@(st.st_ctimespec.tv_sec), @"changedNanos":@(st.st_ctimespec.tv_nsec)};
+    NSMutableDictionary *job = [@{@"op":batch ? @"render" : @"recognize", @"path":path, @"size":@(st.st_size),
+                                  @"seconds":@(st.st_mtimespec.tv_sec), @"nanos":@(st.st_mtimespec.tv_nsec),
+                                  @"changed":@(st.st_ctimespec.tv_sec), @"changedNanos":@(st.st_ctimespec.tv_nsec)} mutableCopy];
+    if (batch) {
+        job[@"batch"] = batch;
+        job[@"slot"] = @(slot);
+    } else {
+        job[@"quality"] = accurate ? @"accurate" : @"fast";
+    }
     return [NSJSONSerialization dataWithJSONObject:job options:0 error:NULL];
 }
 
-static NSDictionary *renderOne(NSString *root, NSData *body, HengePreviewRequest request, BOOL *native) {
+static NSDictionary *processImage(NSString *root, NSData *body, HengePreviewRequest request, BOOL recognize, BOOL *native) {
     if (!body.length || body.length > HV_PREVIEW_BODY) return nil;
     int status = 0;
     NSData *response = request ? request(body, &status) : nil;
     *native = status == 200;
     // A changed file or a lost share is not safe to retry. An older host,
     // a busy renderer or unavailable networking can use the same local codec.
-    if (!*native && (!status || status == 404 || status == 503 || status == 415)) {
-        char reply[256];
-        status = hv_preview_handle(root.fileSystemRepresentation, NULL, body.bytes, body.length, reply, sizeof reply);
-        if (status == 200) response = [NSData dataWithBytes:reply length:strlen(reply)];
+    if (!*native && (!status || status == 404 || status == 503 || status == 415 || (recognize && status == 400))) {
+        NSMutableData *reply = [NSMutableData dataWithLength:recognize ? HV_PREVIEW_REPLY : 256];
+        status = hv_preview_handle(root.fileSystemRepresentation, NULL, body.bytes, body.length, reply.mutableBytes, reply.length);
+        if (status == 200) {
+            reply.length = strlen(reply.bytes);
+            response = reply;
+        }
     }
-    if (status != 200 || !response.length) return nil;
+    if (status != 200 || !response.length || response.length >= HV_PREVIEW_REPLY) return nil;
     id result = [NSJSONSerialization JSONObjectWithData:response options:0 error:NULL];
     return [result isKindOfClass:NSDictionary.class] ? result : nil;
 }
@@ -251,7 +260,7 @@ static NSImage *readTile(NSURL *url, NSNumber *size) {
         NSMutableArray *jobs = [NSMutableArray array];
         for (NSString *path in paths) {
             if (self.cancelled) break;
-            [jobs addObject:jobBody(root, path, batch, jobs.count + 1) ?: NSData.data];
+            [jobs addObject:jobBody(root, path, batch, jobs.count + 1, NO) ?: NSData.data];
         }
         NSUInteger host = 0, local = 0, failed = 0;
         NSMutableArray<NSNumber *> *times = [NSMutableArray array];
@@ -259,7 +268,7 @@ static NSImage *readTile(NSURL *url, NSNumber *size) {
         for (NSUInteger i = 0; !self.cancelled && i < jobs.count; i++) @autoreleasepool {
             BOOL native = NO;
             uint64_t item = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-            NSDictionary *result = renderOne(root, jobs[i], forceLocal ? nil : request, &native);
+            NSDictionary *result = processImage(root, jobs[i], forceLocal ? nil : request, NO, &native);
             NSString *file = [NSString stringWithFormat:@"%02zu.jpg", i + 1];
             NSURL *url = [self.output URLByAppendingPathComponent:file];
             NSImage *image = [file isEqual:result[@"file"]] ? readTile(url, result[@"bytes"]) : nil;
@@ -308,4 +317,148 @@ static NSImage *readTile(NSURL *url, NSNumber *size) {
     }
 }
 
+@end
+
+@interface HengeTextRecognition ()
+@property(strong) NSPanel *panel;
+@property(strong) NSTextView *text;
+@property(strong) NSTextField *status;
+@property(strong) NSButton *clipboardButton, *choose;
+@property(copy) NSString *root;
+@property(copy) HengePreviewRequest request;
+@property BOOL running, choosing, reopen;
+@end
+
+@implementation HengeTextRecognition
+
+- (NSString *)pickImage:(NSString *)root local:(BOOL *)local accurate:(BOOL *)accurate {
+    NSOpenPanel *picker = NSOpenPanel.openPanel;
+    picker.directoryURL = [NSURL fileURLWithPath:root isDirectory:YES];
+    picker.allowedContentTypes = @[UTTypeJPEG, UTTypeHEIC, UTTypePNG];
+    picker.prompt = @"Recognize Text";
+    picker.message = @"Choose a shared image. Henge reads the text on iPad when available, or on this Mac.";
+    NSButton *mac = [NSButton checkboxWithTitle:@"Recognize on Mac" target:nil action:nil];
+    NSButton *quality = [NSButton checkboxWithTitle:@"Use accurate recognition (slower)" target:nil action:nil];
+    NSStackView *options = [NSStackView stackViewWithViews:@[quality, mac]];
+    options.orientation = NSUserInterfaceLayoutOrientationVertical;
+    options.alignment = NSLayoutAttributeLeading;
+    options.frame = (NSRect){NSZeroPoint, options.fittingSize};
+    picker.accessoryView = options;
+    picker.accessoryViewDisclosed = YES;
+    if ([picker runModal] != NSModalResponseOK) return nil;
+    NSString *prefix = [root stringByAppendingString:@"/"];
+    NSString *path = picker.URL.URLByResolvingSymlinksInPath.path;
+    if (![path hasPrefix:prefix]) {
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"Choose an image in the shared folder";
+        alert.informativeText = [NSString stringWithFormat:@"Select a JPEG, HEIC or PNG inside %@ or one of its shared folders.", root];
+        [alert runModal];
+        return nil;
+    }
+    *local = mac.state == NSControlStateValueOn;
+    *accurate = quality.state == NSControlStateValueOn;
+    return [path substringFromIndex:prefix.length];
+}
+
+- (void)makePanel {
+    self.panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 540, 380)
+        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
+        backing:NSBackingStoreBuffered defer:NO];
+    self.panel.delegate = self;
+    self.panel.releasedWhenClosed = NO;
+    self.panel.hidesOnDeactivate = NO;
+    self.panel.contentMinSize = NSMakeSize(360, 200);
+    [self.panel center];
+    NSView *view = self.panel.contentView;
+    self.status = label(view, NSMakeRect(18, 344, 504, 20), @"");
+    self.status.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    NSScrollView *scroll = NSTextView.scrollableTextView;
+    scroll.frame = NSMakeRect(18, 56, 504, 278);
+    scroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    scroll.borderType = NSBezelBorder;
+    self.text = (NSTextView *)scroll.documentView;
+    self.text.richText = NO;
+    self.text.editable = NO;
+    self.text.selectable = YES;
+    self.text.font = [NSFont systemFontOfSize:15];
+    self.text.textContainerInset = NSMakeSize(8, 8);
+    [view addSubview:scroll];
+    self.choose = [NSButton buttonWithTitle:@"Choose Another…" target:self action:@selector(chooseAgain:)];
+    self.choose.frame = NSMakeRect(12, 12, 158, 32);
+    [view addSubview:self.choose];
+    self.clipboardButton = [NSButton buttonWithTitle:@"Copy Text" target:self action:@selector(copyText:)];
+    self.clipboardButton.frame = NSMakeRect(414, 12, 114, 32);
+    self.clipboardButton.autoresizingMask = NSViewMinXMargin;
+    [view addSubview:self.clipboardButton];
+}
+
+- (void)chooseAgain:(id)sender {
+    (void)sender;
+    [self chooseFrom:self.root request:self.request];
+}
+
+- (void)chooseFrom:(NSString *)root request:(HengePreviewRequest)request {
+    [NSApp activateIgnoringOtherApps:YES];
+    if (self.choosing) return;
+    if (self.running) {
+        if (self.panel) [self.panel makeKeyAndOrderFront:nil];
+        else self.reopen = YES;
+        return;
+    }
+    self.choosing = YES;
+    BOOL local = NO, accurate = NO;
+    NSString *path = [self pickImage:root local:&local accurate:&accurate];
+    self.choosing = NO;
+    if (!path) {
+        [self.panel makeKeyAndOrderFront:nil];
+        return;
+    }
+    self.root = root;
+    self.request = request;
+    if (!self.panel) [self makePanel];
+    self.panel.title = [@"Recognized Text — " stringByAppendingString:path.lastPathComponent];
+    self.text.string = @"";
+    self.status.stringValue = accurate ? @"Recognizing text… The first image may take a moment." : @"Recognizing text…";
+    self.choose.enabled = self.clipboardButton.enabled = NO;
+    self.running = YES;
+    [self.panel makeKeyAndOrderFront:nil];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL native = NO;
+        NSData *body = jobBody(root, path, nil, 0, accurate);
+        NSDictionary *result = processImage(root, body, local ? nil : request, YES, &native);
+        NSString *text = [result[@"text"] isKindOfClass:NSString.class] ? result[@"text"] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.running = NO;
+            if (self.reopen) {
+                self.reopen = NO;
+                [self chooseAgain:nil];
+                return;
+            }
+            if (!self.panel) return;
+            self.text.string = text ?: @"";
+            [self.text scrollRangeToVisible:NSMakeRange(0, 0)];
+            self.choose.enabled = YES;
+            self.clipboardButton.enabled = text.length > 0;
+            self.status.stringValue = !text ? @"Couldn’t read this image. Check the file and try again." :
+                !text.length ? (accurate ? @"No text found." : @"No text found. Try accurate recognition.") :
+                native ? @"Recognized on iPad" : @"Recognized on Mac";
+        });
+    });
+}
+
+- (void)copyText:(id)sender {
+    (void)sender;
+    if (!self.text.string.length) return;
+    NSPasteboard *board = NSPasteboard.generalPasteboard;
+    [board clearContents];
+    if ([board setString:self.text.string forType:NSPasteboardTypeString]) self.status.stringValue = @"Text copied";
+}
+
+- (void)windowWillClose:(NSNotification *)note {
+    if (note.object != self.panel) return;
+    self.panel = nil;
+    self.text = nil;
+    self.status = nil;
+    self.choose = self.clipboardButton = nil;
+}
 @end
