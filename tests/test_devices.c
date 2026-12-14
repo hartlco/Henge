@@ -1136,17 +1136,65 @@ static void test_wheel_trace(HvVirtioInput *mouse, uint64_t q) {
     traced_step(mouse, 1, 0);
     mouse->head = mouse->tail;
     hv_scroll_trace_finish();
+    /* A later drawable may be presented even when the response we measured
+       returned zero, had a bad timestamp, or hasn't called back by the cutoff. */
+    setenv("HV_SCROLL_TRACE", "2", 1);
+    hv_scroll_trace_setup(&m);
+    for (unsigned i = 1; i <= 5; i++) {
+        HvWheelTicket t = hv_scroll_trace_wheel();
+        hv_scroll_trace_dispatch(t, HV_WHEEL_DISPATCHED);
+        hv_scroll_trace_submit(t, HV_WHEEL_BUFFERED, 0, i, 1);
+        hv_scroll_trace_add(HV_ST_GUEST_COMPILER, 42);
+        hv_scroll_trace_retire(i, HV_WHEEL_DELIVERED);
+        if (i == 5) break; /* no subsequent swap */
+        hv_scroll_trace_add(HV_ST_GUEST_COMPILER, i);
+        hv_scroll_trace_add(HV_ST_WINDOWSERVER, 3);
+        hv_scroll_trace_add(HV_ST_GUEST_OTHER, 5);
+        uint64_t swap = hv_scroll_trace_scanout();
+        hv_scroll_trace_add(HV_ST_WINDOWSERVER, 15);
+        if (i == 1) swap = hv_scroll_trace_scanout(); /* the presenter replaced the first swap */
+        slot = hv_scroll_trace_commit(t.capture, 0, swap);
+        if (i == 1) hv_scroll_trace_shown(capture, slot, hv_scroll_trace_now()); /* old capture */
+        if (i == 2) hv_scroll_trace_shown(t.capture, slot, 0);
+        if (i == 3) hv_scroll_trace_shown(t.capture, slot, t.capture - 1);
+        if (i == 4) hv_scroll_trace_shown(t.capture, slot, hv_scroll_trace_now() + 400000000);
+    }
+    hv_scroll_trace_finish();
+    /* A zero timestamp breaks the chain of known presentation times.
+       Only the adjacent, timed pair establishes a gap. */
+    hv_scroll_trace_input();
+    capture = hv_scroll_trace_active();
+    uint64_t base = hv_scroll_trace_now() + 100000000;
+    uint64_t shown[] = {base, base + 40000000, 0, base + 540000000};
+    for (unsigned i = 0; i < 4; i++) {
+        int frame = hv_scroll_trace_commit(capture, 0, hv_scroll_trace_scanout());
+        hv_scroll_trace_shown(capture, frame, shown[i]);
+    }
+    hv_scroll_trace_finish();
     fflush(stderr);
     if (dup2(saved, STDERR_FILENO) < 0) exit(1);
     close(saved);
     rewind(log);
-    char text[4096] = {0};
+    char text[12288] = {0};
     fread(text, 1, sizeof text - 1, log);
     fclose(log);
     check("wheel trace accounts for every step", strstr(text, "steps=7 submitted=3 delivered=2 expired=1 stopped=1 duplicate=1") != NULL, 1);
     check("wheel trace distinguishes skips", strstr(text, "suppressed-axes=2 full=1 evicted=1") != NULL, 1);
     check("wheel trace matches shown frames", strstr(text, "delivery-to-shown=2/") != NULL, 1);
     check("trackpad counted separately", strstr(text, "8 inputs (1 trackpad samples)") != NULL, 1);
+    check("wheel trace never borrows a later presentation", strstr(text, "delivery-to-shown=1/") != NULL, 1);
+    const char *late = strstr(text, "commit-to-shown=1/");
+    unsigned over250;
+    check("a measured late drawable still counts as a stall",
+          late && sscanf(late, "commit-to-shown=1/%*f/%*f/%*f/%u", &over250) == 1 && over250 == 1, 1);
+    check("wheel trace distinguishes absent and invalid times",
+          strstr(text, "drawable presented=1 unreported=1 zero-time=1 invalid=1 no-frame=1") != NULL, 1);
+    check("wheel trace measures the matched drawable", strstr(text, "swap-to-commit=4/") && strstr(text, "commit-to-shown=1/"), 1);
+    check("guest CPU samples cover delivery to first swap only",
+          strstr(text, "MTLCompilerService=1 WindowServer=3 other=5") && strstr(text, "MTLCompilerService=4 WindowServer=3 other=5"), 1);
+    check("later display times cannot replace an unknown first frame", strstr(text, "first frame time unavailable") != NULL, 1);
+    check("no presentation gap across an untimed frame", strstr(text, "scroll-trace gap 500 ms") == NULL, 1);
+    check("consecutive presentation gaps are still timed", strstr(text, "scroll-trace gap 40 ms") != NULL, 1);
     for (unsigned i = 0; i < 300; i++) hv_scroll_trace_dispatch(hv_scroll_trace_wheel(), HV_WHEEL_EXPIRED);
     check("wheel trace capacity is bounded", hv_scroll_trace_wheel().capture, 0);
     hv_scroll_trace_cancel();

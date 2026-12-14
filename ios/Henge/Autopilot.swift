@@ -15,12 +15,14 @@ import UIKit
 ///   cmd KEY            KEY (a character, or space) with Command held
 ///   move X Y, click X Y  the pointer to a spot on the Mac's screen (its pixels), and a click there
 ///   pointer            where the pointer is now, into the log
+///   wheel DY, hwheel DX  one vertical or horizontal mouse wheel step (-1 or 1)
 ///   knob NAME VALUE    a translation knob (core/machine.h)
 ///   cpus N             the CPUs setting (1-6) for the next Mac started; it stays, so set it back afterwards
 ///   env NAME [VALUE]   set (or unset) an engine environment setting for the next Mac started
 ///   balloon MB         ask the Mac for that much of its memory back (HV_BALLOON set), log what it gave
-///   snap [NAME]        the Mac's screen (1920x1080) into Documents/NAME.jpg (snap.jpg)
+///   snap [NAME]        the Mac's screen, scaled to the preview budget, into Documents/NAME.jpg (snap.jpg)
 ///   log TEXT           a marker in henge.log
+///   pause              pause and save the Mac
 ///   stop               stop the Mac
 ///   exit               quit Henge
 /// Each command is written to henge.log as it runs, so the log has the timeline.
@@ -83,6 +85,17 @@ enum Autopilot {
             await Keys.typeSlowly(arg)
         case "key":
             if let code = UInt16(arg) { Keys.press(code) }
+        case "wheel", "hwheel":
+            guard let step = Int32(arg), step == -1 || step == 1 else {
+                HengeLog.log("autopilot", "\(parts[0]) wants -1 or 1")
+                return
+            }
+            guard UIApplication.shared.applicationState == .active, henge_vm_state() == 1, henge_vm_sleeping() == 0 else {
+                HengeLog.log("autopilot", "\(parts[0]) needs an active Mac")
+                return
+            }
+            if parts[0] == "wheel" { henge_vm_scroll_step(0, step) }
+            else { henge_vm_scroll_step(step, 0) }
         case "move", "click": // guest display pixels: nudged there in small steps, as macOS accelerates big ones
             let xy = arg.split(separator: " ").compactMap { Int32($0) }
             guard xy.count == 2 else { HengeLog.log("autopilot", "\(parts[0]) wants X Y"); return }
@@ -111,13 +124,14 @@ enum Autopilot {
                 let found = henge_vm_knob(String(kv[0]), value)
                 HengeLog.log("autopilot", found != 0 ? "knob \(kv[0]) = \(value)" : "no knob \(kv[0]) (or no Mac running)")
             }
-        case "snap": // the Mac's screen, full size, into Documents/snap.jpg (or NAME.jpg): "snap", "snap safari"
+        case "snap":
             let name = arg.isEmpty ? "snap" : arg
             let url = docs.appendingPathComponent("\(name).jpg")
             var mw: UInt32 = 0, mh: UInt32 = 0
             henge_vm_display_size(&mw, &mh)
             let snapW = mw > 0 ? Int(mw) : 1920, snapH = mh > 0 ? Int(mh) : 1080
-            if let image = MacPreview.capture(width: snapW, height: snapH),
+            let scale = min(1, sqrt(Double(MacPreview.maxPixels) / (Double(snapW) * Double(snapH))))
+            if let image = MacPreview.capture(width: max(1, Int(Double(snapW) * scale)), height: max(1, Int(Double(snapH) * scale))),
                let data = UIImage(cgImage: image).jpegData(compressionQuality: 0.9), (try? data.write(to: url, options: .atomic)) != nil {
                 HengeLog.log("autopilot", "snap \(url.lastPathComponent), \(data.count / 1024) KB")
             } else {
@@ -144,6 +158,8 @@ enum Autopilot {
             HengeLog.log("autopilot", got < 0 ? "no balloon (set HV_BALLOON in henge-env.txt)" : "balloon: the Mac has handed over \(got) MB")
         case "log": // already in the log; the wall clock too, to line it up with things measured elsewhere
             HengeLog.log("autopilot", String(format: "at %.3f", Date().timeIntervalSince1970))
+        case "pause":
+            NotificationCenter.default.post(name: QuickActions.pauseRequested, object: nil)
         case "stop":
             henge_vm_stop()
         case "exit":

@@ -14,16 +14,38 @@
 
 enum { window_ns = 2000000000, slow_ns = 25000000, lead_ns = 150000000, max_frames = 512, max_inputs = 2048, max_wheels = 256 };
 
+/* The first swap often has no preceding frame in this capture. Sample the
+   guest at delivery and swap, separately from work on the host GPU. */
+typedef struct {
+    uint64_t compiler, windowserver, other;
+} GuestSamples;
+
+static GuestSamples guest_samples(void) {
+    return (GuestSamples){
+        atomic_load_explicit(&hv_scroll_trace_counts[HV_ST_GUEST_COMPILER], memory_order_relaxed),
+        atomic_load_explicit(&hv_scroll_trace_counts[HV_ST_WINDOWSERVER], memory_order_relaxed),
+        atomic_load_explicit(&hv_scroll_trace_counts[HV_ST_GUEST_OTHER], memory_order_relaxed)
+    };
+}
+
+typedef struct {
+    uint64_t at;
+    GuestSamples samples;
+} Swap;
+
 typedef struct {
     uint64_t input, dispatched, submitted, delivered; /* absolute uptime in ns */
+    GuestSamples samples;
     uint32_t end, count; /* mouse ring positions wrap at 32 bits */
     HvWheelState state;
 } Wheel;
 
+typedef enum { UNREPORTED, ZERO_TIME, INVALID_TIME, PRESENTED, NO_FRAME } Presentation;
 /* A frame as it went to the display: when, when it was on screen, and the running counters then. Two frames' counters
    apart are what happened between them. */
 typedef struct {
-    uint64_t commit, shown; /* ns from the capture's start; shown 0: never reported */
+    uint64_t commit, shown; /* ns from the capture's start; shown 0: no valid presentation */
+    Presentation presentation;
     uint64_t scanout;       /* absolute uptime, 0 for a pre-capture frame */
     uint64_t wait;          /* ns the presenter waited for a drawable before it */
     uint64_t evictions, evict_ticks, translate_ticks, translations, idle_ticks;
@@ -40,7 +62,7 @@ typedef struct {
     unsigned fingers, wheels, overflow, suppressed, pending, swaps;
     HvHostMem start_memory;
     uint64_t session;
-    uint64_t swap_at[max_frames];
+    Swap swap[max_frames];
     Wheel wheel[max_wheels];
     uint64_t input_at[max_inputs]; /* ns from the first scroll input */
     Frame frame[max_frames];
@@ -168,6 +190,7 @@ void hv_scroll_trace_retire(uint32_t after, HvWheelState state) {
             if (state == HV_WHEEL_DELIVERED) {
                 if (w->end != after) break;
                 w->delivered = hv_scroll_trace_now();
+                w->samples = guest_samples();
             }
             w->state = state;
             sample.pending--;
@@ -181,7 +204,8 @@ uint64_t hv_scroll_trace_scanout(void) {
     if (!hv_scroll_trace_active()) return 0;
     os_unfair_lock_lock(&lock);
     uint64_t now = hv_scroll_trace_now();
-    if (hv_scroll_trace_active() && sample.swaps < max_frames) sample.swap_at[sample.swaps++] = now;
+    if (hv_scroll_trace_active() && sample.swaps < max_frames)
+        sample.swap[sample.swaps++] = (Swap){now, guest_samples()};
     os_unfair_lock_unlock(&lock);
     return now;
 }
@@ -214,6 +238,7 @@ int hv_scroll_trace_commit(uint64_t capture, uint64_t wait_ns, uint64_t scanout)
     int slot = -1;
     os_unfair_lock_lock(&lock);
     if (in_capture(capture, now) && sample.frames < max_frames) {
+        if (f.scanout > now) f.scanout = 0;
         f.commit = now - capture;
         f.inputs = sample.inputs;
         slot = (int)sample.frames++;
@@ -225,8 +250,13 @@ int hv_scroll_trace_commit(uint64_t capture, uint64_t wait_ns, uint64_t scanout)
 
 void hv_scroll_trace_shown(uint64_t capture, int slot, uint64_t presented) {
     os_unfair_lock_lock(&lock);
-    if (slot >= 0 && (unsigned)slot < sample.frames && capture == hv_scroll_trace_active() && presented > capture)
-        sample.frame[slot].shown = presented - capture;
+    if (slot >= 0 && (unsigned)slot < sample.frames && capture && capture == hv_scroll_trace_active()) {
+        Frame *f = &sample.frame[slot];
+        if (!presented) f->presentation = ZERO_TIME;
+        else if (presented <= capture || presented - capture < f->commit) f->presentation = INVALID_TIME;
+        else f->presentation = PRESENTED;
+        f->shown = f->presentation == PRESENTED ? presented - capture : 0;
+    }
     os_unfair_lock_unlock(&lock);
 }
 
@@ -292,39 +322,67 @@ static void report_wheels(const ScrollSample *s, uint64_t capture) {
         "bad-buffer", "delivered", "unavailable"
     };
     unsigned counts[HV_WHEEL_STATES] = {0}, submitted = 0;
-    enum { QUEUE, BUFFER, DELIVERY, SWAP, COMMIT, SHOWN, METRICS };
+    unsigned presentations[NO_FRAME + 1] = {0};
+    static const char *status[] = {"unreported", "zero-time", "invalid", "presented", "no-frame"};
+    enum { QUEUE, BUFFER, DELIVERY, SWAP, COMMIT, SHOWN, TO_COMMIT, TO_SHOWN, METRICS };
     Times times[METRICS] = {0};
+    uint64_t last_slow_swap = 0;
     for (unsigned i = 0; i < s->wheels; i++) {
         const Wheel *w = &s->wheel[i];
         counts[w->state]++;
         if (w->dispatched) record(&times[QUEUE], w->dispatched - w->input);
         if (w->submitted) submitted++;
-        uint64_t swap = 0, commit = 0, shown = 0;
+        uint64_t swap = 0, matched_swap = 0, commit = 0, shown = 0;
+        int slot = -1;
+        Presentation presentation = NO_FRAME;
         if (w->delivered) {
             record(&times[BUFFER], w->delivered - w->submitted);
             record(&times[DELIVERY], w->delivered - w->input);
             for (unsigned k = 0; k < s->swaps; k++) {
-                if (s->swap_at[k] < w->delivered) continue;
-                swap = s->swap_at[k];
+                const Swap *next = &s->swap[k];
+                if (next->at < w->delivered) continue;
+                swap = next->at;
                 record(&times[SWAP], swap - w->delivered);
+                if (s->detail || (swap - w->delivered > 250 * NSEC_PER_MSEC && swap != last_slow_swap)) {
+                    GuestSamples a = w->samples, b = next->samples;
+                    fprintf(stderr, "hengevm: wheel-guest step=%u delivery-to-swap=%.3f ms cpu-samples "
+                            "MTLCompilerService=%llu WindowServer=%llu other=%llu\n", i, (swap - w->delivered) / 1e6,
+                            (unsigned long long)(b.compiler - a.compiler), (unsigned long long)(b.windowserver - a.windowserver),
+                            (unsigned long long)(b.other - a.other));
+                    last_slow_swap = swap;
+                }
                 break;
             }
             for (unsigned k = 0; k < s->frames; k++) {
                 const Frame *f = &s->frame[k];
                 if (f->scanout < w->delivered) continue;
-                if (!commit) commit = capture + f->commit;
-                if (f->shown >= f->commit && f->shown) { shown = capture + f->shown; break; }
+                /* Keep the swap, commit and callback of this drawable together.
+                   A later redraw can't fill in a missing presentation time. */
+                slot = (int)k;
+                presentation = f->presentation;
+                matched_swap = f->scanout;
+                commit = capture + f->commit;
+                record(&times[TO_COMMIT], commit - f->scanout);
+                if (presentation == PRESENTED) {
+                    shown = capture + f->shown;
+                    record(&times[TO_SHOWN], shown - commit);
+                }
+                break;
             }
+            presentations[presentation]++;
             if (commit) record(&times[COMMIT], commit - w->delivered);
             if (shown) record(&times[SHOWN], shown - w->delivered);
         }
         if (s->detail)
-            fprintf(stderr, "hengevm: wheel-step %u %s queue=%.3f device=%.3f delivery=%.3f swap=%.3f commit=%.3f shown=%.3f\n",
+            fprintf(stderr, "hengevm: wheel-step %u %s queue=%.3f device=%.3f delivery=%.3f swap=%.3f commit=%.3f shown=%.3f "
+                    "frame=%d status=%s matched-swap=%.3f input-ns=%llu delivery-ns=%llu\n",
                     i, names[w->state], w->dispatched ? (w->dispatched - w->input) / 1e6 : -1,
                     w->submitted ? (w->submitted - w->input) / 1e6 : -1,
                     w->delivered ? (w->delivered - w->input) / 1e6 : -1,
                     swap ? (swap - w->delivered) / 1e6 : -1, commit ? (commit - w->delivered) / 1e6 : -1,
-                    shown ? (shown - w->delivered) / 1e6 : -1);
+                    shown ? (shown - w->delivered) / 1e6 : -1, slot, w->delivered ? status[presentation] : "undelivered",
+                    matched_swap ? (matched_swap - w->delivered) / 1e6 : -1,
+                    (unsigned long long)w->input, (unsigned long long)w->delivered);
     }
     fprintf(stderr, "hengevm: scroll-wheel steps=%u submitted=%u delivered=%u expired=%u stopped=%u duplicate=%u "
             "suppressed-axes=%u full=%u evicted=%u bad-buffer=%u unavailable=%u pending-queue=%u pending-device=%u "
@@ -338,6 +396,10 @@ static void report_wheels(const ScrollSample *s, uint64_t capture) {
     fprintf(stderr, "hengevm: scroll-wheel ms n/p50/p95/max/over250 queue=%s buffer=%s input-to-delivery=%s "
             "delivery-to-swap=%s delivery-to-commit=%s delivery-to-shown=%s\n",
             ms[QUEUE], ms[BUFFER], ms[DELIVERY], ms[SWAP], ms[COMMIT], ms[SHOWN]);
+    if (s->detail || times[COMMIT].over250 || times[SHOWN].over250 || counts[HV_WHEEL_DELIVERED] != presentations[PRESENTED])
+        fprintf(stderr, "hengevm: scroll-wheel drawable presented=%u unreported=%u zero-time=%u invalid=%u no-frame=%u "
+                "swap-to-commit=%s commit-to-shown=%s\n", presentations[PRESENTED], presentations[UNREPORTED],
+                presentations[ZERO_TIME], presentations[INVALID_TIME], presentations[NO_FRAME], ms[TO_COMMIT], ms[TO_SHOWN]);
 }
 
 static void report(void *context) {
@@ -365,16 +427,25 @@ static void report(void *context) {
     double first = -1, longest = 0;
     enum { worst_n = 3 };
     struct { const Frame *a, *b; uint64_t waited, before; } worst[worst_n] = {{0}};
-    unsigned in = 0;
+    unsigned in = 0, pending = 0;
     for (unsigned f = 0; f < s->frames; f++) {
         const Frame *b = &s->frame[f];
-        if (!b->shown || (prev && b->shown <= prev->shown)) continue;
-        shown++;
-        if (first < 0) {
-            first = (double)b->shown / 1e6;
-            if (ni && b->commit > s->input_at[0])
-                hv_scroll_wait(&wait, &s->start_memory, &b->task, b->commit, b->commit - s->input_at[0], vm_kernel_page_size);
+        /* Memory counters are sampled at submission. A missing presentation
+           timestamp must not stretch a short submission into the next input. */
+        if (pending < ni && s->input_at[pending] <= b->commit) {
+            const Frame *last = f ? &s->frame[f - 1] : NULL;
+            uint64_t start = last ? last->commit : 0;
+            if (start <= s->input_at[pending])
+                hv_scroll_wait(&wait, last ? &last->task : &s->start_memory, &b->task, b->commit - start,
+                               b->commit - s->input_at[pending], vm_kernel_page_size);
+            while (pending < ni && s->input_at[pending] <= b->commit) pending++;
         }
+        /* On iPad a frame can be visible even when its callback reports
+           zero. Only adjacent, timed frames establish a presentation gap. */
+        if (!b->shown) { prev = NULL; continue; }
+        if (prev && b->shown <= prev->shown) { prev = b; continue; }
+        shown++;
+        if (!f) first = (double)b->shown / 1e6;
         if (prev && b->shown - prev->shown > slow_ns) {
             /* Scrolling: an input in the gap or just before it (macOS animates a wheel step, and a flick runs on). */
             uint64_t from = prev->shown > lead_ns ? prev->shown - lead_ns : 0, waited = 0, before = 0;
@@ -384,9 +455,6 @@ static void report(void *context) {
                 near = 1;
                 if (s->input_at[k] > prev->shown) {
                     waited = b->shown - s->input_at[k];
-                    if (b->commit > s->input_at[k] && b->commit > prev->commit)
-                        hv_scroll_wait(&wait, &prev->task, &b->task, b->commit - prev->commit, b->commit - s->input_at[k],
-                                       vm_kernel_page_size);
                     break;
                 }
                 before = prev->shown - s->input_at[k];
@@ -410,7 +478,7 @@ static void report(void *context) {
     if (shown && ni) {
         if (wait.wait_ms)
             fprintf(stderr, "hengevm: scroll memory: %u ms to submit, Henge read %.0f MB from swap, decompressed %u MB%s\n",
-                    wait.wait_ms, (double)wait.swap_mb, wait.decompressed_mb, sent_only ? " (offscreen)" : "");
+                    wait.wait_ms, (double)wait.swap_mb, wait.decompressed_mb, sent_only ? " (no presentation times)" : "");
         if (!sent_only) {
             os_unfair_lock_lock(&lock);
             if (s->session == session) hv_scroll_record(&memory_history, wait);
@@ -422,9 +490,12 @@ static void report(void *context) {
                      : s->cpus != HV_QOS_FAST ? ""
                      : s->why == 2 ? "; CPUs fast for the start at the first input"
                      : s->why == 1 ? "; CPUs fast for load at the first input" : "; CPUs fast for input at the first input";
-    fprintf(stderr, "hengevm: scroll-trace 2s: %u inputs (%u trackpad samples), %u frames %s (the first %.1f ms after the first input); gaps over 25 ms: "
+    char first_time[80];
+    if (first >= 0) snprintf(first_time, sizeof first_time, "the first %.1f ms after the first input", first);
+    else snprintf(first_time, sizeof first_time, "%s", s->frames ? "first frame time unavailable" : "no frame submitted");
+    fprintf(stderr, "hengevm: scroll-trace 2s: %u inputs (%u trackpad samples), %u frames %s (%s); gaps over 25 ms: "
             "%u near input (longest %.0f ms), %u with no input near; kernel scans (>64 MiB)=%u elapsed=%.3f ms; fallback batches=%u/%u%s%s\n",
-            s->inputs, s->fingers, shown, sent_only ? "sent to the display (no on-screen times)" : "shown", first, during, longest, quiet, s->ranges, s->range_ns / 1e6, s->fallbacks, s->batches,
+            s->inputs, s->fingers, shown, sent_only ? "sent to the display (no on-screen times)" : "shown", first_time, during, longest, quiet, s->ranges, s->range_ns / 1e6, s->fallbacks, s->batches,
             s->frames >= max_frames || s->swaps >= max_frames || s->inputs > max_inputs || s->overflow ? " (some not recorded)" : "", cpus);
     int ncpus = s->ncpus;
     for (int w = 0; w < worst_n && worst[w].a; w++) report_gap(worst[w].a, worst[w].b, worst[w].waited, worst[w].before, ncpus);

@@ -15,8 +15,9 @@ static inline uint64_t hv_scroll_trace_active(void) {
     return atomic_load_explicit(&hv_scroll_trace_start_ns, memory_order_relaxed);
 }
 
-/* Counters the GPU side adds to while a capture runs. */
-enum { HV_ST_SWAPS, HV_ST_EXEC_NS, HV_ST_GPU_NS, HV_ST_COMPILES, HV_ST_COMPILE_NS, HV_ST_N };
+/* GPU counters and existing non-idle guest CPU samples during a capture. */
+enum { HV_ST_SWAPS, HV_ST_EXEC_NS, HV_ST_GPU_NS, HV_ST_COMPILES, HV_ST_COMPILE_NS,
+       HV_ST_GUEST_COMPILER, HV_ST_WINDOWSERVER, HV_ST_GUEST_OTHER, HV_ST_N };
 extern _Atomic uint64_t hv_scroll_trace_counts[HV_ST_N];
 static inline void hv_scroll_trace_add(int k, uint64_t v) {
     if (hv_scroll_trace_active()) atomic_fetch_add_explicit(&hv_scroll_trace_counts[k], v, memory_order_relaxed);
@@ -56,7 +57,7 @@ void hv_scroll_trace_range(uint64_t capture, uint64_t since);
 void hv_scroll_trace_batch(uint64_t capture, uint64_t first_fallback);
 /* A frame going to the display (wait_ns: how long the presenter waited for a drawable): its slot, or -1. */
 int hv_scroll_trace_commit(uint64_t capture, uint64_t wait_ns, uint64_t scanout);
-/* That frame on screen (MTLDrawable.presentedTime, in hv_scroll_trace_now's clock). */
+/* That frame's presentation callback (MTLDrawable.presentedTime, in hv_scroll_trace_now's clock, or 0 if unavailable). */
 void hv_scroll_trace_shown(uint64_t capture, int slot, uint64_t presented);
 
 #endif

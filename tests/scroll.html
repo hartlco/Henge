@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Henge scroll test</title>
+<style>
+  * { box-sizing: border-box }
+  html { font: 18px -apple-system, sans-serif; background: #f3f5f2; color: #12383a }
+  body { margin: 0; padding: 100px 24px 0 }
+  header {
+    position: fixed; inset: 0 0 auto; height: 72px; padding: 0 28px;
+    background: #0d3440; color: white; font-size: 17px; font-weight: 600;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  article { height: 60px; margin: 0 0 2px; padding: 18px 22px; background: #dfeceb }
+  article:nth-child(even) { background: white }
+  #counter, article { font-variant-numeric: tabular-nums }
+</style>
+<header><span>Henge &nbsp; / &nbsp; Safari scroll test</span><span id="counter"></span></header>
+<main></main>
+<script>
+  const list = document.querySelector("main")
+  const counter = document.querySelector("#counter")
+  const names = ["Creek", "Coast", "Birch", "Morning", "Island", "Clouds", "Marsh", "Meadow"]
+  for (let i = 0; i < 320; i++) {
+    const row = document.createElement("article")
+    row.textContent = (1000 + i) + "  —  " + names[i % names.length]
+    list.append(row)
+  }
+  // An edge can receive a wheel event without moving. Update only on a
+  // scroll so the counter itself cannot trigger a redraw for that control.
+  let wheels = 0, last = -1
+  function showPosition() {
+    if (wheels === last) return
+    last = wheels
+    counter.textContent = wheels + " wheel events  ·  " + Math.round(scrollY) + " px"
+  }
+  showPosition()
+  addEventListener("wheel", event => { if (event.deltaY) wheels++ }, { passive: true })
+  addEventListener("scroll", showPosition, { passive: true })
+</script>
+</html>

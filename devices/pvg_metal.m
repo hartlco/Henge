@@ -3207,7 +3207,8 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
             int slot = hv_scroll_trace_commit(capture, waited, swap_ns);
             if (slot >= 0) {
                 [drawable addPresentedHandler:^(id<MTLDrawable> done) {
-                    if (done.presentedTime > 0) hv_scroll_trace_shown(capture, slot, (uint64_t)(done.presentedTime * 1e9));
+                    CFTimeInterval time = done.presentedTime;
+                    hv_scroll_trace_shown(capture, slot, time > 0 ? (uint64_t)(time * 1e9) : 0);
                 }];
             }
             [cb presentDrawable:drawable];

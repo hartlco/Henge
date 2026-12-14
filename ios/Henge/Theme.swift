@@ -146,13 +146,14 @@ struct DeskBar: View {
 
 /// The picture of a Mac as it was last seen, kept beside its disk.
 enum MacPreview {
+    static let maxPixels = 1 << 20
     private static let writer = DispatchQueue(label: "henge.preview", qos: .utility)
 
     static func file(for mac: VirtualMac) -> URL { mac.directory.appendingPathComponent("preview.jpg") }
 
     static func capture(width: Int, height: Int) -> CGImage? {
         // Even a malformed imported aspect ratio gets at most 4 MiB.
-        guard width > 0, height > 0, height <= (1 << 20) / width else { return nil }
+        guard width > 0, height > 0, height <= maxPixels / width else { return nil }
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         guard henge_vm_snapshot(&pixels, Int32(width), Int32(height)) == 0 else { return nil }
         guard let provider = CGDataProvider(data: Data(pixels) as CFData) else { return nil }

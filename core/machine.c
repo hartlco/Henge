@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include "mmu.h"
+#include "scroll_trace.h"
 #include "sysreg.h"
 
 extern void hv_exit(void);
@@ -285,6 +286,9 @@ static void proc_sample(HvCpu *cpu, uint64_t w) {
             qos = hv_guest_qos(policy, base_pri);
     }
     if (!idle) { /* only the kicker writes these */
+        if (hv_scroll_trace_active())
+            hv_scroll_trace_add(!strcmp(name, "MTLCompilerService") ? HV_ST_GUEST_COMPILER :
+                                !strcmp(name, "WindowServer") ? HV_ST_WINDOWSERVER : HV_ST_GUEST_OTHER, 1);
         HvQos *q = &cpu->m->qos;
         uint64_t *c = &q->qos_n[qos];
         __atomic_store_n(c, *c + 1, __ATOMIC_RELAXED);
