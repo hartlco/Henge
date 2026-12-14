@@ -104,6 +104,8 @@ void hv_virtio_input_send_events(HvVirtioInput *d, const HvInputEvent *events, u
         if (d->tail - d->head == HV_VINPUT_RING) {
             d->head++; /* full: lose the oldest */
             d->dropped++;
+            if (d->kind == HV_VINPUT_MOUSE && hv_scroll_trace_active())
+                hv_scroll_trace_retire(d->head, HV_WHEEL_EVICTED);
         }
         d->ring[d->tail++ % HV_VINPUT_RING] = events[i];
     }
@@ -117,8 +119,38 @@ void hv_virtio_input_send(HvVirtioInput *d, uint16_t type, uint16_t code, int32_
     hv_virtio_input_send_events(d, &ev, 1);
 }
 
+void hv_virtio_input_release_buttons(HvVirtioInput *mouse) {
+    if (!mouse) return;
+    /* Older snapshots have no separate button state. The mouse ring
+       retains delivered reports too. Look up the last transition for each
+       button while the controller and all producers are stopped. */
+    HvInputEvent report[] = {{HV_EV_REL, HV_REL_X, 0}, {HV_EV_REL, HV_REL_Y, 0},
+                             {HV_EV_KEY, HV_BTN_LEFT, 0}, {HV_EV_KEY, HV_BTN_MIDDLE, 0}, {HV_EV_SYN, 0, 0}};
+    unsigned n = 2;
+    for (unsigned j = 2; j <= 3; j++) {
+        for (unsigned k = 1; k <= HV_VINPUT_RING; k++) {
+            const HvInputEvent *e = &mouse->ring[(mouse->tail - k) % HV_VINPUT_RING];
+            if (e->type != HV_EV_KEY || e->code != report[j].code) continue;
+            if (e->value) report[n++] = report[j];
+            break;
+        }
+    }
+    if (n > 2) {
+        report[n++] = (HvInputEvent){HV_EV_SYN, 0, 0};
+        hv_virtio_input_send_events(mouse, report, n);
+    }
+}
+
 void hv_virtio_input_scroll_step(HvVirtioInput *d, int dx, int dy) {
-    if (!d || (!dx && !dy)) return;
+    hv_virtio_input_scroll_traced(d, dx, dy, (HvWheelTicket){0});
+}
+
+void hv_virtio_input_scroll_traced(HvVirtioInput *d, int dx, int dy, HvWheelTicket ticket) {
+    if (!d || (!dx && !dy)) {
+        hv_scroll_trace_submit(ticket, HV_WHEEL_UNAVAILABLE, 0, 0, 0);
+        return;
+    }
+    unsigned axes = !!dx + !!dy;
     pthread_mutex_lock(&d->mu);
     for (uint32_t i = d->head; i != d->tail && (dx || dy); i++) {
         const HvInputEvent *ev = &d->ring[i % HV_VINPUT_RING];
@@ -126,7 +158,9 @@ void hv_virtio_input_scroll_step(HvVirtioInput *d, int dx, int dy) {
         if (ev->code == HV_REL_HWHEEL) dx = 0;
         if (ev->code == HV_REL_WHEEL) dy = 0;
     }
+    unsigned suppressed = axes - !!dx - !!dy;
     if (!dx && !dy) {
+        hv_scroll_trace_submit(ticket, HV_WHEEL_DUPLICATE, suppressed, 0, 0);
         pthread_mutex_unlock(&d->mu);
         return;
     }
@@ -137,11 +171,13 @@ void hv_virtio_input_scroll_step(HvVirtioInput *d, int dx, int dy) {
     if (dy) report[n++] = (HvInputEvent){HV_EV_REL, HV_REL_WHEEL, dy < 0 ? (uint32_t)-1 : 1};
     report[n++] = (HvInputEvent){HV_EV_SYN, 0, 0};
     if (HV_VINPUT_RING - (d->tail - d->head) < n) {
+        hv_scroll_trace_submit(ticket, HV_WHEEL_FULL, suppressed, 0, 0);
         pthread_mutex_unlock(&d->mu);
         return;
     }
     for (unsigned j = 0; j < n; j++) d->ring[d->tail++ % HV_VINPUT_RING] = report[j];
     d->queued += n;
+    hv_scroll_trace_submit(ticket, HV_WHEEL_BUFFERED, suppressed, d->tail, n);
     pthread_mutex_unlock(&d->mu);
     hv_machine_wake(d->vio.m);
 }
@@ -160,8 +196,12 @@ void hv_virtio_input_poll(HvVirtioInput *d) {
         memcpy(ev, &d->ring[i].type, 2);
         memcpy(ev + 2, &d->ring[i].code, 2);
         memcpy(ev + 4, &d->ring[i].value, 4);
-        hv_virtq_write(v, &e, 0, ev, 8);
-        hv_virtq_push(v, EVENTQ, &e, 8);
+        uint32_t bytes = hv_virtq_write(v, &e, 0, ev, sizeof ev);
+        int published = hv_virtq_push(v, EVENTQ, &e, bytes);
+        if (d->kind == HV_VINPUT_MOUSE && hv_scroll_trace_active()) {
+            if (!published || bytes != sizeof ev) hv_scroll_trace_retire(d->head, HV_WHEEL_BAD_BUFFER);
+            else if (d->ring[i].type == HV_EV_SYN) hv_scroll_trace_retire(d->head, HV_WHEEL_DELIVERED);
+        }
         d->delivered++;
         any = 1;
     }

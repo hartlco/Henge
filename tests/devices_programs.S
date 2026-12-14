@@ -36,6 +36,11 @@ dvectors:
     eret
     .endr
 
+PROGRAM p_elapsed_timer
+    wfi
+    mov x15, #42
+END p_elapsed_timer
+
 // Bring up the GIC the way a kernel does, arm the virtual timer for 1 ms,
 // and sleep in WFI until its interrupt (PPI 27) arrives.
 PROGRAM p_timer_irq

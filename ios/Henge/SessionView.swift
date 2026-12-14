@@ -12,11 +12,19 @@ struct SessionView: View {
     @State private var error: String?
     @State private var state: Int32 = 0
     @State private var bootAttempt = 0
+    @State private var launch: SessionStart?
+    @State private var returning = false
+    @State private var resumeBlocked = false
+    @State private var activeScene = false
     @State private var cpusOn: Int32 = 0
+    @State private var refreshHz: UInt32 = 0
+    @State private var wakeReason: String?
     @State private var userCode = false
     @State private var blocksPerSecond: Double = 0
     @State private var framesOut: UInt64 = 0
     @State private var framesIn: UInt64 = 0
+    @State private var memory = SessionMemory()
+    @State private var memoryNoteDismissed = false
     @State private var log: [String] = []
     @State private var started = Date()
     @State private var thermalState = ProcessInfo.processInfo.thermalState
@@ -34,6 +42,9 @@ struct SessionView: View {
     @AppStorage(HardwareMouse.scrollSpeedKey) private var scrollSpeed = 0.3
 
     @State private var typing = false
+    @State private var pasteRevision = 0
+    @State private var textTask: Task<Void, Never>?
+    @State private var pasteIssue: String?
     @State private var zoomed = false
     @State private var showDetails = false
     @State private var controlsHidden = false
@@ -51,7 +62,6 @@ struct SessionView: View {
     @State private var shutDownSlow = false /* still running a while later */
     @State private var zoomCentre = CGPoint(x: 0.5, y: 0.5) // where the zoomed view is, 0...1 of the Mac's screen
     @State private var map: UIImage?
-    @State private var zoomFollowing: Task<Void, Never>?
     @State private var helperRunning = false
     @State private var helperVersion: String?
     @State private var sharedFolders: [SharedFolders.Entry] = []
@@ -66,6 +76,10 @@ struct SessionView: View {
     @AppStorage("henge.guestSleep") private var guestSleep = true
     @AppStorage(GuestSleep.batteryKey) private var batteryMinutes = GuestSleep.defaultMinutes
     @AppStorage(GuestSleep.pluggedKey) private var pluggedMinutes = 0
+    @AppStorage(EngineTuning.boostKey) private var shorterBoosts = false
+    @AppStorage(GuestSleep.lockKey) private var displayLock = Device.isPad ? GuestSleep.DisplayLock.battery : .never
+    @AppStorage("henge.guestSleep.lockHintShown") private var lockHintShown = false
+    @State private var showLockHint = false
     @State private var autoSleep = GuestSleep()
     @Environment(\.scenePhase) private var scenePhase
 
@@ -112,7 +126,7 @@ struct SessionView: View {
                         }
                     }
                     .position(x: layout.screen.midX, y: layout.screen.midY)
-                if state != 2 {
+                if (state == 1 || state == 4) && !resumeBlocked {
                     Trackpad()
                         .frame(width: layout.touch.width, height: layout.touch.height)
                         .position(x: layout.touch.midX, y: layout.touch.midY)
@@ -170,6 +184,14 @@ struct SessionView: View {
                 }
                 if let error { errorCard(error, layout) }
                 if pausing { pausingCard(full) }
+                if resumeBlocked && !pausing && !returning && state == 4 {
+                    SessionRecoveryView(name: mac.name, retry: returnToSession, save: pauseTapped)
+                        .frame(width: full.width, height: full.height)
+                }
+                if launch != nil || (returning && !pausing && error == nil) {
+                    SessionLoadingView(name: mac.name, start: launch)
+                        .frame(width: full.width, height: full.height)
+                }
                 KeyboardCatcher(active: $typing).frame(width: 0, height: 0)
             }
             .frame(width: full.width, height: full.height)
@@ -195,9 +217,10 @@ struct SessionView: View {
             }
             .onReceive(NotificationCenter.default.publisher(for: Sharing.macDisplayChanged)) { note in
                 macDisplayOff = note.userInfo?["off"] as? Bool ?? false
+                if !macDisplayOff && activeScene { showLockHint = false }
             }
-            .onChange(of: controlsHidden) { Sharing.controlsHidden = $0 }
-            .onChange(of: autoHideControls) { on in
+            .onChange(of: controlsHidden) { Sharing.controlsHidden = controlsHidden }
+            .onChange(of: autoHideControls) { _, on in
                 if on && Sharing.helperVersion != nil && !controlsHidden { hideControls() }
             }
             .onContinuousHover(coordinateSpace: .local) { phase in
@@ -207,10 +230,13 @@ struct SessionView: View {
                 shown = layout.shown
                 AbsolutePointer.screen = display.isExternal ? nil : layout.screen
             }
-            .onChange(of: layout.shown) { shown = $0 }
-            .onChange(of: layout.screen) { AbsolutePointer.screen = display.isExternal ? nil : $0 }
-            .onChange(of: full) { _ in PointerLock.set(!pointerNeeded) } // a window filling the screen, or no longer
-            .onChange(of: display.isExternal) { AbsolutePointer.screen = $0 ? nil : layout.screen }
+            .onChange(of: layout.shown) { shown = layout.shown }
+            .onChange(of: layout.screen) { AbsolutePointer.screen = display.isExternal ? nil : layout.screen }
+            .onChange(of: full) { PointerLock.set(!pointerNeeded) }
+            .onChange(of: display.isExternal) { _, external in
+                AbsolutePointer.screen = external ? nil : layout.screen
+                if activeScene { resetAutoSleep() }
+            }
             .onDisappear { AbsolutePointer.screen = nil }
         }
         .statusBarHidden(zoomed || Device.isPad)
@@ -232,24 +258,38 @@ struct SessionView: View {
         } message: {
             Text(pauseError ?? "")
         }
+        .alert("Couldn’t Paste", isPresented: Binding(get: { pasteIssue != nil }, set: { if !$0 { pasteIssue = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(pasteIssue ?? "")
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIPasteboard.changedNotification)) { _ in
+            if activeScene { pasteRevision &+= 1 }
+        }
         .onReceive(NotificationCenter.default.publisher(for: QuickActions.pauseRequested)) { _ in
+            cancelText()
             pauseWanted = true
             Task { await pauseOnceInForeground() }
         }
-        .onChange(of: zoomed) { on in
-            zoomFollowing?.cancel()
-            zoomFollowing = on ? Task { await followPointer() } : nil
+        .task(id: followsPointer) {
+            if followsPointer { await followPointer() }
         }
-        .onChange(of: pointerNeeded) { PointerLock.set(!$0) }
+        .onChange(of: pointerNeeded) { PointerLock.set(!pointerNeeded) }
+        .onChange(of: shorterBoosts) { updateBoosts() }
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.batteryStateDidChangeNotification)) { _ in
+            updateBoosts()
             if state == 1 && UIApplication.shared.applicationState == .active { resetAutoSleep() }
         }
-        .onChange(of: scenePhase) { phase in
+        .onChange(of: scenePhase) { _, phase in
+            activeScene = phase == .active
+            if bootRAM > 0 { henge_vm_allow_wake(activeScene ? 1 : 0) }
+            returning = false
             guard phase != .active else {
+                pasteRevision &+= 1
                 if state == 1 || state == 4 { resetAutoSleep() }
                 display.refresh()
                 BackgroundWork.shared.cameBack() /* it worked on in the background: it runs on here */
-                if !pauseWanted && !pausing { InstantResume.cameBack() } /* Pause Mac: it is saved and closed instead */
+                returnToSession()
                 /* iPadOS asks again for the lock only when told to: back from the background, the Mac's pointer followed
                    the iPad's for the rest of a session (25 minutes on 2026-11-29). Ask now and once the window has
                    settled, since it can still be on its way back to full screen. */
@@ -262,48 +302,51 @@ struct SessionView: View {
                 return
             }
             // Preserve the decision through inactive → background, including an early Auto-Lock.
+            cancelText()
             Sharing.cancelSleepCheck()
+            StickyKeys.shared.releaseAll()
             HardwareKeys.releaseAll()
             HardwareMouse.shared.releaseButtons()
             VolumeClicks.shared.releaseButtons()
+            guard bootRAM > 0 else { return } // A load waits for the foreground before starting.
             if henge_vm_sleeping() != 0 {
+                BackgroundWork.shared.stop()
                 InstantResume.finishSleepSaveInBackground()
                 return
             }
             guard !pausing, !pauseWanted else { return }
-            let save = autoSleep.saveOnExit
-            if phase == .inactive {
-                /* A busy Mac (an export) works on in the background, and is paused and saved once done; else as before. */
-                let (mac, ram, cpus, sound) = (mac, bootRAM, bootCPUs, bootSound)
-                let working = !autoSleep.allowLock && ram > 0 && BackgroundWork.shared.begin(macName: mac.name) {
-                    InstantResume.suspend(mac, ramMB: ram, cpus: cpus, sound: sound, autoSleep: save)
-                }
-                if !working { InstantResume.pause(autoSleep: save) }
+            let (mac, ram, cpus, sound) = (mac, bootRAM, bootCPUs, bootSound)
+            let working = BackgroundWork.shared.leaving {
+                InstantResume.suspend(mac, ramMB: ram, cpus: cpus, sound: sound, autoSleep: true)
             }
-            if phase == .background && bootRAM > 0 && !BackgroundWork.shared.active {
-                InstantResume.suspend(mac, ramMB: bootRAM, cpus: bootCPUs, sound: bootSound, autoSleep: save)
+            guard !working else { return }
+            if phase == .inactive { InstantResume.pause() }
+            if phase == .background {
+                InstantResume.suspend(mac, ramMB: ram, cpus: cpus, sound: sound, autoSleep: autoSleep.saveOnExit)
             }
         }
-        .onChange(of: showDetails) { showing in
-            if showing { HardwareKeys.releaseAll(); StickyKeys.shared.releaseAll() }
+        .onChange(of: showDetails) { _, showing in
+            if showing { cancelText(); HardwareKeys.releaseAll(); StickyKeys.shared.releaseAll() }
         }
-        .onChange(of: confirmStop) { showing in
-            if showing { HardwareKeys.releaseAll(); StickyKeys.shared.releaseAll() }
+        .onChange(of: confirmStop) { _, showing in
+            if showing { cancelText(); HardwareKeys.releaseAll(); StickyKeys.shared.releaseAll() }
         }
         .onAppear {
+            activeScene = scenePhase == .active
             UIDevice.current.isBatteryMonitoringEnabled = true
             resetAutoSleep()
-            BackgroundWork.shared.startSampling()
             HardwareMouse.shared.start()
             VolumeClicks.shared.start()
         }
         .onDisappear {
+            activeScene = false
+            cancelText()
+            launch?.cancel()
             Sharing.cancelSleepCheck()
             UIApplication.shared.isIdleTimerDisabled = false
-            BackgroundWork.shared.stopSampling()
+            BackgroundWork.shared.sessionClosed()
             Sharing.shutDownRequest = nil
             QuickActions.clear()
-            zoomFollowing?.cancel()
             StickyKeys.shared.releaseAll()
             HardwareKeys.releaseAll()
             HardwareMouse.shared.stop()
@@ -315,7 +358,7 @@ struct SessionView: View {
     }
 
     /// When there is something of the app's to point at, iPadOS gets its own pointer back.
-    private var pointerNeeded: Bool { state == 2 || showDetails || confirmStop || error != nil || pausing || pauseError != nil }
+    private var pointerNeeded: Bool { state != 1 || showDetails || confirmStop || error != nil || pausing || resumeBlocked || pauseError != nil || pasteIssue != nil }
 
     private var sleepMessage: String? {
         if guestAsleep {
@@ -324,6 +367,9 @@ struct SessionView: View {
             case .failed: return "Couldn't save this Mac. It’s only in memory. Wake it and save your work before leaving Henge."
             default: return nil
             }
+        }
+        if showLockHint && macDisplayOff && autoSleep.displayCleared {
+            return "Your \(Device.name) can now lock. Tap or press a key to wake the Mac."
         }
         switch autoSleep.blocker {
         case .system: return "The Mac is busy. An app is keeping it awake."
@@ -336,37 +382,66 @@ struct SessionView: View {
     private func resetAutoSleep() {
         Sharing.cancelSleepCheck()
         autoSleep = GuestSleep()
+        showLockHint = false
         updateIdleTimer()
     }
 
+    private var powerSource: GuestSleep.Power {
+        switch UIDevice.current.batteryState {
+        case .unplugged: .battery
+        case .charging, .full: .plugged
+        default: .unknown
+        }
+    }
+
+    private func updateBoosts() {
+        guard Device.isPad, bootRAM > 0 else { return }
+        henge_vm_shorter_boosts(shorterBoosts && powerSource == .battery ? 1 : 0)
+    }
+
     private func updateIdleTimer() {
-        let keepAwake = autoSleep.keepScreenAwake(asleep: guestAsleep, recovery: recovery,
-                                                  lockDuringSleep: guestSleep || pluggedMinutes > 0)
+        let power = powerSource
+        let lockAsleep = displayLock.enabled(on: power) || (power == .battery && guestSleep)
+            || (power == .plugged && pluggedMinutes > 0)
+        let keepAwake = display.isExternal || BackgroundWork.shared.active ||
+            autoSleep.keepScreenAwake(asleep: guestAsleep, recovery: recovery, lockDuringSleep: lockAsleep)
         if UIApplication.shared.isIdleTimerDisabled != keepAwake { UIApplication.shared.isIdleTimerDisabled = keepAwake }
+    }
+
+    private func displaySleep(_ power: GuestSleep.Power) -> GuestSleep.Display {
+        guard macDisplayOff, displayLock.enabled(on: power), !display.isExternal else { return .on }
+        if Sharing.helperVersion != nil { return .checkHelper }
+        guard Sharing.quiet, henge_vm_sound_running() == 0 else { return .on }
+        return .quietWithoutHelper
     }
 
     /// Runs on the session's existing one-second tick. A sleeping guest owns its own wake path.
     private func updateAutoSleep() {
-        guard UIApplication.shared.applicationState == .active else { return }
-        guard !pointerNeeded, !pauseWanted, shutDownAsked == nil, !BackgroundWork.shared.active else {
+        guard activeScene, UIApplication.shared.applicationState == .active else { return }
+        guard !pointerNeeded, !pauseWanted, shutDownAsked == nil, !BackgroundWork.shared.active, !display.isExternal else {
             resetAutoSleep()
             return
         }
-        let power: GuestSleep.Power
-        switch UIDevice.current.batteryState {
-        case .unplugged: power = .battery
-        case .charging, .full: power = .plugged
-        default: power = .unknown
-        }
+        let power = powerSource
+        let panel = displaySleep(power)
         let before = autoSleep.blocker, allowed = autoSleep.allowLock
         let answer = autoSleep.checking ? GuestSleep.Answer(rawValue: henge_share_sleep_answer()) ?? .unknown : .waiting
         let action = autoSleep.update(now: ProcessInfo.processInfo.systemUptime, input: henge_vm_input_serial(), power: power,
-                                      batteryMinutes: guestSleep ? batteryMinutes : 0, pluggedMinutes: pluggedMinutes, answer: answer)
+                                      batteryMinutes: guestSleep ? batteryMinutes : 0, pluggedMinutes: pluggedMinutes,
+                                      answer: answer, display: panel)
         if !autoSleep.checking { Sharing.cancelSleepCheck() }
         if before != autoSleep.blocker, let sleepMessage { HengeLog.log("sleep", sleepMessage) }
-        if !allowed && autoSleep.allowLock { HengeLog.log("sleep", "no assertion, allowing Auto-Lock for macOS sleep") }
+        if !allowed && autoSleep.allowLock {
+            HengeLog.log("sleep", "allowing Auto-Lock on \(power), display \(panel)")
+            if autoSleep.displayCleared && !lockHintShown {
+                showLockHint = true
+                lockHintShown = true
+            }
+        }
         updateIdleTimer()
         switch action {
+        case .checkDisplay:
+            Sharing.checkSleep(allowSleep: false)
         case .askToSleep, .checkBeforeSave:
             HengeLog.log("sleep", action == .askToSleep ? "idle on \(power), checking before sleep" : "still awake, checking before Pause")
             Sharing.checkSleep(allowSleep: action == .askToSleep)
@@ -513,14 +588,30 @@ struct SessionView: View {
     }
 
     /// The system's paste button: iOS asks no permission for it, as it would if the app read the clipboard itself.
-    private var pasteTool: some View {
-        PasteButton(payloadType: String.self) { texts in
-            resetAutoSleep()
-            if let text = texts.first { Sharing.paste(text) }
+    @ViewBuilder private var pasteTool: some View {
+        if textTask != nil {
+            tool("stop.circle.fill", "Stop sending text", tint: .orange, action: cancelText)
+        } else {
+            PasteButton(payloadType: String.self) { texts in
+                guard activeScene, !pointerNeeded, let text = texts.first else { return }
+                resetAutoSleep()
+                cancelText()
+                let target = Keys.TextTarget()
+                textTask = Task {
+                    let issue = await Sharing.paste(text, into: target)
+                    guard !Task.isCancelled else { return }
+                    pasteIssue = issue
+                    textTask = nil
+                }
+            }
+            // UIKit can keep the old availability across a round trip through another app.
+            // Recreate only the system control, without reading clipboard contents.
+            .id(pasteRevision)
+            .labelStyle(.iconOnly)
+            .buttonBorderShape(.circle)
+            .tint(Desk.raised)
+            .frame(width: 44, height: 44)
         }
-        .labelStyle(.iconOnly)
-        .buttonBorderShape(.circle)
-        .tint(Desk.raised)
     }
 
     /// Hides the session's controls; four fingers on the screen bring them back. The first few times say so.
@@ -571,7 +662,7 @@ struct SessionView: View {
         } else {
             pill.position(x: layout.touch.midX, y: layout.touch.height - layout.insets.bottom - 34)
         }
-        if zoomed { zoomMap(layout) }
+        if followsPointer { zoomMap(layout) }
     }
 
     /// The whole screen, small, with where the zoomed view is on it.
@@ -596,15 +687,37 @@ struct SessionView: View {
         .allowsHitTesting(false)
     }
 
-    /// Keeps the pointer in view: the view moves when the pointer nears its edge.
+    // Neither the 30 Hz pointer poll nor the thumbnail belongs on a sleeping
+    // Mac. Let SwiftUI restart both after waking or a failed Pause.
+    private var followsPointer: Bool {
+        zoomed && activeScene && !display.isExternal && !guestAsleep && !macDisplayOff &&
+            !pointerNeeded && !returning
+    }
+
+    /// Keeps the pointer in view when it nears the edge of a zoomed screen.
     private func followPointer() async {
-        var tick = 0
+        var tick = 0, lastPoint = CGPoint(x: -1, y: -1)
+        var lastFrame: UInt64?
+        let height = Int(224 / mac.aspect)
+        let generation = henge_vm_generation()
         while !Task.isCancelled {
             var x: Int32 = 0, y: Int32 = 0
             if henge_vm_pointer(&x, &y) == 0 {
                 moveZoom(toward: CGPoint(x: CGFloat(x) / CGFloat(mac.screen.width), y: CGFloat(y) / CGFloat(mac.screen.height)))
             }
-            if tick % 60 == 0, let image = MacPreview.capture(width: 224, height: Int(224 / mac.aspect)) { map = UIImage(cgImage: image) }
+            if tick % 60 == 0 {
+                let frame = henge_vm_gpu_frames()
+                let point = CGPoint(x: CGFloat(x), y: CGFloat(y))
+                if lastFrame != frame || lastPoint != point {
+                    let image = await Task.detached(priority: .utility) { MacPreview.capture(width: 224, height: height) }.value
+                    guard !Task.isCancelled, henge_vm_generation() == generation else { return }
+                    if let image {
+                        map = UIImage(cgImage: image)
+                        lastFrame = frame
+                        lastPoint = point
+                    }
+                }
+            }
             tick += 1
             try? await Task.sleep(nanoseconds: 33_000_000)
         }
@@ -648,20 +761,53 @@ struct SessionView: View {
     private var phase: String {
         switch state {
         case 0: return error == nil ? "Starting…" : "Not started"
+        case 1 where guestAsleep: return "Mac asleep"
         case 1: return userCode ? "macOS is running" : "Booting"
         case 3: return "Finishing shutdown…"
+        case 4: return "Paused"
         default: return "Stopped (\(String(cString: henge_vm_exit_reason())))"
         }
     }
 
     private func refreshDetails() {
         cpusOn = henge_vm_cpus_on()
+        if let source = henge_vm_last_wake() {
+            switch String(cString: source) {
+            case "input": wakeReason = "Keyboard or pointer"
+            case "RTC alarm": wakeReason = "Mac clock alarm"
+            case "HV_SLEEP_TIMEOUT": wakeReason = "Test timer"
+            case "sleep recovery": wakeReason = "Reopened sleeping Mac"
+            default: wakeReason = nil
+            }
+        } else { wakeReason = nil }
         framesOut = henge_vm_net_frames(1)
         framesIn = henge_vm_net_frames(0)
+        var sample = SessionMemory()
+        sample.windows = henge_vm_scroll_memory(&sample.waitMS, &sample.readMB, &sample.decompressedMB)
+        sample.guestPressure = henge_share_guest_memory(&sample.guestSwapMB)
+        if sample != memory { memory = sample }
         helperRunning = Sharing.helperRunning
         helperVersion = Sharing.helperVersion
         sharedFolders = SharedFolders.entries
         log = HengeLog.recentLines(30)
+    }
+
+    @ViewBuilder private var memoryNote: some View {
+        if Device.isPad && memory.repeated && !memoryNoteDismissed {
+            Section("Scrolling and Memory") {
+                Text("Henge recorded \(memory.windows) recent pauses while scrolling and recovering memory. The longest wait for a frame was \(memory.waitMS) ms.")
+                LabeledContent("Henge read from swap", value: "\(memory.readMB) MB")
+                LabeledContent("Henge decompressed", value: "\(memory.decompressedMB) MB")
+                if let gb = memory.suggestion(runningMB: bootRAM, suggestedGB: Device.suggestedRAMGB) {
+                    Text("To compare, shut down macOS, set Memory to \(gb) GB in this Mac’s settings and repeat the same work. Keep the current setting if the Mac slows down.")
+                } else if memory.guestPressure == 0 {
+                    Text("Check Memory Pressure in the Mac’s Activity Monitor before changing RAM. Henge Helper can show the Mac’s current pressure here.")
+                } else if memory.guestPressure != 1 || memory.guestSwapMB >= 256 {
+                    Text("macOS is also under memory pressure or using swap. Try closing unused apps before reducing the Mac’s RAM.")
+                }
+                Button("Dismiss for This Session") { memoryNoteDismissed = true }
+            }
+        }
     }
 
     private var details: some View {
@@ -670,11 +816,20 @@ struct SessionView: View {
                 Section(phase) {
                     LabeledContent("CPUs on", value: "\(cpusOn) of \(bootCPUs > 0 ? bootCPUs : cpus)")
                     LabeledContent("Temperature", value: Self.thermalLabel(thermalState))
+                    if let wakeReason { LabeledContent("Last wake", value: wakeReason) }
+                    if let summary = memory.guestSummary { LabeledContent("Mac memory pressure", value: summary) }
                     LabeledContent("Translated blocks", value: String(format: "%.1f M/s", blocksPerSecond / 1e6))
                     LabeledContent("Network frames", value: "\(framesOut) out, \(framesIn) in")
                     LabeledContent("Up", value: "\(Int(Date().timeIntervalSince(started))) s")
                 }
+                memoryNote
+                if Device.isPad {
+                    Section("Performance") { BatteryBoostControl() }
+                }
                 Section("Display") {
+                    if refreshHz > 0 {
+                        LabeledContent("Mac display", value: "\(mac.screen.width) × \(mac.screen.height) · \(refreshHz) Hz")
+                    }
                     Toggle("Color matching", isOn: $matchScreenColors)
                     LabeledContent("Brightness", value: "\(Int(screenBrightness * 100))%")
                     Slider(value: $screenBrightness, in: 0.4...1)
@@ -711,6 +866,7 @@ struct SessionView: View {
                     Text("On the Mac, each one is a folder in My Shared Files (Finder, Locations), which is also the Henge folder in the Mac's home folder. If Finder already shows My Shared Files, click it again to see a new one. A folder on an SD card or a drive is there while it's connected; after plugging it back in, open Details again. Swipe left on one to stop sharing it.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
+                PhotoExportSection(macName: mac.name)
                 Section("Henge Helper") {
                     LabeledContent("Menu bar helper", value: helperVersion != nil ? "On" : helperRunning ? "Clipboard only" : "Not set up")
                     if let helperVersion {
@@ -771,12 +927,20 @@ struct SessionView: View {
         }
     }
 
+    private func cancelText() {
+        textTask?.cancel()
+        textTask = nil
+    }
+
     // The sheet needs time to close before typing. The user presses Return in the guest.
     private func typeDetailsCommand(_ command: String) {
+        cancelText()
         showDetails = false
-        Task {
-            try? await Task.sleep(nanoseconds: 600_000_000)
-            await Keys.typeSlowly(command)
+        let target = Keys.TextTarget()
+        textTask = Task {
+            do { try await Task.sleep(for: .milliseconds(600)) } catch { return }
+            await Keys.typeSlowly(command, into: target)
+            if !Task.isCancelled { textTask = nil }
         }
     }
 
@@ -797,9 +961,13 @@ struct SessionView: View {
         state = 0
         userCode = false
         cpusOn = 0
+        refreshHz = 0
+        wakeReason = nil
         blocksPerSecond = 0
         framesOut = 0
         framesIn = 0
+        memory = SessionMemory()
+        memoryNoteDismissed = false
         zoomed = false
         controlsHidden = false
         showRevealHint = false
@@ -808,6 +976,7 @@ struct SessionView: View {
         showWallpaperTip = false
         bootRAM = 0
         pausing = false
+        returning = false
         while henge_vm_state() == 3 && !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
@@ -821,10 +990,10 @@ struct SessionView: View {
         let available = GuestMemory.prepare(mac)
         HengeLog.log("session", "available memory \(henge_available_memory() >> 20) MB")
         guard available >= 1024 else {
+            UIApplication.shared.isIdleTimerDisabled = false
             error = "There is not room for this Mac's memory: it needs a few GB of free storage."
             return
         }
-        var buffer = [CChar](repeating: 0, count: 256)
         JITBootstrap.releaseLingeringDebugger()
         Sharing.prepare()
         EngineTuning.apply()
@@ -851,37 +1020,49 @@ struct SessionView: View {
         } else {
             henge_vm_set_identity(nil, nil, nil)
         }
-        let rc: Int32
+        let resume: SavedSession?
         let ram: UInt64
         switch SavedSession.check(mac, availableMB: available) {
         case .blocked(let reason), .settingsMismatch(let reason):
+            UIApplication.shared.isIdleTimerDisabled = false
             error = reason
             HengeLog.log("resume", "kept the save after a failed check: \(reason)")
             return
         case .resume(let saved):
+            resume = saved
             ram = saved.ramMB
             bootSound = saved.sound
             bootCPUs = saved.cpus
             henge_vm_set_sound_device(bootSound ? 1 : 0)
             HengeLog.log("resume", "picking up the Mac saved \(Int(Date().timeIntervalSince(saved.at))) s ago, \(saved.cpus) CPUs")
-            let t0 = Date()
-            rc = henge_vm_resume(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(saved.cpus),
-                                 SavedSession.file(for: mac).path, saved.id, &buffer, buffer.count)
-            if rc == 0 { HengeLog.log("resume", String(format: "resumed in %.1f s", Date().timeIntervalSince(t0))) }
         case .fresh:
+            resume = nil
             ram = available
             bootSound = (mac.soundEnabled ?? true) && getenv("HV_NO_SOUND") == nil
             bootCPUs = cpus
             henge_vm_set_sound_device(bootSound ? 1 : 0)
-            rc = henge_vm_boot(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(cpus), &buffer, buffer.count)
         }
-        guard rc == 0 else {
-            error = String(cString: buffer)
-            HengeLog.log("session", "could not start: \(String(cString: buffer))")
+        let load = SessionStart(mac: mac, ram: ram, cpus: bootCPUs, saved: resume)
+        launch = load
+        let t0 = Date()
+        let outcome = await load.start { activeScene && UIApplication.shared.applicationState == .active }
+        if launch === load { launch = nil }
+        switch outcome {
+        case .running:
+            state = 1
+            if resume != nil { HengeLog.log("resume", String(format: "resumed in %.1f s", Date().timeIntervalSince(t0))) }
+        case .failed(let reason):
+            error = reason
+            UIApplication.shared.isIdleTimerDisabled = false
+            HengeLog.log("session", "could not start: \(reason)")
+            return
+        case .cancelled:
+            if !Task.isCancelled { close() }
             return
         }
         HengeLog.log("session", "virtual sound device \(bootSound ? "on" : "off")")
         bootRAM = ram
+        updateBoosts()
         InstantResume.protectSleep(of: mac, ramMB: ram, cpus: bootCPUs, sound: bootSound)
         QuickActions.offerPause(for: mac)
         started = Date()
@@ -891,6 +1072,7 @@ struct SessionView: View {
         var lastBlocks = henge_vm_blocks()
         var lastTime = Date()
         var lastGPUFrames = henge_vm_gpu_frames()
+        var lastPreview: UInt64?
         var tick = 0
         while !Task.isCancelled {
             state = henge_vm_state()
@@ -913,9 +1095,18 @@ struct SessionView: View {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 continue
             }
-            if state == 1 { updateAutoSleep() }
+            if state == 1 {
+                if refreshHz == 0 || showDetails {
+                    let hz = henge_vm_display_hz()
+                    if hz > 0 && hz != refreshHz {
+                        refreshHz = hz
+                        HengeLog.log("session", "Mac display \(mac.screen.width)×\(mac.screen.height) at \(hz) Hz")
+                    }
+                }
+                updateAutoSleep()
+            }
             if state == 3 || state == 4 { /* starting, stopping, or paused while Henge is in the background */
-                try? await Task.sleep(nanoseconds: 100_000_000)
+                try? await Task.sleep(for: .milliseconds(state == 4 && !pausing ? 1000 : 100))
                 continue
             }
             userCode = userCode || henge_vm_guest_el0() != 0
@@ -931,12 +1122,13 @@ struct SessionView: View {
             }
             if state == 2 && pausing { break } /* paused and released: the session closes */
             if state == 2 {
+                cancelText()
+                BackgroundWork.shared.sessionClosed()
                 Sharing.cancelSleepCheck()
                 QuickActions.clear()
                 typing = false
                 showDetails = false
                 confirmStop = false
-                zoomFollowing?.cancel()
                 StickyKeys.shared.releaseAll()
                 HardwareKeys.releaseAll()
                 HardwareMouse.shared.stop()
@@ -997,34 +1189,54 @@ struct SessionView: View {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 10) { showWallpaperTip = false }
             }
             if tick % 30 == 0 { HengeLog.logFootprint("session") } // how close to the limit, for a memory kill leaves no crash report
-            if tick % 60 == 0 { MacPreview.save(for: mac) }
+            if tick % 60 == 0, !macDisplayOff, activeScene, !pausing, lastPreview != lastGPUFrames {
+                lastPreview = lastGPUFrames
+                MacPreview.save(for: mac)
+            }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
     }
 
     private func stopTapped() {
-        if state == 1 { confirmStop = true } else { close() }
+        if state == 1 && !pausing && !returning { confirmStop = true }
+    }
+
+    private func returnToSession() {
+        guard activeScene, !returning, !pauseWanted, !pausing, bootRAM > 0 else { return }
+        returning = true
+        InstantResume.cameBack {
+            returning = false
+            let result = henge_vm_state()
+            if result == 1 || result == 4 { state = result }
+            resumeBlocked = result == 4
+            if resumeBlocked { showDetails = false }
+            updateBoosts()
+        }
     }
 
     /// Saves the Mac as it is and closes it; starting it again picks it up there (InstantResume.pauseAndRelease).
     private func pauseTapped() {
+        cancelText()
         pauseWanted = false
+        returning = false
         let now = henge_vm_state()
         guard (now == 1 || now == 4) && bootRAM > 0 && !pausing && henge_vm_sleeping() == 0 else { return }
+        BackgroundWork.shared.stop()
         resetAutoSleep()
         pausing = true
         typing = false
         showDetails = false
         confirmStop = false
         keepRunning()
-        zoomFollowing?.cancel()
         StickyKeys.shared.releaseAll()
         HardwareKeys.releaseAll()
         HardwareMouse.shared.releaseButtons()
-        MacPreview.saveNow(for: mac)
+        VolumeClicks.shared.releaseButtons()
         InstantResume.pauseAndRelease(mac, ramMB: bootRAM, cpus: bootCPUs, sound: bootSound) { reason in
             if let reason {
                 pausing = false
+                resumeBlocked = henge_vm_state() == 4
+                if resumeBlocked { state = 4 }
                 pauseError = reason
                 return
             }
@@ -1074,6 +1286,8 @@ struct SessionView: View {
     /// power button is pressed, and macOS 15 asks on the Mac (Shut Down is its default button). Apps can still ask to
     /// save, or stop it; Turn Off Now is the old way, at once.
     private func shutDown() {
+        cancelText()
+        BackgroundWork.shared.stop()
         resetAutoSleep()
         confirmStop = false
         guard state == 1 else { return finish() }

@@ -97,6 +97,8 @@ HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus);
 void hv_xhci_key(HvXhci *x, uint8_t usage, int down);
 /* The same, by Linux input key code (what the host UI produces). */
 void hv_xhci_key_linux(HvXhci *x, uint16_t code, int down);
+/* With CPUs stopped, end any held keys, touches and trackpad press. */
+void hv_xhci_release_all(HvXhci *x);
 /* Keyboard reports the guest has taken so far (a controller reset does not clear it). */
 uint64_t hv_xhci_keys_delivered(HvXhci *x);
 /* Any thread: a Magic Trackpad 2 touch. phase: 0 down, 1 move, 2 up. id: a

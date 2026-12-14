@@ -323,10 +323,21 @@ struct MacSettingsView: View {
                     DeskBar(fraction: machines.exported)
                 }
                 .padding(17)
+            } else if SavedSession.hasSave(for: mac) {
+                Text("Resume and shut down macOS before exporting. A disk export can’t include a paused session.")
+                    .font(.system(size: 14)).foregroundStyle(Desk.dim)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(17)
             } else {
                 row("Export", symbol: "square.and.arrow.up", tint: Desk.accentLight) { machines.export(mac) }
+                    .disabled(machines.importing != nil || Installer.shared.busy)
             }
-            if let folder = machines.lastExport {
+            if let error = machines.lastError {
+                Text(error).font(.system(size: 14)).foregroundStyle(Desk.bad)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(17)
+            }
+            if let folder = machines.lastExport, machines.lastExportID == mac.id {
                 divider
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Saved in Files, under Henge, Exports, \(folder.lastPathComponent). Deleting Henge deletes it too, so move it somewhere else first.")
@@ -339,6 +350,7 @@ struct MacSettingsView: View {
             }
             divider
             row("Delete this Mac", symbol: nil, tint: Desk.bad) { confirmDelete = true }
+                .disabled(machines.exportingID == mac.id)
         }
         .deskCard()
     }

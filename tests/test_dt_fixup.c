@@ -1088,6 +1088,11 @@ static void test_scan_thread_lifetime(void) {
     hv_dt_fixup_run();
     usleep(30000);
     double t0 = secs();
+    CHECK(hv_dt_fixup_pause() == 1);
+    CHECK(secs() - t0 < 0.5);
+    hv_dt_fixup_run();
+    usleep(10000);
+    t0 = secs();
     hv_dt_fixup_join();
     CHECK(secs() - t0 < 0.5);
     free(ram1); /* nothing reads it now */
@@ -1097,6 +1102,10 @@ static void test_scan_thread_lifetime(void) {
     usleep(10000);
     hv_dt_fixup_stop(); /* the GPU drew: the scan ends, the thread waits on to clear vmm-present */
     usleep(300000);     /* into a long nap */
+    t0 = secs();
+    CHECK(hv_dt_fixup_pause() == 1);
+    CHECK(secs() - t0 < 0.1);
+    hv_dt_fixup_run();
     t0 = secs();
     hv_dt_fixup_join();
     CHECK(secs() - t0 < 0.1); /* the nap ends on the signal */

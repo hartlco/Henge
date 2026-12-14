@@ -4,6 +4,7 @@
 #include <pthread.h>
 
 #include "virtio.h"
+#include "scroll_trace.h"
 
 /* virtio-input (device type 18), Linux input event codes, as macOS's
    AppleVirtIOInput drivers expect: it calls a device with relative X/Y a
@@ -45,8 +46,11 @@ HvVirtioInput *hv_virtio_input_create(HvMachine *m, HvPcie *bus, int kind);
 void hv_virtio_input_send(HvVirtioInput *d, uint16_t type, uint16_t code, int32_t value);
 /* Queue a whole report, including its terminating EV_SYN, before waking the CPU. */
 void hv_virtio_input_send_events(HvVirtioInput *d, const HvInputEvent *events, unsigned count);
+/* Before restarting a saved Mac, end any buttons held by the previous UI. */
+void hv_virtio_input_release_buttons(HvVirtioInput *mouse);
 /* At most one unread hardware wheel step per axis while the guest is busy. */
 void hv_virtio_input_scroll_step(HvVirtioInput *d, int dx, int dy);
+void hv_virtio_input_scroll_traced(HvVirtioInput *d, int dx, int dy, HvWheelTicket ticket);
 /* CPU thread: hand queued events to the guest's buffers. */
 void hv_virtio_input_poll(HvVirtioInput *d);
 /* Any thread, for the log: events queued, handed to the guest and lost to a full ring since the device was made,

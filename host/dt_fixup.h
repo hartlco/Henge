@@ -36,6 +36,9 @@
    is anything to do. ram is the guest's RAM (ram_base its physical base, for
    reading boot_args pointers), which the scan reads and writes. */
 int hv_dt_fixup_start(uint8_t *ram, uint64_t ram_size, uint64_t ram_base, const char *product_name, const char *model_id);
+/* Reuse the scanner's boot_args location for the boot display. The caller
+   validates the current video fields before use. UINT64_MAX if unknown. */
+uint64_t hv_dt_fixup_boot_offset(void);
 /* 1: ram is anonymous memory, whose pages the host never handed out are zero (mincore): the scan leaves them alone
    rather than make them real memory. 0 (default): it reads all of it. Before hv_dt_fixup_start. */
 void hv_dt_fixup_untouched_zero(int on);
@@ -49,6 +52,9 @@ void hv_dt_fixup_untouched_zero(int on);
 void hv_dt_fixup_set_identity(const HvPlatformId *id);
 /* Start the background scan thread (does not stall the guest's CPU). */
 void hv_dt_fixup_run(void);
+/* Quiesce before saving RAM. Returns nonzero if the in-memory Mac
+   should resume the watch when its CPU threads restart. */
+int hv_dt_fixup_pause(void);
 /* One synchronous pass (tests; the thread calls this too). */
 void hv_dt_fixup_poll(void);
 /* The exact tree boot_args names, as a RAM offset and length: the final blob

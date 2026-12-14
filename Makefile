@@ -14,8 +14,9 @@ METAL_LIBS = $(VIDEO_LIBS) -framework Foundation -framework QuartzCore -framewor
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_csr $(B)/test_shutdown $(B)/test_net_wait $(B)/test_share $(B)/test_preview \
-        $(B)/test_vt_encoder $(B)/test_pvg_hash $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm \
-        $(B)/test_guest_sleep $(B)/test_guest_assertions $(B)/test_saved_session
+        $(B)/test_vt_encoder $(B)/test_vt_host $(B)/test_pvg_hash $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm \
+        $(B)/test_guest_sleep $(B)/test_guest_assertions $(B)/test_saved_session $(B)/test_app_switch $(B)/test_session_start \
+        $(B)/test_hvsparse $(B)/test_machine_files $(B)/test_photo_export $(B)/test_session_memory
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -131,6 +132,10 @@ $(B)/test_share: tests/test_share.c $(B)/share.o $(B)/preview.o
 $(B)/test_vt_encoder: tests/test_vt_encoder.c $(B)/vt_encoder.o
 	$(CC) $(CFLAGS) $^ -framework CoreFoundation -o $@
 
+# A decoded picture into the Mac's surface: every plane is checked before any is copied.
+$(B)/test_vt_host: tests/test_vt_host.c devices/vt_api.c | $(B)
+	$(CC) $(CFLAGS) -Itests tests/test_vt_host.c devices/vt_api.c -framework CoreVideo -framework CoreFoundation -framework IOSurface -o $@
+
 # Separate hardware test: both H.264 and HEVC encoders are required.
 $(B)/test_vt_direct: tests/test_vt_direct.m $(B)/vt_encoder.o $(B)/vt_direct.o
 	$(CC) $(CFLAGS) -fobjc-arc $^ $(VIDEO_LIBS) -framework Foundation -framework IOSurface -o $@
@@ -146,6 +151,21 @@ $(B)/test_guest_previews: tests/test_guest_previews.m tools/guest-preview.m tool
 $(B)/test_guest_sleep: ios/Henge/GuestSleep.swift tests/test_guest_sleep.swift | $(B)
 	xcrun --sdk macosx swiftc $^ -o $@
 
+$(B)/test_machine_files: ios/Henge/MachineFiles.swift tests/test_machine_files.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
+
+$(B)/test_photo_export: ios/Henge/PhotoExportBatch.swift ios/Henge/ExportJob.swift tests/test_photo_export.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
+
+$(B)/test_app_switch: ios/Henge/AppSwitch.swift tests/test_app_switch.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
+
+$(B)/test_session_start: ios/Henge/SessionStart.swift tests/test_session_start.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
+
+$(B)/test_session_memory: ios/Henge/SessionMemory.swift tests/test_session_memory.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
+
 $(B)/test_saved_session: ios/Henge/SavedSession.swift tests/test_saved_session.swift | $(B)
 	xcrun --sdk macosx swiftc $^ -o $@
 
@@ -153,7 +173,7 @@ $(B)/test_guest_assertions: tests/test_guest_assertions.m tools/guest-sleep.h | 
 	$(CC) -fobjc-arc -framework Foundation -framework IOKit $< -o $@
 
 $(B)/test_vm_lifecycle: tests/test_vm_lifecycle.c ios/Henge/Native/henge-vm.c $(ENGINE) $(DEV) $(B)/vm.o $(B)/dt_fixup.o $(B)/snapshot.o $(B)/audio_mac.o $(B)/net_slirp.o $(B)/net_wait.o $(B)/dns_proxy.o $(B)/share.o $(B)/preview.o $(B)/usb_host.o
-	$(CC) $(CFLAGS) -Iios/Henge/Native $^ $(SLIRP_LIBS) $(METAL_LIBS) -framework AudioToolbox -lcompression -o $@
+	$(CC) $(CFLAGS) -Iios/Henge/Native $^ $(SLIRP_LIBS) $(METAL_LIBS) -framework AudioToolbox -lcompression -lz -o $@
 
 test-vm-lifecycle: $(B)/test_vm_lifecycle
 	$(B)/test_vm_lifecycle
@@ -166,8 +186,12 @@ $(B)/test_pvg_lifecycle: tests/test_pvg_lifecycle.m $(ENGINE) $(DEV)
 $(B)/test_pvg_archive: tests/test_pvg_archive.m $(ENGINE) $(DEV)
 	$(CC) $(CFLAGS) -fobjc-arc $^ $(METAL_LIBS) -o $@
 
+$(B)/test_hvsparse: tests/test_hvsparse.c host/hvsparse.c host/hvsparse.h | $(B)
+	$(CC) $(CFLAGS) -Dlseek=test_sparse_seek -c host/hvsparse.c -o $(B)/sparse_test.o
+	$(CC) $(CFLAGS) $< $(B)/sparse_test.o -lz -o $@
+
 $(B)/hvsparse: tools/hvsparse_main.c host/hvsparse.c host/hvsparse.h | $(B)
-	$(CC) $(CFLAGS) tools/hvsparse_main.c host/hvsparse.c -o $@
+	$(CC) $(CFLAGS) tools/hvsparse_main.c host/hvsparse.c -lz -o $@
 
 # Block-level tests: test_X.c plus X_programs.S, run natively and through the JIT.
 $(B)/test_devices: tests/test_devices.c tests/devices_programs.S tests/harness.S tests/harness.h $(ENGINE) $(DEV)

@@ -49,7 +49,7 @@ static void check_surface_rows(HvPvgMetal *metal, int two_levels) {
     swap[0] = 8;
     swap[1] = 13 * sizeof *swap;
     hv_pvg_metal_submit(metal, board.pvg, 0, swap, swap[1]);
-    hv_pvg_metal_quiesce(metal);
+    assert(hv_pvg_metal_quiesce(metal) == 0);
     const uint8_t *pixels;
     uint32_t w, h;
     assert(hv_pvg_metal_frame(metal, &pixels, &w, &h) == 0 && w == 1 && h == 3);

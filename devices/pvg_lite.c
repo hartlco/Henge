@@ -68,7 +68,7 @@ struct HvPvgLite {
     uint64_t io_regs[0x40 / 8];
     uint32_t root_rp, status, chan_pending;
     int root_pending, iosfc_pending;
-    uint64_t display_pa;
+    _Atomic uint64_t display_pa;
     uint64_t swaps;
     _Atomic int display_off; /* the Mac turned its display off (op 9); input from the iPad turns it on again */
     /* The last stamp handed to the worker per channel, and who is being drained. */
@@ -189,7 +189,6 @@ void hv_pvg_lite_mode(uint32_t *width, uint32_t *height) {
 static void display_set_page(HvPvgLite *p, uint64_t pa) {
     uint8_t *d = hv_phys_ptr(p->m, pa, 0x4000);
     if (!d) return;
-    p->display_pa = pa;
 #define PUT32(off, v) (*(uint32_t *)(d + (off)) = (uint32_t)(v))
 #define PUTF(off, v) (*(float *)(d + (off)) = (v))
     PUT32(0x00, 1);
@@ -216,6 +215,7 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
     d[0xfa9] = 1;    /* ack pending */
     PUT32(0xfc0, 1); /* state: told the guest, waiting for the ack */
     __atomic_store_n((uint32_t *)(d + 0x100), 4, __ATOMIC_RELEASE); /* mode change: read when the guest sets its mask */
+    p->display_pa = pa;
 #undef PUT32
 #undef PUTF
 }
@@ -232,6 +232,8 @@ static int task_read(HvPvgLite *p, uint32_t task, uint64_t off, void *to, uint32
 static void display_swap(HvPvgLite *p, uint64_t mapping, const uint32_t *args) {
     uint8_t *d = p->display_pa ? hv_phys_ptr(p->m, p->display_pa, 0x4000) : NULL;
     if (!d) return;
+    if (__atomic_load_n(&p->m->qos.adaptive, __ATOMIC_RELAXED) & HV_BOOST_SCROLL)
+        hv_qos_scroll_frame(&p->m->qos, mach_absolute_time());
     memcpy(d + 0xf80, args + 4, 16); /* gamma table offset, length */
     memcpy(d + 0xf90, args + 8, 8);  /* gamma entries, sum */
     {   /* m4 fork: say what the gamma table is whenever it changes (colour is washed out without it) */
@@ -620,7 +622,13 @@ int hv_pvg_lite_display_off(HvPvgLite *p) {
 }
 
 uint8_t *hv_pvg_lite_display_page(HvPvgLite *p) {
-    return p->display_pa ? hv_phys_ptr(p->m, p->display_pa, 0x4000) : NULL;
+    uint64_t pa = p ? atomic_load_explicit(&p->display_pa, memory_order_acquire) : 0;
+    return pa ? hv_phys_ptr(p->m, pa, 0x4000) : NULL;
+}
+
+uint32_t hv_pvg_lite_display_hz(HvPvgLite *p) {
+    const uint8_t *d = hv_pvg_lite_display_page(p);
+    return d ? __atomic_load_n((const uint32_t *)(d + 0x214), __ATOMIC_ACQUIRE) >> 16 : 0;
 }
 
 void hv_pvg_lite_command(HvPvgLite *p, const uint32_t *cmd, uint32_t len) {
@@ -969,9 +977,9 @@ int hv_pvg_lite_set_state(HvPvgLite *p, const void *in, size_t len) {
 }
 
 /* CPUs stopped: the GPU's queued work done, and what only it holds copied into guest memory. */
-void hv_pvg_lite_quiesce(HvPvgLite *p) {
+int hv_pvg_lite_quiesce(HvPvgLite *p) {
     HvPvgMetal *metal = p ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL;
-    if (metal) hv_pvg_metal_quiesce(metal);
+    return metal ? hv_pvg_metal_quiesce(metal) : 0;
 }
 
 size_t hv_pvg_lite_display_state(HvPvgLite *p, void *out, size_t cap) {

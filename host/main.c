@@ -33,12 +33,18 @@
 #define board (*hv_vm_board())
 #define cpu (*hv_vm_cpu(0))
 static int ncpus = 3; /* --cpus: 3 boots as fast as 4 on a 2+4-core Mac and leaves room for the window */
-static volatile sig_atomic_t interrupted;
+static _Atomic int interrupted;
 
-static void on_signal(int sig) {
-    (void)sig;
-    interrupted = 1;
-    hv_vm_stop();
+/* Stopping a VM signals worker condition variables. Run it on a normal
+   thread, never in the middle of the same worker's critical section. */
+static void handle_stop_signal(int sig) {
+    signal(sig, SIG_IGN);
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, sig, 0,
+                                                      dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+    dispatch_source_set_event_handler(source, ^{
+        if (!atomic_exchange(&interrupted, 1)) hv_vm_stop();
+    });
+    dispatch_activate(source); /* both signal sources live for the CLI's lifetime */
 }
 
 #define reason_name hv_vm_reason_name
@@ -1120,8 +1126,7 @@ static void *cpu_thread(void *unused) {
             fprintf(stderr, "hengevm: no boot display found\n");
         }
     }
-    hv_vm_flush_disks();
-    exit(0);
+    exit(hv_vm_flush_disks() ? 1 : 0);
     return NULL;
 }
 
@@ -1286,8 +1291,8 @@ int main(int argc, char **argv) {
     m.stats_interval = stats; /* set after the machine is made, which clears it */
     if (profile) m.prof = calloc(HV_PROF_RING, sizeof *m.prof);
     m.chain = !no_chain && brk == ~0ull; /* breakpoints need every block to come back */
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
+    handle_stop_signal(SIGINT);
+    handle_stop_signal(SIGTERM);
     if (install_ipsw) {
         char work[1024];
         snprintf(work, sizeof work, "%s.restore", disk_path);
@@ -1299,8 +1304,8 @@ int main(int argc, char **argv) {
         /* usbmuxd installs its own handlers; take SIGINT and SIGTERM back so
            the machine still stops on them. */
         usleep(500000);
-        signal(SIGINT, on_signal);
-        signal(SIGTERM, on_signal);
+        signal(SIGINT, SIG_IGN);
+        signal(SIGTERM, SIG_IGN);
     }
     int pvg_on = 0;
     if (use_pvg) {

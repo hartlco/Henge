@@ -94,18 +94,25 @@ void hv_vm_power_button(int ms);
    requests finished, the GPU's own memory copied back into the guest's, sound stopped), keeping the machine whole:
    0, or -1 if it stopped for good instead (shut down, or a CPU stopped it at the same moment). A machine whose CPU 0
    the caller runs (hv_vm_start(0, ...)) calls hv_vm_finish_pause on that thread once hv_vm_run_cpu0 returns with
-   halted HV_HALT_SAVE. hv_vm_continue runs it on from where it stopped. */
+   halted HV_HALT_SAVE. hv_vm_continue runs it on from where it stopped. After a
+   failed restart, hv_vm_paused() indicates whether a retry or save is possible. */
 int hv_vm_pause(void);
 int hv_vm_finish_pause(void);
 int hv_vm_paused(void);
 int hv_vm_continue(const char *consume_save);
 /* While the guest sleeps (PSCI SYSTEM_SUSPEND), the wake monitor owns both the save and the restart. */
 int hv_vm_sleeping(void);
+/* An inactive app must keep a sleeping Mac suspended, including when an
+   alarm comes due. This does not prevent explicit stop or recovery saves. */
+void hv_vm_allow_wake(int allowed);
+/* Cause of the last committed guest wake, or NULL. Host observation only. */
+const char *hv_vm_last_wake(void);
 /* Set once per Mac. The two strings are copied. The CLI normally leaves this off. */
 void hv_vm_set_sleep_save(const char *path, const char *ident);
 int hv_vm_sleep_save_status(void); /* 0 disabled/awake, 1 saving, 2 saved, -1 failed */
-int hv_vm_sleep_save_cancelled(void);
-/* Sleep implies the kernel already read its device tree. Stop the boot-time RAM watcher. */
+/* With the CPUs stopped, a complete boot no longer needs a RAM scan
+   when its saved desktop is opened in another process. */
+int hv_vm_boot_watch_complete(void);
 void hv_vm_end_boot_watch(void);
 /* Common clock and CPU reset for an in-place wake and a file restore. */
 void hv_vm_prepare_wake(uint64_t entry, uint64_t counter, int64_t wall_ns, int user_wake);
@@ -114,14 +121,17 @@ void hv_vm_prepare_wake(uint64_t entry, uint64_t counter, int64_t wall_ns, int u
 int hv_vm_sleep_wait(void);
 /* Any user input (a key, the trackpad, a click) wakes a sleeping Mac; the input functions call this themselves. */
 int hv_vm_wake_input(void);
-int hv_vm_pause_clean(void); /* paused with no disk request in flight: it can be saved */
+/* NULL only when the paused machine can safely be written to a file. */
+const char *hv_vm_save_problem(void);
 uint64_t hv_vm_paused_counter(void); /* the guest's virtual counter when it paused */
 /* The counter to go on from after a pause or a restore made at wall_ns (CLOCK_REALTIME): see vm.c. */
 uint64_t hv_vm_resume_counter(uint64_t counter, int64_t wall_ns);
 int64_t hv_vm_paused_wall_ns(void);
 /* After a resume (or a long pause): the network link down for 2 s, 1.5 s from now. */
 void hv_vm_link_flap(void);
-void hv_vm_flush_disks(void);
+int hv_vm_flush_disks(void);
+/* The CPUs stopped, but a disk flush failed. Never treat this as a clean PSCI restart. */
+enum { HV_VM_EXIT_DISK = -2 };
 /* The disk and auxiliary storage files as they are now (inode, size, last change): a saved machine resumes only onto these. */
 int hv_vm_disk_identity(char *out, size_t n);
 const char *hv_vm_reason_name(int reason);

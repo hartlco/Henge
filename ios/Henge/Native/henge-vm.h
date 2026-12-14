@@ -9,6 +9,14 @@
    (henge_ios_jit_prewarm), and starts it. 0, or -1 with a reason in err. */
 int henge_vm_boot(const char *rom, const char *disk, const char *aux, uint64_t ecid, uint64_t seed, uint64_t ram_mb,
                   int cpus, char *err, size_t errlen);
+/* Load off the main thread. A successful preparation holds a private machine
+   in state 3 with all CPUs stopped and any save intact. Its owner finishes
+   exactly once, with run=1 in the foreground or run=0 to abandon the start.
+   The synchronous progress callback may return nonzero to cancel a read. */
+int henge_vm_prepare_start(const char *rom, const char *disk, const char *aux, uint64_t ecid, uint64_t seed, uint64_t ram_mb,
+                           int cpus, const char *path, const char *ident, int (^progress)(uint64_t, uint64_t),
+                           uint64_t *ticket, char *err, size_t errlen);
+int henge_vm_finish_start(uint64_t ticket, int run, char *err, size_t errlen);
 /* Installs macOS from an IPSW onto a new machine (blank disk and auxiliary
    storage): boots the ROM in DFU mode and runs the restore over its USB port,
    as Virtualization.framework's installer does. workdir is scratch space.
@@ -35,6 +43,11 @@ int henge_vm_suspend(const char *path, const char *ident, char *err, size_t errl
    iOS refuses an app in the background: pause when Henge stops being active, save once it is in the background. */
 int henge_vm_pause(char *err, size_t errlen);
 int henge_vm_save(const char *path, const char *ident, char *err, size_t errlen);
+/* 1 if withdrawn or superseded, 0 if saved, -1 if a save failed.
+   The cancellation check must not wait on the VM or the UI thread. */
+int henge_vm_save_automatic(const char *path, const char *ident, uint64_t generation, int (^cancelled)(void),
+                            uint64_t *written, char *err, size_t errlen);
+/* If it fails with state 4, RAM is the only copy. Retry or save before releasing it. */
 int henge_vm_continue(void);
 int henge_vm_resume(const char *rom, const char *disk, const char *aux, uint64_t ecid, uint64_t seed, uint64_t ram_mb,
                     int cpus, const char *path, const char *ident, char *err, size_t errlen);
@@ -48,9 +61,13 @@ int henge_vm_state(void);
 /* 1 while the guest itself is suspended (PSCI SYSTEM_SUSPEND). The monitor saves the stopped
    machine and wakes it on input or an RTC alarm. Check the save status before releasing Auto-Lock. */
 int henge_vm_sleeping(void);
+void henge_vm_allow_wake(int allowed);
+const char *henge_vm_last_wake(void);
+void henge_vm_shorter_boosts(int enabled);
 /* Configure automatic sleep recovery after a successful boot or resume. Independent of background Pause. */
 void henge_vm_set_sleep_save(const char *path, const char *ident);
 int henge_vm_sleep_save_status(void); /* 0 disabled/awake, 1 saving, 2 saved, -1 failed */
+uint64_t henge_vm_press_serial(void); /* key, click or touch down */
 uint64_t henge_vm_input_serial(void); /* advances on keys, pointer, touch and scroll input */
 /* A new generation starts with each successful boot, even in the same view. */
 uint64_t henge_vm_generation(void);
@@ -97,6 +114,9 @@ int henge_vm_guest_el0(void);              /* any CPU running user code right no
    henge_share_take_clipboard returns what the guest copied, once: a malloc'd string, or NULL. */
 void henge_vm_share(const char *folder, const char *socket_path, const char *agent, const char *audio_tool);
 void henge_share_set_clipboard(const char *text);
+uint64_t henge_share_begin_paste(const char *text);
+int henge_share_paste_status(uint64_t ticket);
+void henge_share_end_paste(uint64_t ticket);
 char *henge_share_take_clipboard(void);
 long henge_share_agent_seen(void);
 /* The menu bar helper (tools/henge-helper.m): its package and version for the Mac to download, when it was last heard
@@ -108,6 +128,8 @@ void henge_vm_share_helper(const char *path, const char *version);
 int henge_vm_share_folder(const char *name, const char *path);
 void henge_vm_unshare_folder(const char *name);
 long henge_share_helper_seen(char *version, size_t n);
+int henge_share_guest_memory(uint32_t *swap_mb);
+unsigned henge_vm_scroll_memory(uint32_t *wait_ms, uint32_t *swap_mb, uint32_t *decompressed_mb);
 void henge_share_set_status(const char *json);
 void henge_share_sleep_check(uint64_t ticket, int allow_sleep);
 void henge_share_cancel_sleep(void);
@@ -177,6 +199,9 @@ uint64_t henge_vm_gpu_frames(void);
 /* 1 while the Mac has its display off (it turns it off after some idle minutes, 2 on battery); any input from the
    iPad turns it on again. */
 int henge_vm_display_off(void);
+uint32_t henge_vm_display_hz(void);
+int henge_vm_sound_running(void);
+int henge_vm_shared_file_open(uint64_t device, uint64_t inode);
 int henge_vm_boot_display(const uint8_t **pixels, int *width, int *height, int *stride);
 void henge_vm_free_display(const uint8_t *pixels);
 

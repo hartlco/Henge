@@ -68,6 +68,14 @@ enum Sharing {
     /// battery; any input from here turns it on again.
     static let macDisplayChanged = Notification.Name("henge.sharing.macDisplayChanged")
     @MainActor static var controlsHidden = false /* as the session shows them, for the helper's menu */
+    @MainActor private static var pastedChange: Int?
+    /// Recent process CPU seconds per second. A stale sample from before a
+    /// switch cannot authorize Auto-Lock in the absence of Henge Helper.
+    @MainActor private static var activity: (time: UInt64, busy: Double)?
+    @MainActor static var quiet: Bool {
+        guard let activity, DispatchTime.now().uptimeNanoseconds &- activity.time < 4_000_000_000 else { return false }
+        return activity.busy < 0.75
+    }
     /// Shut Down asked Henge Helper to shut macOS down: a new value each time, kept while the session waits for the Mac
     /// to end (the helper acts on each value once).
     @MainActor static var shutDownRequest: String?
@@ -102,6 +110,7 @@ enum Sharing {
     @MainActor static func bridge() async {
         UIDevice.current.isBatteryMonitoringEnabled = true
         var sentChange = UIPasteboard.general.changeCount
+        pastedChange = nil
         var tick = 0
         var helperWasThere = false
         var loggedBattery = ""
@@ -110,7 +119,18 @@ enum Sharing {
 
         var lastCPU = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID), lastTime = DispatchTime.now().uptimeNanoseconds
         var busy = 0.0
+        activity = nil
         while !Task.isCancelled {
+            // A sleeping or paused guest cannot exchange clipboard items or
+            // consume new status. Exclude that time from the first CPU sample.
+            guard henge_vm_state() == 1, henge_vm_sleeping() == 0 else {
+                tick = 0
+                lastTime = 0
+                busy = 0
+                activity = nil
+                try? await Task.sleep(for: .seconds(1))
+                continue
+            }
             var count = 0
             if let items = henge_share_take_clipboard_items(&count) {
                 let data = Data(bytes: items, count: count)
@@ -140,6 +160,11 @@ enum Sharing {
                 NotificationCenter.default.post(name: macDisplayChanged, object: nil, userInfo: ["off": off])
             }
             let board = UIPasteboard.general
+            // A user paste already sent this change. A second automatic write would replace its ticket.
+            if let change = pastedChange {
+                if change == board.changeCount { sentChange = change }
+                pastedChange = nil
+            }
             if board.changeCount != sentChange && sendCopies && UIApplication.shared.applicationState == .active {
                 sentChange = board.changeCount /* once per change, even if iPadOS asks and the answer is no */
                 let items = ClipItems.from(board)
@@ -150,7 +175,11 @@ enum Sharing {
                 if helperThere && !helperWasThere && UserDefaults.standard.bool(forKey: autoHideKey) { requestControls(hidden: true) }
                 helperWasThere = helperThere
                 let cpu = clock_gettime_nsec_np(CLOCK_PROCESS_CPUTIME_ID), now = DispatchTime.now().uptimeNanoseconds
-                if now > lastTime { busy = Double(cpu &- lastCPU) / Double(now - lastTime) }
+                if lastTime > 0, now > lastTime {
+                    let elapsed = now - lastTime
+                    busy = Double(cpu &- lastCPU) / Double(elapsed)
+                    activity = (1_000_000_000...4_000_000_000).contains(elapsed) ? (now, busy) : nil
+                }
                 lastCPU = cpu
                 lastTime = now
                 if tick % 20 == 0 { /* every 10 s: the battery moves slowly */
@@ -215,17 +244,39 @@ enum Sharing {
         return String(decoding: data, as: UTF8.self)
     }
 
-    /// Text from this device, pasted at the Mac's cursor. Without the helper it is typed, as far as the keyboard can.
-    static func paste(_ text: String) {
-        Task { @MainActor in
-            if helperRunning {
-                henge_share_set_clipboard(text)
-                try? await Task.sleep(nanoseconds: 800_000_000) // for the helper to put it on the Mac's clipboard
-                Keys.chord(Keys.command, "v")
-            } else {
-                await Keys.typeSlowly(text)
+    /// Command-V must follow the matching write to the Mac's clipboard. A timeout, a new
+    /// copy or input in another window must never paste whatever happened to be there.
+    @MainActor static func paste(_ text: String, into target: Keys.TextTarget) async -> String? {
+        guard target.current, !text.isEmpty else { return nil }
+        guard helperRunning else {
+            let keys = text.replacingOccurrences(of: "\r\n", with: "\n")
+            guard Keys.canType(keys) else {
+                return "This text needs Henge Helper. Set it up in Details to paste all characters."
             }
+            await Keys.typeSlowly(keys, into: target)
+            return nil
         }
+        guard let running = helperVersion, running == bundledHelperVersion else {
+            return "Wait for Henge Helper to update, then paste again. If you have the original clipboard helper, install Henge Helper in Details."
+        }
+        guard text.utf8.count <= ClipItems.maxBytes, !text.utf8.contains(0) else {
+            return "Choose up to 15 MB of text without null characters."
+        }
+        let ticket = henge_share_begin_paste(text)
+        guard ticket != 0 else { return "Henge couldn’t send this text to the Mac." }
+        pastedChange = UIPasteboard.general.changeCount
+        defer { henge_share_end_paste(ticket) }
+        let deadline = ContinuousClock.now + .seconds(4)
+        while target.current && ContinuousClock.now < deadline {
+            let status = henge_share_paste_status(ticket)
+            if status == 1 {
+                Keys.chord(Keys.command, "v")
+                return nil
+            }
+            if status < 0 { break }
+            do { try await Task.sleep(for: .milliseconds(20)) } catch { return nil }
+        }
+        return target.current ? "The Mac didn’t confirm the clipboard. Check Sync Clipboard with iPad in the Henge Helper menu, then try again." : nil
     }
 }
 

@@ -230,6 +230,23 @@ static Node *hash_find(struct HvVfsTable *t, uint64_t dev, uint64_t ino) {
 
 static Node *node_get(struct HvVfsTable *t, uint64_t id) { return id && id < t->next_id && id < t->cap ? t->nodes[id] : NULL; }
 
+int hv_virtio_fs_file_open(HvVirtioFs *f, uint64_t dev, uint64_t ino) {
+    if (!f || !f->t) return -1;
+    struct HvVfsTable *t = f->t;
+    int found = 0;
+    pthread_mutex_lock(&t->mu);
+    for (uint64_t i = 0; i < t->nhandles; i++) {
+        Handle *h = t->handles[i];
+        if (!h || h->dir) continue;
+        /* Even a read handle may be used for writeback. Identify the inode
+           so a temporary file renamed to its final name stays pending. */
+        Node *node = node_get(t, h->node);
+        if (node && node->dev == dev && node->ino == ino) { found = 1; break; }
+    }
+    pthread_mutex_unlock(&t->mu);
+    return found;
+}
+
 static int node_put(struct HvVfsTable *t, Node *n) {
     if (n->id >= t->cap) {
         uint64_t cap = t->cap ? t->cap * 2 : 4096;

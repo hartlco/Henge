@@ -25,6 +25,7 @@
 #include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
+#include <zlib.h>
 
 #include "hostmem.h"
 #include "pvg_lite.h"
@@ -66,9 +67,25 @@ typedef struct SecHdr {
 } SecHdr;
 
 typedef struct Trailer {
-    uint32_t tag, pad;
+    uint32_t tag, flags;
     uint64_t total; /* the file's length, this included */
 } Trailer;
+
+/* Older readers ignore section and trailer flags. New saves check the header,
+   each device before using its state, and the RAM chunks in file order. A
+   CRC detects accidental damage. It does not authenticate imported files. */
+enum { boot_watch_complete = 1, has_checksums = 2 };
+
+static uint32_t checksum(uint32_t crc, const void *p, size_t n) {
+    /* Each section is bounded to 256 MiB or less. */
+    return n ? (uint32_t)crc32(crc, p, (uInt)n) : crc;
+}
+
+static uint32_t end_flags(uint32_t crc, int booted) {
+    /* The low two bits are flags. Include them in the final check. */
+    uint32_t flags = has_checksums | (booted ? boot_watch_complete : 0);
+    return (checksum(crc, &flags, sizeof flags) << 2) | flags;
+}
 
 typedef struct RamHdr {
     uint64_t pa, size;
@@ -128,7 +145,15 @@ typedef struct W {
     uint8_t *buf;
     size_t n, cap;
     uint64_t total;
+    uint32_t crc;
+    HvSaveCancelled cancelled;
+    int withdrawn;
 } W;
+
+static int interrupted(W *w) {
+    if (w->cancelled && w->cancelled()) w->withdrawn = 1;
+    return w->withdrawn;
+}
 
 static void w_flush(W *w) {
     size_t off = 0;
@@ -152,7 +177,9 @@ static void w_raw(W *w, const void *d, uint64_t len) {
 }
 
 static void w_section(W *w, uint32_t tag, const void *d, uint64_t len) {
-    SecHdr h = {tag, 0, len};
+    if (w->err) return;
+    w->crc = checksum(w->crc, d, len);
+    SecHdr h = {tag, w->crc, len};
     w_raw(w, &h, sizeof h);
     w_raw(w, d, len);
 }
@@ -167,19 +194,25 @@ typedef struct R {
     int fd, err;
     uint8_t *buf;
     size_t pos, len, cap;
+    uint64_t loaded, size;
+    uint32_t crc, flags;
+    HvRestoreProgress progress;
     const char *why; /* the Mac's hardware differs: which device, for the message */
     int there;       /* ... because it is there on one side only: 1 saved with it, 2 saved without it */
 } R;
 
 static int r_raw(R *r, void *d, uint64_t len) {
+    if (r->err) return -1;
     uint8_t *p = d;
     while (len) {
         if (r->pos == r->len) {
+            if (r->progress && r->progress(r->loaded, r->size)) return r->err = ECANCELED, -1;
             ssize_t k;
             do k = read(r->fd, r->buf, r->cap);
             while (k < 0 && errno == EINTR);
             if (k <= 0) return r->err = k < 0 ? errno : EIO, -1;
             r->pos = 0, r->len = (size_t)k;
+            r->loaded += (uint64_t)k;
         }
         size_t k = r->len - r->pos < len ? r->len - r->pos : (size_t)len;
         memcpy(p, r->buf + r->pos, k);
@@ -188,11 +221,22 @@ static int r_raw(R *r, void *d, uint64_t len) {
     return 0;
 }
 
+static int r_payload(R *r, const SecHdr *h, void *d) {
+    if (r_raw(r, d, h->len)) return -1;
+    if (r->flags & has_checksums) r->crc = checksum(r->crc, d, h->len);
+    /* Old saves wrote zero in every section's flags field. */
+    if (r->crc != h->flags) return r->err = EBADMSG, -1;
+    return 0;
+}
+
 static int r_section(R *r, uint32_t tag, void *d, uint64_t len) {
     SecHdr h;
     if (r_raw(r, &h, sizeof h) || h.tag != tag || h.len != len) return r->err = r->err ? r->err : EINVAL, -1;
-    return r_raw(r, d, len);
+    return r_payload(r, &h, d);
 }
+
+/* Use the same limits on both sides. A successful save must be readable by this build. */
+enum { max_fs_state = 256u << 20, max_gpu_state = 1u << 20, max_display_state = 8u << 20 };
 
 /* A section of any length (up to max), in memory the caller frees. */
 static int r_section_any(R *r, uint32_t tag, void **d, uint64_t *len, uint64_t max) {
@@ -202,7 +246,7 @@ static int r_section_any(R *r, uint32_t tag, void **d, uint64_t *len, uint64_t m
     *d = malloc(h.len ? h.len : 1);
     if (!*d) return r->err = ENOMEM, -1;
     *len = h.len;
-    return r_raw(r, *d, h.len);
+    return r_payload(r, &h, *d);
 }
 
 #define R_RANGE(r, tag, p, from, to) r_section(r, tag, (uint8_t *)(p) + offsetof(__typeof__(*(p)), from), \
@@ -260,10 +304,17 @@ static int page_zero(const uint8_t *p) {
 
 typedef struct Slot {
     ChunkHdr h;
+    uint32_t crc;
     uint8_t *stage; /* the chunk's stored pages, one after another */
     uint8_t *out;   /* compressed */
     void *scratch;
 } Slot;
+
+/* Hash stored bytes alongside compression and decompression. The main thread
+   only has to combine one word per 4 MiB chunk, without rereading the file. */
+static uint32_t chunk_crc(const Slot *s, const void *data) {
+    return checksum(checksum(0, &s->h, sizeof s->h), data, s->h.bytes);
+}
 
 static int slots_alloc(Slot *s, int n, int packing) {
     size_t scratch = packing ? compression_encode_scratch_buffer_size(COMPRESSION_LZ4) : 0;
@@ -335,8 +386,7 @@ static double mono(void) {
 static int save_ram(W *w, HvRam *ram, uint64_t *stored_pages, int file_backed) {
     uint32_t nchunks = (uint32_t)((ram->size + CHUNK_BYTES - 1) / CHUNK_BYTES);
     RamHdr rh = {ram->pa, ram->size, CHUNK_PAGES, nchunks};
-    w_raw(w, &(SecHdr){TAG('R', 'A', 'M', ' '), 0, sizeof rh}, sizeof(SecHdr));
-    w_raw(w, &rh, sizeof rh);
+    w_section(w, TAG('R', 'A', 'M', ' '), &rh, sizeof rh);
     Slot set[2][BATCH];
     memset(set, 0, sizeof set);
     if (slots_alloc(set[0], BATCH, 1) || slots_alloc(set[1], BATCH, 1)) {
@@ -351,7 +401,10 @@ static int save_ram(W *w, HvRam *ram, uint64_t *stored_pages, int file_backed) {
     void (^pack)(Slot *, uint32_t, uint32_t) = ^(Slot *sl, uint32_t first, uint32_t n) {
         dispatch_group_async(packing, q, ^{
             double t0 = mono();
-            dispatch_apply(n, q, ^(size_t k) { chunk_pack(&sl[k], base, size, first + (uint32_t)k, !file_backed); });
+            dispatch_apply(n, q, ^(size_t k) {
+                chunk_pack(&sl[k], base, size, first + (uint32_t)k, !file_backed);
+                sl[k].crc = chunk_crc(&sl[k], sl[k].h.raw ? sl[k].stage : sl[k].out);
+            });
             packed += mono() - t0;
         });
     };
@@ -359,7 +412,7 @@ static int save_ram(W *w, HvRam *ram, uint64_t *stored_pages, int file_backed) {
     if (n0) pack(set[0], 0, n0);
     int cur = 0;
     for (uint32_t first = 0; first < nchunks && !w->err; first += BATCH, cur ^= 1) {
-        if (hv_vm_sleep_save_cancelled()) {
+        if (interrupted(w)) {
             w->err = ECANCELED;
             break; /* drain any in-flight pack before freeing its slots */
         }
@@ -367,15 +420,18 @@ static int save_ram(W *w, HvRam *ram, uint64_t *stored_pages, int file_backed) {
         double t0 = mono();
         dispatch_group_wait(packing, DISPATCH_TIME_FOREVER);
         double t1 = mono();
+        if (interrupted(w)) { w->err = ECANCELED; break; }
         uint32_t next = first + BATCH;
         if (next < nchunks) pack(set[cur ^ 1], next, nchunks - next < BATCH ? nchunks - next : BATCH);
         Slot *sl = set[cur];
         /* The batch's chunks at once, each at its own place in the file: past the page cache a write waits for
            the flash, and one at a time leaves it mostly idle. */
         w_flush(w);
+        if (w->err) break;
         uint64_t at[BATCH], pos = w->total;
         for (uint32_t k = 0; k < n; k++) {
             at[k] = pos;
+            w->crc = checksum(w->crc, &sl[k].crc, sizeof sl[k].crc);
             pos += sizeof sl[k].h + sl[k].h.bytes;
             *stored_pages += sl[k].h.stored;
         }
@@ -500,8 +556,17 @@ static int load_ram(R *r, HvRam *ram) {
         dispatch_group_async(unpacking, q, ^{
             double t1 = mono();
             dispatch_apply(n, q, ^(size_t k) {
-                if (sl[k].h.stored && chunk_unpack(&sl[k], base, size)) bad = 1;
+                if (r->flags & has_checksums) sl[k].crc = chunk_crc(&sl[k], sl[k].out);
+                if (sl[k].h.stored) {
+                    if (chunk_unpack(&sl[k], base, size)) bad = 1;
+                } else if (sl[k].h.bytes || memcmp(sl[k].h.bitmap, (const uint8_t[CHUNK_PAGES / 8]){0}, CHUNK_PAGES / 8)) {
+                    bad = 1; /* an empty chunk cannot describe any data pages */
+                }
             });
+            /* The reader can fill the next batch during this work. It waits
+               for this group before starting another batch or section. */
+            if (r->flags & has_checksums)
+                for (uint32_t k = 0; k < n; k++) r->crc = checksum(r->crc, &sl[k].crc, sizeof sl[k].crc);
             unpacked += mono() - t1;
         });
     }
@@ -607,9 +672,11 @@ static void save_devices(W *w, HvVmapple *b) {
     if (b->fs) {
         save_virtio(w, VVFS, &b->fs->vio);
         size_t fn = hv_virtio_fs_state(b->fs, NULL, 0);
-        uint8_t *fb = malloc(fn ? fn : 1);
-        if (fb) hv_virtio_fs_state(b->fs, fb, fn);
-        w_section(w, VVFS, fb, fb ? fn : 0);
+        if (!fn || fn > max_fs_state) { w->err = EINVAL; return; }
+        uint8_t *fb = malloc(fn);
+        if (!fb) { w->err = ENOMEM; return; }
+        if (hv_virtio_fs_state(b->fs, fb, fn) != fn) w->err = EIO;
+        w_section(w, VVFS, fb, fn);
         free(fb);
     }
     /* The battery: whether there is one, and its ring (a loaded Mac is told the battery as it is then). */
@@ -637,15 +704,20 @@ static void save_devices(W *w, HvVmapple *b) {
         w_section(w, XHCI, (const uint8_t *)x + offsetof(HvXhci, reports), sizeof(HvXhci) - offsetof(HvXhci, reports));
         pthread_mutex_unlock(&x->mu);
     }
-    size_t pn = hv_pvg_lite_state(b->pvg, NULL, 0);
-    uint8_t *pb = malloc(pn);
-    if (pb && b->pvg) hv_pvg_lite_state(b->pvg, pb, pn);
-    w_section(w, TAG('P', 'V', 'G', 'L'), pb, pb && b->pvg ? pn : 0);
+    if (w->err) return;
+    size_t pn = b->pvg ? hv_pvg_lite_state(b->pvg, NULL, 0) : 0;
+    if (pn > max_gpu_state) { w->err = EINVAL; return; }
+    uint8_t *pb = pn ? malloc(pn) : NULL;
+    if (pn && !pb) { w->err = ENOMEM; return; }
+    if (pb && hv_pvg_lite_state(b->pvg, pb, pn) != pn) w->err = EIO;
+    w_section(w, TAG('P', 'V', 'G', 'L'), pb, pn);
     free(pb);
     size_t dn = b->pvg ? hv_pvg_lite_display_state(b->pvg, NULL, 0) : 0;
+    if (dn > max_display_state) { w->err = EINVAL; return; }
     uint8_t *db = dn ? malloc(dn) : NULL;
-    if (db) hv_pvg_lite_display_state(b->pvg, db, dn);
-    w_section(w, TAG('P', 'V', 'G', 'D'), db, db ? dn : 0);
+    if (dn && !db) { w->err = ENOMEM; return; }
+    if (db && hv_pvg_lite_display_state(b->pvg, db, dn) != dn) w->err = EIO;
+    w_section(w, TAG('P', 'V', 'G', 'D'), db, dn);
     free(db);
 }
 
@@ -687,11 +759,12 @@ static int load_devices(R *r, HvVmapple *b, void **display, uint64_t *display_le
     if (b->fs) {
         void *fb = NULL;
         uint64_t fn;
-        if (load_virtio(r, VVFS, &b->fs->vio) || r_section_any(r, VVFS, &fb, &fn, 256u << 20)) return free(fb), -1;
-        /* Not fatal: the guest then finds the files it held gone, as if they were deleted on the device. */
-        if (hv_virtio_fs_set_state(b->fs, fb, (size_t)fn))
-            fprintf(stderr, "hengevm: restore: the shared folder's open files could not be put back\n");
+        if (load_virtio(r, VVFS, &b->fs->vio) || r_section_any(r, VVFS, &fb, &fn, max_fs_state)) return free(fb), -1;
+        /* Missing individual files are handled lazily. Losing the whole handle
+           table would let the guest reuse a live file ID for a different file. */
+        int fs_bad = hv_virtio_fs_set_state(b->fs, fb, (size_t)fn);
         free(fb);
+        if (fs_bad) return r->err = EINVAL, -1;
     }
     uint8_t power = 0;
     if (r_section(r, VPWR, &power, 1)) return -1;
@@ -711,23 +784,31 @@ static int load_devices(R *r, HvVmapple *b, void **display, uint64_t *display_le
     }
     void *blob;
     uint64_t len;
-    if (r_section_any(r, TAG('P', 'V', 'G', 'L'), &blob, &len, 1u << 20)) return free(blob), -1;
-    int pvg_bad = b->pvg && len && hv_pvg_lite_set_state(b->pvg, blob, (size_t)len);
+    if (r_section_any(r, TAG('P', 'V', 'G', 'L'), &blob, &len, max_gpu_state)) return free(blob), -1;
+    int pvg_bad = b->pvg ? hv_pvg_lite_set_state(b->pvg, blob, (size_t)len) : len != 0;
     free(blob);
     if (pvg_bad) return r->err = EINVAL, -1;
     /* The screen once RAM is back: its surfaces are described in guest memory. */
-    if (r_section_any(r, TAG('P', 'V', 'G', 'D'), display, display_len, 8u << 20)) return -1;
+    if (r_section_any(r, TAG('P', 'V', 'G', 'D'), display, display_len, max_display_state)) return -1;
     return 0;
 }
 
 /* ---- the file ---- */
 
 int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errlen) {
+    return hv_snapshot_save_interruptible(path, ident, NULL, NULL, err, errlen);
+}
+
+int hv_snapshot_save_interruptible(const char *path, const char *ident, HvSaveCancelled cancelled,
+                                   uint64_t *written, char *err, size_t errlen) {
+    if (written) *written = 0;
+    if (cancelled && cancelled()) return 1;
     HvMachine *m = hv_vm_machine();
     HvVmapple *b = hv_vm_board();
     int ncpus = hv_vm_ncpus();
     if (!m || !b || !b->ram || ncpus < 1) return fail(err, errlen, "No machine to save.");
-    if (!hv_vm_pause_clean()) return fail(err, errlen, "The machine is not paused, or has disk work in flight.");
+    const char *problem = hv_vm_save_problem();
+    if (problem) return fail(err, errlen, "%s", problem);
     if (b->vusb) return fail(err, errlen, "An installer cannot be saved.");
     int asleep = hv_vm_sleeping();
     uint64_t entry = hv_vm_cpu(0)->sleep_entry;
@@ -741,7 +822,7 @@ int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errl
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) return fail(err, errlen, "Cannot write %s: %s", tmp, strerror(errno));
     fcntl(fd, F_NOCACHE, 1);
-    W w = {.fd = fd, .cap = 4u << 20};
+    W w = {.fd = fd, .cap = 4u << 20, .cancelled = cancelled};
     w.buf = malloc(w.cap);
     if (!w.buf) {
         close(fd);
@@ -760,6 +841,7 @@ int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errl
         unlink(tmp);
         return fail(err, errlen, "Cannot read the disk's details.");
     }
+    w.crc = checksum(0, &h, sizeof h);
     w_raw(&w, &h, sizeof h);
     if (asleep) w_section(&w, TAG('S', 'L', 'E', 'P'), &entry, sizeof entry);
     for (int i = 0; i < ncpus; i++) {
@@ -769,26 +851,40 @@ int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errl
         if (s.cntp_ctl & 1) fprintf(stderr, "hengevm: snapshot: cpu %d has its physical timer on (host counter based)\n", i);
     }
     save_devices(&w, b);
+    if (!w.err && interrupted(&w)) w.err = ECANCELED;
     uint64_t stored = 0;
     pack_secs = write_secs = wait_secs = 0;
     gather_ns = lz4_ns = 0;
     HvHostMem h0, h1;
     hv_host_mem(&h0);
     for (int i = 0; i < m->nram && !w.err; i++) save_ram(&w, &m->ram[i], &stored, m->ram[i].host == b->ram && b->ram_fd >= 0);
-    Trailer t = {TAG('E', 'N', 'D', ' '), 0, w.total + sizeof(Trailer)};
+    Trailer t = {TAG('E', 'N', 'D', ' '), end_flags(w.crc, hv_vm_boot_watch_complete()),
+                 w.total + sizeof(Trailer)};
     w_raw(&w, &t, sizeof t);
     w_flush(&w);
     free(w.buf);
     int bad = w.err;
     double f0 = mono();
-    if (!bad && hv_vm_sleep_save_cancelled()) bad = ECANCELED;
-    if (!bad && fsync(fd) != 0) bad = errno;
+    if (!bad && interrupted(&w)) bad = ECANCELED;
+    if (!bad) {
+        int rc;
+        do rc = fsync(fd); while (rc < 0 && errno == EINTR);
+        if (rc) bad = errno;
+    }
     double fsync_secs = mono() - f0;
     hv_host_mem(&h1);
-    close(fd);
+    if (written) {
+        struct stat st;
+        if (fstat(fd, &st) == 0) *written = (uint64_t)st.st_size;
+    }
+    if (close(fd) && !bad) bad = errno;
+    /* A foreground return during fsync can still skip publication. Once
+       rename wins, success must reach the owner of the single-use file. */
+    if (!bad && interrupted(&w)) bad = ECANCELED;
     if (!bad && rename(tmp, path) != 0) bad = errno;
     if (bad) {
         unlink(tmp);
+        if (bad == ECANCELED && w.withdrawn) return 1;
         return fail(err, errlen, "Cannot write the saved Mac: %s", strerror(bad));
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -806,26 +902,27 @@ int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errl
     return 0;
 }
 
-static int read_header(int fd, SnapHeader *h, uint64_t *bytes) {
+static int read_header(int fd, SnapHeader *h, uint64_t *bytes, uint32_t *flags) {
     struct stat st;
     Trailer t;
     if (fstat(fd, &st) != 0 || (uint64_t)st.st_size < sizeof *h + sizeof t) return -1;
     if (pread(fd, h, sizeof *h, 0) != (ssize_t)sizeof *h || memcmp(h->magic, SNAP_MAGIC, 8)) return -1;
     if ((h->version != SNAP_VERSION && h->version != SNAP_SLEEP_VERSION) ||
         h->header_bytes != sizeof *h || h->fingerprint != fingerprint()) return -3;
-    h->ident[sizeof h->ident - 1] = 0;
+    if (h->ident[sizeof h->ident - 1] || h->disk[sizeof h->disk - 1]) return -1;
     if (!h->ncpus || h->ncpus > HV_MAX_CPUS || !h->ram_size || (h->ram_size & 0xfffff)) return -1;
     if (pread(fd, &t, sizeof t, st.st_size - (off_t)sizeof t) != (ssize_t)sizeof t || t.tag != TAG('E', 'N', 'D', ' ') ||
         t.total != (uint64_t)st.st_size)
         return -1;
     if (bytes) *bytes = (uint64_t)st.st_size;
+    if (flags) *flags = t.flags;
     return 0;
 }
 
 static int inspect(const char *path, SnapHeader *h, uint64_t *bytes) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
-    int r = read_header(fd, h, bytes);
+    int r = read_header(fd, h, bytes, NULL);
     close(fd);
     return r;
 }
@@ -853,6 +950,11 @@ int hv_snapshot_check(const char *path, const char *ident, uint64_t *bytes, int6
 int hv_snapshot_any_disk;
 
 int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t errlen) {
+    return hv_snapshot_restore_progress(path, ident, NULL, err, errlen);
+}
+
+int hv_snapshot_restore_progress(const char *path, const char *ident, HvRestoreProgress progress,
+                                 char *err, size_t errlen) {
     HvMachine *m = hv_vm_machine();
     HvVmapple *b = hv_vm_board();
     int ncpus = hv_vm_ncpus();
@@ -863,7 +965,9 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
     if (fd < 0) return fail(err, errlen, "No saved Mac: %s", strerror(errno));
     fcntl(fd, F_NOCACHE, 1);
     SnapHeader h;
-    int hr = read_header(fd, &h, NULL);
+    uint64_t size = 0;
+    uint32_t flags = 0;
+    int hr = read_header(fd, &h, &size, &flags);
     if (!hr && strcmp(h.ident, ident ? ident : "")) hr = -2;
     if (hr) {
         close(fd);
@@ -871,7 +975,6 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
                                  hr == -3 ? "This version of Henge gives the Mac different hardware." : "The saved Mac is incomplete or damaged.");
     }
     char disk_now[256];
-    h.disk[sizeof h.disk - 1] = 0;
     if (hv_vm_disk_identity(disk_now, sizeof disk_now) != 0 || (strcmp(disk_now, h.disk) && !hv_snapshot_any_disk)) {
         close(fd);
         fprintf(stderr, "hengevm: snapshot: the disk changed since the save (%s, now %s)\n", h.disk, disk_now);
@@ -883,7 +986,8 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
         return fail(err, errlen, "The saved Mac had %u CPUs and %llu MB of RAM; this one is set up differently.", h.ncpus,
                     (unsigned long long)(h.ram_size >> 20));
     }
-    R r = {.fd = fd, .cap = 4u << 20};
+    R r = {.fd = fd, .cap = 4u << 20, .loaded = sizeof h, .size = size, .progress = progress, .flags = flags};
+    if (flags & has_checksums) r.crc = checksum(0, &h, sizeof h);
     r.buf = malloc(r.cap);
     if (!r.buf || lseek(fd, sizeof h, SEEK_SET) != (off_t)sizeof h) {
         free(r.buf);
@@ -910,19 +1014,31 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
     for (int i = 0; i < m->nram && !bad; i++) bad = load_ram(&r, &m->ram[i]);
     Trailer t;
     if (!bad) bad = r_raw(&r, &t, sizeof t) || t.tag != TAG('E', 'N', 'D', ' ');
+    if (!bad && (r.loaded != size || r.pos != r.len || t.total != size)) bad = 1;
+    if (!bad && (t.flags != flags || (flags & has_checksums ?
+            flags != end_flags(r.crc, flags & boot_watch_complete) : flags > boot_watch_complete)))
+        bad = 1, r.err = EBADMSG;
+    if (!bad && progress && progress(size, size)) bad = 1, r.err = ECANCELED;
     free(r.buf);
     close(fd);
     if (!bad && b->pvg && display_len) hv_pvg_lite_set_display_state(b->pvg, display, (size_t)display_len);
     free(display);
+    if (bad && r.err == ECANCELED) return fail(err, errlen, "Resume cancelled.");
+    if (bad && r.err == EBADMSG) return fail(err, errlen, "The saved Mac is damaged. Henge kept the file.");
     if (bad && r.there == 1) return fail(err, errlen, "The Mac was saved with a %s device it does not have now.", r.why);
     if (bad && r.there == 2) return fail(err, errlen, "The Mac was saved without the %s device it has now.", r.why);
     if (bad && r.why) return fail(err, errlen, "This version of Henge changed the Mac's %s device.", r.why);
     if (bad) return fail(err, errlen, "The saved Mac could not be read (%s).", strerror(r.err ? r.err : EINVAL));
+    if (t.flags & boot_watch_complete) hv_vm_end_boot_watch();
+    /* Old saves predate the pause-time input drain. A fresh process cannot
+       own an earlier UI's held buttons or continue its uptime clock. */
+    hv_xhci_release_all(b->usb);
+    if (b->usb) b->usb->tp_ts = 0;
+    hv_virtio_input_release_buttons(b->mouse);
     for (int i = 0; i < ncpus; i++) cpu_put(hv_vm_cpu(i), &cs[i]);
     /* A user opening the saved Mac wants a full wake. The PC after SYSTEM_SUSPEND spins forever. */
     hv_vm_prepare_wake(entry, h.guest_counter, h.paused_wall_ns, 1);
     hv_gicv3_update(b->gic);
-    if (b->snd) hv_virtio_snd_resume(b->snd);
     hv_virtio_vt_restored(b->vt);
     hv_virtio_power_restored(b->power);
     hv_qos_restored(m); /* its own, shorter start on the performance cores: it wakes at its desktop */

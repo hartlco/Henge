@@ -26,6 +26,7 @@ struct HomeView: View {
                     if let mac {
                         MacHero(mac: mac, jitReady: jitReady, start: { running = mac }, turnOnJIT: { jit.enable() },
                                 jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription))
+                            .disabled(machines.exporting != nil || installer.busy)
                         HStack(spacing: 10) {
                             FactTile(title: "Disk", value: ByteText.string(UInt64(max(mac.bytesUsed, 0))))
                             FactTile(title: "Last used", value: mac.lastUsedText)
@@ -56,7 +57,8 @@ struct HomeView: View {
             .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
                 if case let .success(url) = result { machines.importFolder(url) }
             }
-            .task {
+            .task(id: running?.id) {
+                guard running == nil else { return }
                 while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug
                     jitReady = JITBootstrap.ready
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -77,6 +79,10 @@ struct HomeView: View {
         if let name = machines.importing {
             NoticeRow(symbol: "square.and.arrow.down.fill",
                       text: machines.unpacked > 0 ? String(format: "Unpacking %@'s disk… %.0f%%", name, machines.unpacked * 100) : "Bringing in \(name)…")
+        }
+        if let name = machines.exporting {
+            NoticeRow(symbol: "square.and.arrow.up.fill",
+                      text: "Exporting \(name)… \(Int(machines.exported * 100))%. Keep Henge open.")
         }
         if let error = machines.lastError {
             NoticeRow(symbol: "exclamationmark.triangle.fill", text: error, tint: Desk.bad)

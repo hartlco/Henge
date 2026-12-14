@@ -1,4 +1,5 @@
 #include "harness.h"
+#include "scroll_memory.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +13,7 @@
 #include "vmapple.h"
 
 DECLARE_PROGRAM(p_timer_irq);
+DECLARE_PROGRAM(p_elapsed_timer);
 DECLARE_PROGRAM(p_timer_poll);
 DECLARE_PROGRAM(p_timer_wfe);
 DECLARE_PROGRAM(p_isr_poll_wait);
@@ -67,6 +69,47 @@ static void test_xhci_remote_wake(void) {
     pthread_mutex_unlock(&x->mu);
     memcpy(x->portsc, saved, sizeof saved);
     x->usbcmd = cmd;
+}
+
+static void test_input_release(void) {
+    HvXhci *x = board.usb;
+    for (unsigned i = 0; i < HV_XHCI_REPORTS - 1; i++) hv_xhci_key(x, 4, !(i & 1));
+    hv_xhci_key(x, 0xe3, 1);
+    hv_xhci_key(x, 4, 0);
+    hv_xhci_key(x, 0xe3, 0);
+    check("keyboard stays bounded", x->rtail - x->rhead, HV_XHCI_REPORTS);
+    const uint8_t *keys = x->reports[(x->rtail - 1) % HV_XHCI_REPORTS];
+    check("saturated keyboard releases modifier and key", keys[0] | keys[2], 0);
+    x->rhead = x->rtail;
+
+    hv_xhci_touch(x, 1, 0, 100, 100, 100);
+    for (unsigned i = 1; i <= HV_TP_REPORTS; i++) {
+        hv_xhci_touch(x, 1, 1, 100 + i, 100, 100 + i);
+        hv_xhci_touch_frame(x, 100 + i);
+    }
+    hv_xhci_touch(x, 1, 2, 0, 0, 200);
+    check("trackpad stays bounded", x->tp_rtail - x->tp_rhead, HV_TP_REPORTS);
+    check("saturated trackpad stops", x->tp_reports[(x->tp_rtail - 2) % HV_TP_REPORTS][15] >> 5, 7);
+    check("saturated trackpad lifts", x->tp_rlen[(x->tp_rtail - 1) % HV_TP_REPORTS], 12);
+    x->tp_rhead = x->tp_rtail;
+    for (int i = 0; i < 7; i++) hv_xhci_scroll_pair(x, 14, 0, 2000, 3100, 1000, 210 + i);
+    hv_xhci_scroll_pair(x, 14, 2, 2000, 3100, 1000, 220);
+    check("repeated landing leaves no fingers", x->tp_rlen[(x->tp_rtail - 1) % HV_TP_REPORTS], 12);
+
+    x->tp_ts = UINT32_MAX - 2;
+    hv_xhci_touch(x, 1, 0, 100, 100, 8);
+    check("trackpad timestamps follow sample clock across wrap", x->tp_ts, 8);
+    hv_xhci_touch_button(x, 1);
+    hv_xhci_key(x, 0xe1, 1);
+    hv_xhci_key(x, 5, 1);
+    hv_xhci_release_all(x);
+    check("pause releases pressed trackpad", x->tp_button, 0);
+    check("pause lifts all contacts", x->tp_rlen[(x->tp_rtail - 1) % HV_TP_REPORTS], 12);
+    keys = x->reports[(x->rtail - 1) % HV_XHCI_REPORTS];
+    check("pause releases held keys", keys[0] | keys[2], 0);
+    x->rhead = x->rtail;
+    x->tp_rhead = x->tp_rtail;
+    x->tp_ts = 0;
 }
 
 static void test_scroll_pair(void) {
@@ -604,12 +647,19 @@ static void test_virtio_fs(const char *dir) {
     check("LOOKUP mode", mode & S_IFMT, S_IFREG);
     uint64_t fh = fs_open(hello, 0, &err);
     check("OPEN", err == 0 && fh, 1);
+    char source[1024];
+    struct stat identity = {0};
+    snprintf(source, sizeof source, "%s/hello.txt", dir);
+    check("export waits for open file", stat(source, &identity) == 0 &&
+          hv_virtio_fs_file_open(f, identity.st_dev, identity.st_ino) == 1, 1);
+    check("same inode on a different volume", hv_virtio_fs_file_open(f, identity.st_dev + 1, identity.st_ino), 0);
     uint64_t rd[5] = {fh, 0, 4096};
     char text[64] = {0};
     check("READ", (uint32_t)fs_call(15, hello, rd, 40, text, sizeof text, &n), 0);
     check("READ data", n == 10 && !memcmp(text, "hello, mac", 10), 1);
     uint64_t rel[3] = {fh};
     check("RELEASE", (uint32_t)fs_call(18, hello, rel, 24, NULL, 0, NULL), 0);
+    check("export recognizes closed file", hv_virtio_fs_file_open(f, identity.st_dev, identity.st_ino), 0);
     check("READ after RELEASE refused", (uint32_t)fs_call(15, hello, rd, 40, text, sizeof text, NULL), (uint32_t)-9);
 
     /* Nothing leads out of the folder: names are single components, ".." stops at the top, links aren't followed. */
@@ -1013,6 +1063,98 @@ static void test_gpu_task_pages(void) {
     check("invalid GPU root clears all pages", saved[0] | saved[1] | saved[2], 0);
 }
 
+static void traced_step(HvVirtioInput *mouse, int dx, int dy) {
+    HvWheelTicket t = hv_scroll_trace_wheel();
+    hv_scroll_trace_dispatch(t, HV_WHEEL_DISPATCHED);
+    hv_virtio_input_scroll_traced(mouse, dx, dy, t);
+}
+
+static void test_scroll_memory(void) {
+    const uint64_t mb = 1 << 20, ms = 1000000, page = 16384;
+    HvHostMem a = {.footprint = 5000 * mb, .compressed = 480 * mb, .decompressions = 10, .swapins = 25 * mb}, b = a;
+    HvScrollHistory h = {0};
+    HvScrollWait w = {.start = 30 * ms}, worst;
+    hv_scroll_wait(&w, &a, &b, 600 * ms, 600 * ms, page);
+    check("slow alone gives no memory advice", w.wait_ms, 0);
+    b.swapins += 15 * mb;
+    hv_scroll_wait(&w, &a, &b, 90 * ms, 80 * ms, page);
+    hv_scroll_wait(&w, &a, &b, 900 * ms, 150 * ms, page);
+    hv_scroll_wait(&w, &b, &a, 600 * ms, 600 * ms, page);
+    check("ignore quick frames, idle gaps and counter resets", w.wait_ms, 0);
+    hv_scroll_wait(&w, &a, &b, 300 * ms, 250 * ms, page);
+    check("Henge swap read-back matches input wait", w.wait_ms == 250 && w.swap_mb == 15, 1);
+    b = a;
+    b.decompressions += 3072;
+    hv_scroll_wait(&w, &a, &b, 210 * ms, 180 * ms, page);
+    check("same capture keeps longer wait", w.wait_ms, 250);
+    hv_scroll_record(&h, w);
+    w = (HvScrollWait){.start = 2200 * ms};
+    hv_scroll_wait(&w, &a, &b, 210 * ms, 180 * ms, page);
+    check("process decompressions use host page size", w.decompressed_mb == 48 && !w.swap_mb, 1);
+    hv_scroll_record(&h, w);
+    check("two separate memory stalls", hv_scroll_recent(&h, 3000 * ms, &worst), 2);
+    check("worst memory stall has its own counters", worst.swap_mb == 15 && !worst.decompressed_mb, 1);
+    for (int i = 0; i < 11; i++) hv_scroll_record(&h, (HvScrollWait){0});
+    check("memory evidence ages out with new inputs", hv_scroll_recent(&h, 30000 * ms, &worst), 1);
+    check("memory evidence expires on its own", hv_scroll_recent(&h, 604000 * ms, &worst), 0);
+}
+
+static void test_wheel_trace(HvVirtioInput *mouse, uint64_t q) {
+    FILE *log = tmpfile();
+    if (!log) exit(1);
+    int saved = dup(STDERR_FILENO);
+    if (saved < 0 || dup2(fileno(log), STDERR_FILENO) < 0) exit(1);
+    const char *env = getenv("HV_SCROLL_TRACE");
+    char *prior = env ? strdup(env) : NULL;
+    setenv("HV_SCROLL_TRACE", "1", 1);
+    hv_scroll_trace_setup(&m);
+    HvWheelTicket stale = hv_scroll_trace_wheel();
+    hv_scroll_trace_cancel();
+    hv_scroll_trace_input(); /* trackpad, outside the wheel totals */
+    uint64_t capture = hv_scroll_trace_active();
+    uint64_t old_swap = hv_scroll_trace_scanout();
+    hv_scroll_trace_dispatch(hv_scroll_trace_wheel(), HV_WHEEL_STOPPED);
+    hv_scroll_trace_dispatch(stale, HV_WHEEL_EXPIRED);
+    hv_scroll_trace_dispatch(hv_scroll_trace_wheel(), HV_WHEEL_EXPIRED);
+    mouse->head = mouse->tail = UINT32_MAX - 2;
+    traced_step(mouse, 0, 1);
+    traced_step(mouse, 0, 1); /* suppressed while guest buffers are empty */
+    traced_step(mouse, 1, 1); /* only the horizontal axis is submitted */
+    for (int i = 0; i < 3; i++) offer(q, i);
+    hv_virtio_input_poll(mouse); /* still waiting for the first SYN */
+    for (int i = 3; i < 8; i++) offer(q, i);
+    hv_virtio_input_poll(mouse);
+    check("both measured reports delivered after ring wrap", mouse->head, mouse->tail);
+    /* A delayed commit for a swap from before delivery cannot be a new frame. */
+    int slot = hv_scroll_trace_commit(capture, 0, old_swap);
+    hv_scroll_trace_shown(capture, slot, hv_scroll_trace_now());
+    uint64_t fresh = hv_scroll_trace_scanout();
+    slot = hv_scroll_trace_commit(capture, 0, fresh);
+    hv_scroll_trace_shown(capture, slot, hv_scroll_trace_now());
+    traced_step(mouse, 0, 1);
+    for (unsigned i = 0; i < HV_VINPUT_RING; i++) hv_virtio_input_send(mouse, HV_EV_SYN, 0, 0);
+    traced_step(mouse, 1, 0);
+    mouse->head = mouse->tail;
+    hv_scroll_trace_finish();
+    fflush(stderr);
+    if (dup2(saved, STDERR_FILENO) < 0) exit(1);
+    close(saved);
+    rewind(log);
+    char text[4096] = {0};
+    fread(text, 1, sizeof text - 1, log);
+    fclose(log);
+    check("wheel trace accounts for every step", strstr(text, "steps=7 submitted=3 delivered=2 expired=1 stopped=1 duplicate=1") != NULL, 1);
+    check("wheel trace distinguishes skips", strstr(text, "suppressed-axes=2 full=1 evicted=1") != NULL, 1);
+    check("wheel trace matches shown frames", strstr(text, "delivery-to-shown=2/") != NULL, 1);
+    check("trackpad counted separately", strstr(text, "8 inputs (1 trackpad samples)") != NULL, 1);
+    for (unsigned i = 0; i < 300; i++) hv_scroll_trace_dispatch(hv_scroll_trace_wheel(), HV_WHEEL_EXPIRED);
+    check("wheel trace capacity is bounded", hv_scroll_trace_wheel().capture, 0);
+    hv_scroll_trace_cancel();
+    if (prior) setenv("HV_SCROLL_TRACE", prior, 1); else unsetenv("HV_SCROLL_TRACE");
+    free(prior);
+    hv_scroll_trace_setup(&m);
+}
+
 static void test_mouse_report(void) {
     HvVirtioInput *mouse = board.mouse;
     uint64_t bar = VMAPPLE_PCIE_MMIO + 0x400000;
@@ -1062,12 +1204,22 @@ static void test_mouse_report(void) {
     check("guest can reverse after reading wheel", memcmp(ram(data), diagonal, sizeof diagonal), 0);
     check("guest consumed diagonal report", used_idx(q), 18);
 
+    hv_virtio_input_release_buttons(mouse);
+    check("restore releases a left press already delivered", mouse->tail - mouse->head, 4);
+    const HvInputEvent *up = &mouse->ring[(mouse->tail - 2) % HV_VINPUT_RING];
+    check("restore releases the correct button", up->type == HV_EV_KEY && up->code == HV_BTN_LEFT && !up->value, 1);
+    hv_virtio_input_release_buttons(mouse);
+    check("restore avoids a second release", mouse->tail - mouse->head, 4);
+    mouse->head = mouse->tail;
+
     for (unsigned i = 0; i < HV_VINPUT_RING - 3; i++) hv_virtio_input_send(mouse, HV_EV_SYN, 0, 0);
     uint32_t before = mouse->tail;
     hv_virtio_input_scroll_step(mouse, 1, 0);
     check("no partial wheel report in a full ring", mouse->tail, before);
     check("wheel preserves existing input in a full ring", mouse->tail - mouse->head, HV_VINPUT_RING - 3);
     mouse->head = mouse->tail;
+    test_scroll_memory();
+    test_wheel_trace(mouse, q);
     rd8(bar + 0x1000);
 }
 
@@ -1459,6 +1611,20 @@ static void capture_uart(void *opaque, uint8_t c) {
     if (uart_n < (int)sizeof uart_out - 1) uart_out[uart_n++] = (char)c;
 }
 
+/* Model the time spent servicing devices after CPU 0 read its timer.
+   The deadline has passed by the time WFI considers parking the thread. */
+static uint64_t elapsed_timer(HvMachine *vm, HvCpu *c) {
+    (void)vm;
+    c->pc_state->irq_line = c->pc_state->fiq_line = 0;
+    return hv_counter() - 1;
+}
+
+static uint64_t near_timer(HvMachine *vm, HvCpu *c) {
+    (void)vm;
+    c->pc_state->irq_line = c->pc_state->fiq_line = 0;
+    return hv_counter() + 24000; /* one millisecond */
+}
+
 static void test_guest_programs(void) {
     static HvCpu init;
     hv_machine_add_ram(&m, (uint64_t)(uintptr_t)devices_programs_begin, devices_programs_finish - devices_programs_begin,
@@ -1474,6 +1640,27 @@ static void test_guest_programs(void) {
     g->cpu[0].waker = 6;
     memset(&init, 0, sizeof init);
     seed_cpu(&init, 3, VMAPPLE_MEM + 0x10000);
+    static const TestProgram elapsed = TEST_PROGRAM(p_elapsed_timer);
+    uint64_t (*tick)(HvMachine *, HvCpu *) = m.tick;
+    m.tick = elapsed_timer;
+    uint64_t sleeps = m.percpu[0].stats.wfi;
+    if (run_jit(&m, &elapsed, &init, &cpu, NULL) == 0) {
+        check("WFI passes an elapsed timer", cpu.x[15], 42);
+        check("elapsed timer does not park for the fallback timeout", m.percpu[0].stats.wfi, sleeps);
+    } else failures++;
+    /* A deliberately oversized spin budget must not mask a nearer timer.
+       Allow plenty of slack for preemption on a shared test machine. */
+    int saved_spin = hv_knob[HV_K_WFI_SPIN];
+    hv_knob[HV_K_WFI_SPIN] = 100000;
+    m.tick = near_timer;
+    m.percpu[0].wake_pending = 0;
+    uint64_t spun = hv_counter();
+    if (run_jit(&m, &elapsed, &init, &cpu, NULL) == 0) {
+        check("WFI stops spinning by the deadline", hv_counter() - spun < 24000 * 50, 1);
+        check("WFI resumes after the short timer", cpu.x[15], 42);
+    } else failures++;
+    hv_knob[HV_K_WFI_SPIN] = saved_spin;
+    m.tick = tick;
     uint64_t t0 = hv_counter();
     if (run_jit(&m, &timer, &init, &cpu, NULL) == 0) {
         check("timer IRQ INTID", cpu.x[20], 27);
@@ -1642,6 +1829,34 @@ static void test_gic_private_sources(void) {
    efficiency cores carry, and come back only after settling below the lower mark. */
 static void test_qos_policy(void) {
     uint64_t s = 24000000ull;
+    const uint64_t ms = 24000;
+    HvQos events = {.on = 1, .hold = 3 * s, .want = HV_QOS_SLOW, .apply = HV_QOS_POINTER};
+    hv_qos_boost(&events, HV_BOOST_TYPING, s);
+    check("qos: typing uses normal hold by default", events.input_until, 4 * s);
+    check("qos: input promoted immediately", events.want == HV_QOS_FAST && events.apply == HV_QOS_FAST, 1);
+    events.adaptive = HV_BOOST_TYPING | HV_BOOST_SCROLL;
+    hv_qos_boost(&events, HV_BOOST_TYPING, 2 * s);
+    check("qos: adaptive key cannot shorten preceding boost", events.input_until, 4 * s);
+    hv_qos_boost(&events, HV_BOOST_TYPING, 5 * s);
+    check("qos: isolated typing hold", events.input_until, 5600 * ms);
+    hv_qos_boost(&events, HV_BOOST_TYPING, 5500 * ms);
+    check("qos: continuous typing renews", events.input_until, 6100 * ms);
+    hv_qos_boost(&events, HV_BOOST_SCROLL, 7 * s);
+    hv_qos_boost(&events, HV_BOOST_TYPING, 8 * s);
+    check("qos: scroll survives typing", events.input_until, 8800 * ms);
+    hv_qos_scroll_frame(&events, 8710 * ms);
+    check("qos: allow room for next frame", events.input_until, 8960 * ms);
+    for (int i = 8900; i <= 12000; i += 100) hv_qos_scroll_frame(&events, i * ms);
+    check("qos: animation extension capped", events.input_until, 10 * s);
+    hv_qos_boost(&events, HV_BOOST_SCROLL, 12 * s);
+    hv_qos_scroll_frame(&events, 13900 * ms);
+    check("qos: late frame cannot restart boost", events.input_until, 13800 * ms);
+    hv_qos_boost(&events, HV_BOOST_DEFAULT, 14 * s);
+    hv_qos_boost(&events, HV_BOOST_SCROLL, 14100 * ms);
+    check("qos: keep click boost", events.input_until, 17 * s);
+    events.hold = 300 * ms;
+    hv_qos_boost(&events, HV_BOOST_TYPING, 18 * s);
+    check("qos: explicit shorter hold respected", events.input_until, 18300 * ms);
     HvQos q = {.on = 1, .settle = 2 * s, .up = 4.0, .down = 1.5, .thread_up = 0.9, .thread_keep = 0.35, .want = HV_QOS_FAST, .grace_until = 5 * s};
     check("qos: idle start stays fast", hv_qos_decide(&q, 1 * s, 0.5, 0.0, 0), HV_QOS_FAST);
     check("qos: for the start, not input", (uint64_t)q.why, 2);
@@ -1784,6 +1999,7 @@ int main(void) {
     test_gic_private_sources();
     test_gpu_task_pages();
     test_scroll_pair();
+    test_input_release();
     test_xhci_remote_wake();
     test_xhci_port_reset();
     test_sound_wakes();

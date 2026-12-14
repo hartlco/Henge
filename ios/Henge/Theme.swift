@@ -146,9 +146,13 @@ struct DeskBar: View {
 
 /// The picture of a Mac as it was last seen, kept beside its disk.
 enum MacPreview {
+    private static let writer = DispatchQueue(label: "henge.preview", qos: .utility)
+
     static func file(for mac: VirtualMac) -> URL { mac.directory.appendingPathComponent("preview.jpg") }
 
     static func capture(width: Int, height: Int) -> CGImage? {
+        // Even a malformed imported aspect ratio gets at most 4 MiB.
+        guard width > 0, height > 0, height <= (1 << 20) / width else { return nil }
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         guard henge_vm_snapshot(&pixels, Int32(width), Int32(height)) == 0 else { return nil }
         guard let provider = CGDataProvider(data: Data(pixels) as CFData) else { return nil }
@@ -158,17 +162,28 @@ enum MacPreview {
                        shouldInterpolate: true, intent: .defaultIntent)
     }
 
-    /// Off the main thread.
+    /// A queued preview must never show a subsequently opened Mac. Serialize
+    /// writes so an old periodic capture cannot replace the last picture.
     static func save(for mac: VirtualMac) {
         let url = file(for: mac), height = Int(640 / mac.aspect)
-        Task.detached(priority: .utility) { write(to: url, height: height) }
+        let session = henge_vm_generation()
+        writer.async {
+            guard session == henge_vm_generation(), henge_vm_sleeping() == 0,
+                  let image = capture(width: 640, height: height), session == henge_vm_generation() else { return }
+            write(image, to: url)
+        }
     }
 
-    /// Before the machine stops, while there is still a screen to read.
-    static func saveNow(for mac: VirtualMac) { write(to: file(for: mac), height: Int(640 / mac.aspect)) }
+    /// Capture while the machine is still running. Encoding and file IO can
+    /// finish independently of the VM's shutdown.
+    static func saveNow(for mac: VirtualMac) {
+        let url = file(for: mac)
+        guard let image = capture(width: 640, height: Int(640 / mac.aspect)) else { return }
+        writer.async { write(image, to: url) }
+    }
 
-    private static func write(to url: URL, height: Int) {
-        guard let image = capture(width: 640, height: height), let data = UIImage(cgImage: image).jpegData(compressionQuality: 0.8) else { return }
+    private static func write(_ image: CGImage, to url: URL) {
+        guard let data = UIImage(cgImage: image).jpegData(compressionQuality: 0.8) else { return }
         try? data.write(to: url, options: .atomic)
     }
 }

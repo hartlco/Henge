@@ -6,7 +6,9 @@
 /* A disk image with its holes left out, for moving one to an iPhone: Finder's
    file sharing copies every byte of a sparse file, holes included.
      "HVSPARSE" magic, u64 logical size, then records {u64 offset, u64 length, data}
-     until a record with length 0. Little-endian. */
+     until a record with length 0. Little-endian. The terminal offset is
+     zero for legacy files or {u32 CRC-32, "CRC1"} over the logical size and
+     all data records (offset, length and bytes), excluding the terminator. */
 
 /* Pack src (a sparse raw image) into dst. Returns 0 or -1. */
 int hv_sparse_pack(const char *src, const char *dst);

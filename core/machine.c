@@ -94,6 +94,9 @@ static void qos_init(HvMachine *m) {
     else q->on = 0;
     const char *v;
     q->hold = (uint64_t)((v = getenv("HV_EFFICIENCY_HOLD_MS")) ? atoi(v) : 3000) * 24000;
+    v = getenv("HV_EFFICIENCY_ADAPTIVE");
+    if (v && !strcmp(v, "typing")) q->adaptive = HV_BOOST_TYPING;
+    else if (v && !strcmp(v, "1")) q->adaptive = HV_BOOST_TYPING | HV_BOOST_SCROLL;
     q->settle = (uint64_t)((v = getenv("HV_EFFICIENCY_SETTLE_MS")) ? atoi(v) : 2000) * 24000;
     q->period = 100 * 24000; /* 100 ms */
     q->up = (v = getenv("HV_EFFICIENCY_UP")) ? atof(v) : 4.0;
@@ -187,7 +190,7 @@ void hv_qos_follow(HvCpu *cpu, uint64_t now) {
             q->busy_fg = q->busy * (q->all_w >= 0.5 ? q->fg_w / q->all_w : 1.0); /* too few samples: all of it */
             int before = q->apply, why = q->why;
             q->ticks[before == HV_QOS_SLOW ? 2 : before == HV_QOS_POINTER ? 3 : why == 2 ? 4 : why] += dt;
-            int input = now - __atomic_load_n(&q->input_at, __ATOMIC_RELAXED) < q->hold;
+            int input = now < __atomic_load_n(&q->input_until, __ATOMIC_RELAXED);
             int pointer = q->pointer_class && now - __atomic_load_n(&q->pointer_at, __ATOMIC_RELAXED) < q->hold;
             double top = (double)__atomic_load_n(&q->top_pm, __ATOMIC_RELAXED) / 1000.0;
             int apply = hv_qos_apply(q, now, q->busy_fg, top, input, pointer);
@@ -336,15 +339,37 @@ void hv_proc_sample_all(HvMachine *m) {
     }
 }
 
-/* Any thread, on every input event: the CPUs go fast as each next looks (an input's interrupt wakes one at once). */
-void hv_qos_input(HvMachine *m) {
-    if (!m->qos.on) return;
-    __atomic_store_n(&m->qos.input_at, mach_absolute_time(), __ATOMIC_RELAXED);
-    if (__atomic_load_n(&m->qos.want, __ATOMIC_RELAXED) != HV_QOS_FAST || __atomic_load_n(&m->qos.apply, __ATOMIC_RELAXED) != HV_QOS_FAST) {
-        m->qos.why = 0;
-        __atomic_store_n(&m->qos.want, HV_QOS_FAST, __ATOMIC_RELAXED);
-        __atomic_store_n(&m->qos.apply, HV_QOS_FAST, __ATOMIC_RELAXED);
+/* A shorter event must never cancel an existing boost (such as a click or Command key).
+   HID callbacks, touches and the guest display worker can run on different threads. */
+static void extend_hold(uint64_t *deadline, uint64_t until) {
+    uint64_t was = __atomic_load_n(deadline, __ATOMIC_RELAXED);
+    while (was < until && !__atomic_compare_exchange_n(deadline, &was, until, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+
+void hv_qos_boost(HvQos *q, int kind, uint64_t now) {
+    uint64_t hold = q->hold;
+    int adaptive = __atomic_load_n(&q->adaptive, __ATOMIC_RELAXED);
+    if (adaptive & kind) {
+        uint64_t shorter = (kind == HV_BOOST_TYPING ? 600ull : 1800ull) * 24000;
+        if (kind == HV_BOOST_SCROLL) extend_hold(&q->scroll_until, now + hold);
+        if (shorter < hold) hold = shorter;
     }
+    extend_hold(&q->input_until, now + hold);
+    if (__atomic_load_n(&q->want, __ATOMIC_RELAXED) != HV_QOS_FAST || __atomic_load_n(&q->apply, __ATOMIC_RELAXED) != HV_QOS_FAST) {
+        q->why = 0;
+        __atomic_store_n(&q->want, HV_QOS_FAST, __ATOMIC_RELAXED);
+        __atomic_store_n(&q->apply, HV_QOS_FAST, __ATOMIC_RELAXED);
+    }
+}
+
+/* During the tail of a fling, leave room for another frame even through a short gap.
+   A cursor update alone cannot extend this. Animations can neither restart a boost
+   nor prolong it beyond the normal input deadline. */
+void hv_qos_scroll_frame(HvQos *q, uint64_t now) {
+    uint64_t limit = __atomic_load_n(&q->scroll_until, __ATOMIC_RELAXED);
+    if (now >= limit || now >= __atomic_load_n(&q->input_until, __ATOMIC_RELAXED)) return;
+    uint64_t until = now + 250ull * 24000;
+    extend_hold(&q->input_until, until < limit ? until : limit);
 }
 
 /* The snapshot restore, before the CPUs run: the start that follows is a restore's (grace_restored). An in-memory

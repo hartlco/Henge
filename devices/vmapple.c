@@ -197,27 +197,34 @@ static uint8_t *alloc_no_footprint(uint64_t size) {
     return (uint8_t *)base;
 }
 
-/* A mapped file's page is slow to touch the first time and as fast as any other
-   afterwards, so a background thread gets there before the guest does. Adding
-   zero dirties the page without changing it, whatever the guest has written. */
 /* An Apple register block's bytes (64 KB), for saving the machine. */
 uint8_t *hv_vmapple_avp_regs(void *avp) { return avp ? ((AvpRegs *)avp)->regs : NULL; }
 
-struct PrefaultArgs {
-    uint8_t *ram;
-    uint64_t size;
-};
-
+/* A mapped file's page is slow to touch the first time. During a cold boot
+   get there before the guest does. Adding zero does not change its data. */
 static void *prefault_thread(void *arg) {
-    struct PrefaultArgs a = *(struct PrefaultArgs *)arg;
-    free(arg);
+    HvVmapple *b = arg;
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (uint64_t off = 0; off < a.size; off += 0x4000) __atomic_fetch_add((volatile uint64_t *)(a.ram + off), 0, __ATOMIC_RELAXED);
+    for (uint64_t off = 0; off < b->ram_size; off += 0x4000) {
+        if (!__atomic_load_n(&b->prefault_started, __ATOMIC_RELAXED)) return NULL;
+        __atomic_fetch_add((volatile uint64_t *)(b->ram + off), 0, __ATOMIC_RELAXED);
+    }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     fprintf(stderr, "hengevm: guest RAM file ready in %.1f s\n", (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-9);
     return NULL;
+}
+
+void hv_vmapple_prefault(HvVmapple *b) {
+    if (b->ram_fd < 0 || getenv("HV_RAM_NO_PREFAULT")) return;
+    if (__atomic_exchange_n(&b->prefault_started, 1, __ATOMIC_RELAXED)) return;
+    if (pthread_create(&b->prefault_thread, NULL, prefault_thread, b) != 0)
+        __atomic_store_n(&b->prefault_started, 0, __ATOMIC_RELAXED);
+}
+
+void hv_vmapple_stop_prefault(HvVmapple *b) {
+    if (__atomic_exchange_n(&b->prefault_started, 0, __ATOMIC_RELAXED)) pthread_join(b->prefault_thread, NULL);
 }
 
 static uint64_t tick_locked(HvMachine *m, HvCpu *cpu) {
@@ -286,12 +293,6 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
         if (b->ram == MAP_FAILED) fprintf(stderr, "hengevm: guest RAM file %s failed: %s; using anonymous memory\n", ram_file, strerror(errno));
         else {
             fprintf(stderr, "hengevm: guest RAM (%llu MB) is backed by a file\n", (unsigned long long)(ram_size >> 20));
-            if (!getenv("HV_RAM_NO_PREFAULT")) {
-                struct PrefaultArgs *a = malloc(sizeof *a);
-                a->ram = b->ram, a->size = ram_size;
-                if (pthread_create(&b->prefault_thread, NULL, prefault_thread, a) == 0) b->prefault_started = 1;
-                else free(a);
-            }
         }
     }
     if (b->ram == MAP_FAILED) b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -384,7 +385,7 @@ void hv_vmapple_reset_cpu(HvVmapple *b) {
 }
 
 void hv_vmapple_destroy(HvVmapple *b) {
-    if (b->prefault_started) pthread_join(b->prefault_thread, NULL);
+    hv_vmapple_stop_prefault(b);
     /* Device workers and GPU completions can still touch RAM and the GIC. */
     hv_virtio_blk_destroy(b->root_blk);
     hv_virtio_blk_destroy(b->aux_blk);

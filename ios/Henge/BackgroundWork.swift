@@ -2,230 +2,211 @@ import BackgroundTasks
 import Foundation
 import UIKit
 
-/// Leaving Henge while the Mac is busy (an export, a denoise) no longer stops it there: the Mac works on in the
-/// background under a continued-processing task (iPadOS 26), whose progress shows in the system's Live Activity, and
-/// pauses once it has been quiet for a minute, as leaving Henge pauses it today.
-///
-/// The task asks for the GPU (Background GPU Access: M3 and later iPads). The Mac's GPU work must never meet a refusal:
-/// iPadOS fails such a command buffer, and the Mac would take a job as done that never ran (a broken export). So
-/// without the GPU nothing changes, and the Mac is always paused before the task ends.
-///
-/// The Mac is busy when its CPUs were awake for at least `busyToStart` CPUs' worth over the last ~10 s
-/// (henge_vm_idle_ns). Log category "background".
-@MainActor final class BackgroundWork {
+/// Only a user-started batch may keep a Mac running off screen. A pending
+/// request is never a grant, and unrelated CPU activity cannot start a job.
+@MainActor final class BackgroundWork: ObservableObject {
     static let shared = BackgroundWork()
 
-    /// Busy enough to work on in the background, in CPUs. iPad logs (builds 178-182): an idle Mac 0.1-0.7, editing
-    /// and exports 0.8-4, boot 4-6.
-    static let busyToStart = 1.0
-    /// The work is done once the Mac stays below this for `quietSeconds`.
-    static let quietBelow = 0.8
-    static let quietSeconds: TimeInterval = 60
+    @Published private(set) var job: ExportJob?
+    @Published private(set) var message: String?
+    private var continued: AnyObject? // BGContinuedProcessingTask, available on iPadOS 26
+    private var monitor: Task<Void, Never>?
+    private var saveWhenAway: (() -> Void)?
 
-    /// A task is submitted or running: the Mac runs on while Henge is in the background.
-    private(set) var active = false
-
-    private struct Reading { let time: UInt64; let idle: UInt64; let cpus: Int }
-    private var readings: [Reading] = []   /* every 2 s while a Mac session is on screen, the last 20 s */
-    private var sampler: Timer?
-    private var continued: AnyObject?      /* BGContinuedProcessingTask (iPadOS 26) */
-    private var registered: String?
-    private var watch: DispatchSourceTimer?
-    private var last: Reading?
-    private var started = Date()
-    private var quietSince: Date?
-    private var ending = false
-    private var title = "The Mac keeps working"
-    private var paused: (() -> Void)?      /* once the Mac is paused in the background: Instant Resume's save */
-    private var saidNoGPU = false
-
-    // MARK: Sampling
-
-    /// A Mac session is on screen: keep the recent readings that tell whether the Mac is busy.
-    func startSampling() {
-        sampler?.invalidate()
-        readings = []
-        sampler = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
-            MainActor.assumeIsolated { BackgroundWork.shared.sample() }
-        }
-    }
-
-    func stopSampling() {
-        sampler?.invalidate()
-        sampler = nil
-        readings = []
-        if active && !ending { end(reason: "the session closed", pause: false) }
-    }
-
-    private func sample() {
-        guard let now = Self.reading() else { readings = []; return }
-        if let last = readings.last, now.idle < last.idle { readings = [] } /* another machine (resumed from a save) */
-        readings.append(now)
-        if readings.count > 10 { readings.removeFirst(readings.count - 10) }
-    }
-
-    private static func reading() -> Reading? {
-        guard henge_vm_state() == 1, henge_vm_sleeping() == 0 else { return nil }
-        let cpus = Int(henge_vm_cpus_on())
-        guard cpus > 0 else { return nil }
-        return Reading(time: DispatchTime.now().uptimeNanoseconds, idle: henge_vm_idle_ns(), cpus: cpus)
-    }
-
-    /// CPUs the Mac kept awake between two readings, or nil if they don't make a span (too short, another machine).
-    private static func busy(_ a: Reading, _ b: Reading) -> Double? {
-        guard b.time > a.time + 1_000_000_000, b.idle >= a.idle else { return nil }
-        let asleep = Double(b.idle - a.idle) / Double(b.time - a.time)
-        return min(Double(b.cpus), max(0, Double(b.cpus) - asleep))
-    }
-
-    // MARK: Leaving and coming back
-
-    /// Henge stops being active. If the Mac is busy and iPadOS lends the GPU in the background, the Mac works on and
-    /// this returns true; `paused` runs once it is paused in the background (to save it). False: pause it as before.
-    func begin(macName: String, paused: @escaping () -> Void) -> Bool {
-        if active { return true } // even while ending, this task still owns the pause
-        guard let now = Self.reading() else { return false }
-        let tenAgo = readings.last(where: { now.time - $0.time >= 8_000_000_000 }) ?? readings.first
-        guard let then = tenAgo, let busy = Self.busy(then, now) else { return false }
-        guard busy >= Self.busyToStart else { return false }
+    var active: Bool { job != nil }
+    var supported: Bool {
         #if compiler(>=6.2)
-        if #available(iOS 26.0, *) { return submit(macName: macName, busy: busy, cpus: now.cpus, paused: paused) }
+        if #available(iOS 26.0, *) { return BGTaskScheduler.supportedResources.contains(.gpu) }
         #endif
-        log(String(format: "the Mac was busy (%.1f CPUs) but working on in the background needs iPadOS 26", busy))
         return false
     }
 
-    /// Henge is active again: the Mac simply runs on in the foreground.
-    func cameBack() {
-        guard active, !ending else { return }
-        log(String(format: "back after %.0f s in the background: the Mac runs on", Date().timeIntervalSince(started)))
-        complete(success: true)
-        active = false
-        paused = nil
-    }
+    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
 
-    /// Stops the Mac (while the GPU is still lent), then ends the task; in the background, `paused` saves it.
-    private func end(reason: String, pause: Bool = true) {
-        guard active, !ending else { return }
-        ending = true
-        log("ending after \(Int(Date().timeIntervalSince(started))) s: \(reason)")
-        let finish = { [self] in
-            complete(success: true)
-            let save = paused
-            paused = nil
-            active = false
-            ending = false
-            if UIApplication.shared.applicationState == .background { save?() }
+    func begin(macName: String, folder: String, count: Int) {
+        guard job == nil else { return }
+        guard supported else {
+            message = "Background GPU access is unavailable. Keep Henge open for this export."
+            return
         }
-        if pause { InstantResume.pauseForBackground(done: finish) } else { finish() }
+        guard UIApplication.shared.applicationState == .active, henge_vm_state() == 1, henge_vm_sleeping() == 0,
+              let bundle = Bundle.main.bundleIdentifier else {
+            message = "Wake the Mac and start the export with Henge open."
+            return
+        }
+        let name = folder.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (1...ExportJob.maxCount).contains(count), PhotoExportBatch.validName(name),
+              !SharedFolders.entries.contains(where: { $0.name.caseInsensitiveCompare(name) == .orderedSame }) else {
+            message = "Enter a JPEG count and a folder name in Shared. Choose a name different from any linked drive or folder."
+            return
+        }
+        let id = bundle + ".export." + UUID().uuidString
+        job = ExportJob(id: id, generation: henge_vm_generation(), name: macName, folder: name, total: count, now: now)
+        message = nil
+        Sharing.cancelSleepCheck()
+        UIApplication.shared.isIdleTimerDisabled = true
+        monitor = Task {
+            do {
+                let shared = Sharing.folder
+                let batch = try await Task.detached(priority: .utility) {
+                    try PhotoExportBatch(shared: shared, name: name)
+                }.value
+                guard !Task.isCancelled, job?.id == id else { return }
+                #if compiler(>=6.2)
+                if #available(iOS 26.0, *) {
+                    try submit()
+                    let deadline = now + 10
+                    while job?.phase == .requesting && job?.id == id {
+                        guard now < deadline else { return end("The iPad didn’t grant background time. Keep Henge open.") }
+                        try await Task.sleep(for: .milliseconds(250))
+                    }
+                    while !Task.isCancelled, job?.id == id, job?.phase == .running {
+                        try await Task.sleep(for: .seconds(3))
+                        guard job?.mayContinue(generation: henge_vm_generation()) == true,
+                              henge_vm_state() == 1, henge_vm_sleeping() == 0 else {
+                            if job?.id == id { end("The Mac stopped or went to sleep. Check the exported files.") }
+                            return
+                        }
+                        let files = try await batch.sample(now: now) { henge_vm_shared_file_open($0, $1) == 0 }
+                        guard !Task.isCancelled, job?.id == id else { return }
+                        report(files)
+                    }
+                }
+                #endif
+            } catch {
+                if !Task.isCancelled && job?.id == id { end(error.localizedDescription) }
+            }
+        }
     }
 
-    // MARK: The task
+    /// Called at both inactive and background. Only an attached GPU task
+    /// owns the transition. Otherwise the ordinary pause path takes over.
+    func leaving(save: @escaping () -> Void) -> Bool {
+        guard let job else { return false }
+        if job.phase == .stopping && saveWhenAway != nil { return true }
+        guard continued != nil, job.mayContinue(generation: henge_vm_generation()),
+              henge_vm_state() == 1, henge_vm_sleeping() == 0 else {
+            end("Background work wasn’t ready. Return to Henge and check your export.")
+            return false
+        }
+        saveWhenAway = save
+        return true
+    }
+
+    /// An early return is neither completion nor cancellation of an export.
+    func cameBack() { saveWhenAway = nil }
+
+    func stop() { end("Background work stopped. The export can continue with Henge open.") }
+
+    func sessionClosed() {
+        saveWhenAway = nil
+        end("The Mac session ended.")
+        message = nil
+    }
 
     #if compiler(>=6.2)
     @available(iOS 26.0, *)
-    private func submit(macName: String, busy: Double, cpus: Int, paused: @escaping () -> Void) -> Bool {
-        guard BGTaskScheduler.supportedResources.contains(.gpu) else {
-            if !saidNoGPU { log("this iPad lends no GPU in the background (or the build lacks the entitlement): the Mac pauses when Henge is left") }
-            saidNoGPU = true
-            return false
+    private func submit() throws {
+        guard UIApplication.shared.applicationState == .active, supported, job?.generation == henge_vm_generation(),
+              job?.request() == true, let job else {
+            throw PhotoExportBatch.Problem("No background access. Keep Henge open for this export.")
         }
-        guard let identifier = Bundle.main.bundleIdentifier.map({ $0 + ".mac.work" }) else { return false }
-        if registered != identifier {
-            let ok = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: .main) { task in
-                guard let task = task as? BGContinuedProcessingTask else { task.setTaskCompleted(success: false); return }
-                MainActor.assumeIsolated { BackgroundWork.shared.attach(task) }
-            }
-            guard ok else { log("register refused"); return false }
-            registered = identifier
+        // Each job gets a unique permitted identifier. A delayed grant or
+        // expiration from an earlier batch must never affect its successor.
+        let ok = BGTaskScheduler.shared.register(forTaskWithIdentifier: job.id, using: .main) { task in
+            guard let task = task as? BGContinuedProcessingTask else { task.setTaskCompleted(success: false); return }
+            MainActor.assumeIsolated { BackgroundWork.shared.attach(task) }
         }
-        title = "\(macName) keeps working"
-        let request = BGContinuedProcessingTaskRequest(identifier: identifier, title: title, subtitle: Self.subtitle(busy: busy, cpus: cpus))
-        request.strategy = .fail
+        guard ok else { throw PhotoExportBatch.Problem("Couldn’t register this export. Keep Henge open.") }
+        let request = BGContinuedProcessingTaskRequest(identifier: job.id, title: title(job),
+                                                        subtitle: "Waiting for \(job.total) new JPEGs")
         request.requiredResources = .gpu
+        request.strategy = .fail
         do {
             try BGTaskScheduler.shared.submit(request)
+            log("requested background GPU access for \(job.total) JPEGs")
         } catch {
-            log("refused (\((error as NSError).code)): the Mac pauses as before")
-            return false
+            log("request refused (\((error as NSError).code))")
+            throw PhotoExportBatch.Problem("The iPad declined background work. Keep Henge open for this export.")
         }
-        active = true
-        ending = false
-        self.paused = paused
-        started = Date()
-        quietSince = nil
-        last = Self.reading()
-        log(String(format: "the Mac is busy (%.1f of %d CPUs): it works on in the background", busy, cpus))
-        startWatch()
-        return true
     }
 
     @available(iOS 26.0, *)
     private func attach(_ task: BGContinuedProcessingTask) {
-        guard active, !ending else { task.setTaskCompleted(success: true); return }
-        continued = task
-        task.progress.totalUnitCount = 1_000_000
-        task.expirationHandler = {
-            DispatchQueue.main.async { BackgroundWork.shared.end(reason: "iPadOS or the user stopped it") }
+        let id = task.identifier
+        guard UIApplication.shared.applicationState == .active, henge_vm_state() == 1, henge_vm_sleeping() == 0,
+              job?.attach(id: id, generation: henge_vm_generation(), now: now) == true, let job else {
+            task.setTaskCompleted(success: false)
+            if job?.id == id && job?.phase == .requesting { end("Background work couldn’t start. Keep Henge open.") }
+            return
         }
-        log("running")
+        continued = task
+        task.expirationHandler = {
+            DispatchQueue.main.async {
+                let work = BackgroundWork.shared
+                if work.job?.id == id { work.end("The iPad or the user stopped background work. Check the files in Shared.") }
+            }
+        }
+        task.progress.totalUnitCount = Int64(job.total)
+        task.progress.completedUnitCount = 0
+        log("attached to a background GPU task")
+    }
+
+    private func title(_ job: ExportJob) -> String { "Exporting JPEGs from \(job.name)" }
+
+    @available(iOS 26.0, *)
+    private func report(_ files: PhotoExportBatch.Count) {
+        guard let task = continued as? BGContinuedProcessingTask, var current = job else { return }
+        let previous = current.count
+        let result = current.update(files, now: now)
+        if files != previous {
+            job = current
+            let count = files.complete
+            let pending = files.pending > 0 ? " · \(files.pending) pending" : ""
+            if count < current.total || result == .complete { task.progress.completedUnitCount = Int64(count) }
+            task.updateTitle(title(current), subtitle: "\(count) of \(current.total) JPEGs in \(current.folder)\(pending)")
+            log("\(count) of \(current.total) readable JPEGs\(pending)")
+        }
+        switch result {
+        case .waiting: break
+        case .complete: end("Found \(files.complete) new JPEGs in \(current.folder).", success: true)
+        case .mismatch: end("More JPEGs appeared than expected. Check the batch in Files.")
+        case .stalled: end("No new JPEG finished for ten minutes. Check the Mac and the files in Shared.")
+        }
     }
     #endif
 
-    private func complete(success: Bool) {
-        watch?.cancel()
-        watch = nil
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            if let task = continued as? BGContinuedProcessingTask {
-                task.setTaskCompleted(success: success)
-            } else if let registered {
-                BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: registered) /* submitted, never started */
+    /// Keep the grant through the GPU drain. A simultaneous scene transition
+    /// can enqueue at most one save for this absence (AppSwitch).
+    private func end(_ reason: String, success: Bool = false) {
+        guard job?.stop() == true, let job else { return }
+        monitor?.cancel()
+        monitor = nil
+        log("ending after \(Int(now - job.start)) s, \(job.count.complete) of \(job.total), success \(success)")
+        let finish = { [self] in
+            guard self.job?.id == job.id else { return }
+            if job.generation == henge_vm_generation() { saveWhenAway?() }
+            saveWhenAway = nil
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                if let task = continued as? BGContinuedProcessingTask {
+                    task.expirationHandler = nil
+                    task.setTaskCompleted(success: success)
+                } else {
+                    BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: job.id)
+                }
             }
+            #endif
+            continued = nil
+            self.job = nil
+            message = reason
         }
-        #endif
-        continued = nil
-    }
-
-    // MARK: Watching the Mac in the background
-
-    private func startWatch() {
-        watch?.cancel()
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 5, repeating: 5)
-        timer.setEventHandler { MainActor.assumeIsolated { BackgroundWork.shared.tick() } }
-        timer.resume()
-        watch = timer
-    }
-
-    private func tick() {
-        guard active, !ending else { return }
-        let elapsed = Date().timeIntervalSince(started)
-        if continued == nil && elapsed > 10 { return end(reason: "iPadOS did not start the task") }
-        guard let now = Self.reading() else { return end(reason: "the Mac is no longer running", pause: false) }
-        defer { last = now }
-        guard let before = last, let busy = Self.busy(before, now) else { return }
-        if busy < Self.quietBelow {
-            if quietSince == nil { quietSince = Date() }
-            if let since = quietSince, Date().timeIntervalSince(since) >= Self.quietSeconds {
-                return end(reason: String(format: "quiet for %.0f s", Self.quietSeconds))
-            }
+        if saveWhenAway != nil && continued != nil && job.generation == henge_vm_generation() {
+            InstantResume.pauseForBackground(done: finish)
         } else {
-            quietSince = nil
+            finish()
         }
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *), let task = continued as? BGContinuedProcessingTask {
-            /* No end is known: the bar moves on and slows, so iPadOS sees progress for well over an hour. */
-            task.progress.completedUnitCount = Int64(1_000_000 * (1 - exp(-elapsed / 900)))
-            task.updateTitle(title, subtitle: quietSince == nil ? Self.subtitle(busy: busy, cpus: now.cpus)
-                                                                : "Quiet now: it pauses after a minute of that")
-        }
-        #endif
     }
 
-    private static func subtitle(busy: Double, cpus: Int) -> String {
-        String(format: "Using %.1f of its %d processors", busy, cpus)
-    }
-
-    private func log(_ message: String) { HengeLog.log("background", message) }
+    private func log(_ text: String) { HengeLog.log("background", text) }
 }

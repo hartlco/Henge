@@ -30,7 +30,7 @@ static char want_name[32], want_model[32];
 static int hide_vmm, vmm_now; /* /defaults/vmm-present 1 -> 0, hide_vmm seconds after the watch starts; see vmm() */
 static _Atomic int active; /* the scan thread reads it; stop() clears it from the guest thread */
 static int total_changed, diag;
-static double started, last_pass;
+static double started, last_pass, paused_at;
 static uint64_t tracked[8];
 static int ntracked;
 static uint64_t final_off, final_len; /* the tree boot_args names, once known */
@@ -311,6 +311,9 @@ static const char sip1name[32] = "lp-sip1";
 static uint64_t sip_slot_off; /* where lp-rpnh's header was, for the lab dump (absolute RAM offset) */
 static uint64_t ba_off;       /* where boot_args was found: its DeviceTreeP is re-read every poll */
 static int ba_known;
+static _Atomic uint64_t display_hint = UINT64_MAX;
+
+uint64_t hv_dt_fixup_boot_offset(void) { return atomic_load(&display_hint); }
 /* Slots (lp-rpnh/lp-sip0 property headers) found in RAM by their names. The kernel may read its tree before
    boot_args can be seen (the handoff precedes the scan by more than XNU's startup takes), so the write cannot
    wait for that: the slot is enforced in place, in every copy, from the first scan pass on. */
@@ -1115,6 +1118,7 @@ static void find_boot_args_tree_limit(uint64_t limit) {
             uint64_t dt_off = dt_pa - ram_base;
             if (looks_like_tree(ram + dt_off, dt_len) && hv_dt_fixup_tree(dt_off, dt_len)) {
                 ba_off = off, ba_known = 1;
+                atomic_store(&display_hint, off);
                 if (c == 0) final_len_off = off + 104, have_final_len_off = 1; /* where a grown tree's length goes */
                 return;
             }
@@ -1601,6 +1605,10 @@ static void *scan_thread(void *arg) {
 
 void hv_dt_fixup_run(void) {
     if (scan_running) return;
+    if (paused_at) {
+        started += now() - paused_at;
+        paused_at = 0;
+    }
     quit = 0;
     if (pthread_create(&scan_tid, NULL, scan_thread, NULL) == 0) scan_running = 1;
 }
@@ -1621,13 +1629,27 @@ void hv_dt_fixup_stop_asleep(void) {
     active = 0;
 }
 
+int hv_dt_fixup_pause(void) {
+    if (!scan_running) return 0;
+    /* Stop even a multi-GB scan between pages. Once it is joined the
+       partially booted Mac can safely keep its discovery state. */
+    int scanning = active;
+    hv_dt_fixup_join();
+    active = scanning;
+    paused_at = now();
+    return scanning || (hide_vmm && !vmm_now);
+}
+
 void hv_dt_fixup_join(void) {
+    paused_at = 0;
     active = 0; /* quietly: the scan loops check it, so the thread leaves within a step */
     pthread_mutex_lock(&nap_mu);
     quit = 1;
     pthread_cond_broadcast(&nap_cv);
     pthread_mutex_unlock(&nap_mu);
-    if (!scan_running) return;
-    if (!pthread_equal(scan_tid, pthread_self())) pthread_join(scan_tid, NULL);
-    scan_running = 0;
+    if (scan_running) {
+        if (!pthread_equal(scan_tid, pthread_self())) pthread_join(scan_tid, NULL);
+        scan_running = 0;
+    }
+    atomic_store(&display_hint, UINT64_MAX);
 }

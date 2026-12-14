@@ -27,7 +27,12 @@ private struct MachineFile: Codable {
     var ecid: UInt64
     var seed: UInt64?
     var ramMB: Int?
+    var diskBytes: Int64?
     var soundEnabled: Bool?
+    // These mark the full VirtualMac format. A malformed record in that
+    // format must not silently fall back to a newly configured Mac.
+    var id: UUID?
+    var added: Date?
 }
 
 @MainActor
@@ -38,22 +43,22 @@ final class Machines: ObservableObject {
     @Published private(set) var importing: String?
     @Published var lastError: String?
 
-    /// The files an exported machine folder holds; its disk is disk.img, or disk.img.hvsparse (tools/export_ios.sh packs it).
-    static let required = ["AVPBooter.vmapple2.bin", "auxiliary.bin", "machine.json"]
-    static let packedDisk = "disk.img.hvsparse"
+    nonisolated static let required = MachineFiles.required
 
     nonisolated static func hasDisk(_ folder: URL) -> Bool {
         let fm = FileManager.default
-        return fm.fileExists(atPath: folder.appendingPathComponent("disk.img").path)
-            || fm.fileExists(atPath: folder.appendingPathComponent(packedDisk).path)
+        return fm.fileExists(atPath: folder.appendingPathComponent(MachineFiles.raw).path)
+            || fm.fileExists(atPath: folder.appendingPathComponent(MachineFiles.packed).path)
     }
 
     @Published private(set) var unpacked: Double = 0
     /// While a Mac is being exported: its name and how far along.
     @Published private(set) var exporting: String?
+    @Published private(set) var exportingID: UUID?
     @Published private(set) var exported: Double = 0
     /// The last finished export, ready to be moved out of Henge.
     @Published var lastExport: URL?
+    private(set) var lastExportID: UUID?
 
     private init() {
         load()
@@ -63,9 +68,8 @@ final class Machines: ObservableObject {
     /// The file the installer puts in a machine's folder once macOS is on its disk (it holds the release's name).
     nonisolated static let installedMarker = "installed"
 
-    /// Machine folders nothing refers to (an install cut short by a crash or by quitting): their disks take real space.
-    /// A folder whose install finished (Henge stopped before it was listed) is listed again instead, and nothing is
-    /// removed when the list itself could not be read: every Mac would look unreferenced.
+    nonisolated static let installingMarker = "installing"
+
     /// Downloads by builds before 0.3 kept a stopped download in the system's temporary files, where nothing could resume
     /// or delete it (#58): those go. Downloads now stay in Restore images as .part files and go on from there.
     private func removeOldTemporaryDownloads() {
@@ -76,34 +80,91 @@ final class Machines: ObservableObject {
         }
     }
 
+    /// Interrupted staging has never consumed the source. A missing catalog entry
+    /// alone says nothing about whether an actual Mac's disk can be deleted.
     private func removeLeftovers() {
         removeOldTemporaryDownloads()
-        if listUnreadable {
-            HengeLog.log("machines", "the list of Macs could not be read: no machine folder is removed")
-            return
-        }
+        guard !listUnreadable else { return }
         let known = Set(all.map(\.id))
         let fm = FileManager.default
         let items = (try? fm.contentsOfDirectory(at: Self.root, includingPropertiesForKeys: nil)) ?? []
+        var recovered: [VirtualMac] = []
         for item in items {
-            guard let id = UUID(uuidString: item.lastPathComponent), !known.contains(id) else { continue }
-            let marker = item.appendingPathComponent(Self.installedMarker)
-            if fm.fileExists(atPath: marker.path), let data = try? Data(contentsOf: item.appendingPathComponent("machine.json")),
-               let info = try? JSONDecoder().decode(MachineFile.self, from: data),
-               fm.fileExists(atPath: item.appendingPathComponent("disk.img").path) {
-                var mac = VirtualMac(id: id, name: info.name ?? "Mac", ecid: info.ecid, seed: info.seed ?? 0,
-                                     ramMB: info.ramMB ?? Device.suggestedRAMGB * 1024, diskBytes: 64 << 30, soundEnabled: info.soundEnabled)
-                let os = (try? String(contentsOf: marker, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                mac.osName = os.isEmpty ? nil : os
-                (mac.screenWidth, mac.screenHeight) = Device.fittingScreen
-                all.append(mac)
-                save()
-                try? fm.removeItem(at: item.appendingPathComponent("restore"))
-                HengeLog.log("machines", "\(mac.name) finished installing but was not listed: listed again")
+            if MachineFiles.isStaging(item) {
+                try? fm.removeItem(at: item)
                 continue
             }
-            HengeLog.log("machines", "removing the unfinished machine \(id)")
-            try? fm.removeItem(at: item)
+            guard let id = UUID(uuidString: item.lastPathComponent), !known.contains(id) else { continue }
+            let marker = item.appendingPathComponent(Self.installedMarker)
+            let installed = fm.fileExists(atPath: marker.path)
+            let restore = item.appendingPathComponent("restore")
+            let paused = item.appendingPathComponent("resume.hsnap")
+            let interrupted = item.appendingPathComponent(Self.installingMarker)
+            // Only a new installer creates this marker. Older imports and
+            // interrupted catalog updates can have a disk without an 'installed' file.
+            if MachineFiles.absent(marker), fm.fileExists(atPath: interrupted.path), MachineFiles.absent(paused) {
+                try? fm.removeItem(at: item)
+                continue
+            }
+            do {
+                guard installed || MachineFiles.absent(restore),
+                      (Self.required + [MachineFiles.raw]).allSatisfy({ fm.fileExists(atPath: item.appendingPathComponent($0).path) }) else {
+                    throw message("Henge kept an unlisted Mac with incomplete files.")
+                }
+                let data = try Data(contentsOf: item.appendingPathComponent("machine.json"))
+                var mac = try Self.machine(from: data, id: id, fallback: "Mac", recovering: true)
+                let bytes = try Self.diskSize(mac.disk)
+                guard mac.diskBytes == 0 || mac.diskBytes == bytes else {
+                    throw message("Henge kept an unlisted Mac whose disk size differs from machine.json.")
+                }
+                mac.diskBytes = bytes
+                let os = (try? String(contentsOf: marker, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if !os.isEmpty { mac.osName = os }
+                recovered.append(mac)
+                HengeLog.log("machines", "recovered an unlisted Mac \(id)")
+            } catch {
+                HengeLog.log("machines", "kept unlisted machine \(id) after a read error: \(error.localizedDescription)")
+                lastError = "Henge couldn’t read one of your Macs. Its files are still on this device."
+            }
+        }
+        if !recovered.isEmpty { save(all + recovered) }
+    }
+
+    private static func diskSize(_ file: URL) throws -> Int64 {
+        guard let size = try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64, size > 0 else {
+            throw MachineFiles.Problem("Henge couldn’t read the Mac’s disk.")
+        }
+        return size
+    }
+
+    /// The original portable format remains readable. New Henge exports also
+    /// preserve the configured Mac model, display, serial and network identity.
+    private static func machine(from data: Data, id: UUID, fallback: String, recovering: Bool) throws -> VirtualMac {
+        let decoder = JSONDecoder()
+        let info = try decoder.decode(MachineFile.self, from: data)
+        var mac: VirtualMac
+        if info.id != nil || info.added != nil {
+            mac = try decoder.decode(VirtualMac.self, from: data)
+            mac.id = id
+            if !recovering {
+                mac.added = Date()
+                mac.lastUsed = nil
+            }
+        } else {
+            mac = VirtualMac(id: id, name: info.name ?? fallback, ecid: info.ecid, seed: info.seed ?? 0,
+                             ramMB: info.ramMB ?? 2048, diskBytes: info.diskBytes ?? 0, soundEnabled: info.soundEnabled)
+            if recovering { (mac.screenWidth, mac.screenHeight) = Device.fittingScreen }
+        }
+        try validate(mac)
+        if mac.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { mac.name = fallback }
+        return mac
+    }
+
+    private static func validate(_ mac: VirtualMac) throws {
+        guard mac.diskBytes >= 0, mac.ramMB > 0, mac.ramMB <= Int(UInt32.max),
+              (mac.screenWidth ?? 1) > 0, (mac.screenHeight ?? 1) > 0,
+              (mac.screenWidth ?? 1) <= Int(UInt16.max), (mac.screenHeight ?? 1) <= Int(UInt16.max) else {
+            throw MachineFiles.Problem("Check the disk, memory and screen size in the Mac’s machine.json.")
         }
     }
 
@@ -115,15 +176,15 @@ final class Machines: ObservableObject {
     /// Where Finder file sharing puts what the user drops on Henge.
     nonisolated static var inbox: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0] }
 
-    /// Folders dropped into Henge's Documents over Finder (or the Files app) that look like
-    /// an exported machine are moved in. A move, not a copy: a disk image is tens of gigabytes.
+    /// Finder drops are consumed only after a complete import and catalog update.
     func collectImports() {
         Task { await collect() }
     }
 
     private func collect() async {
-        guard importing == nil, let items = try? FileManager.default.contentsOfDirectory(at: Self.inbox, includingPropertiesForKeys: nil) else { return }
-        for folder in items where Self.hasDisk(folder) && Self.required.allSatisfy({ FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }) {
+        guard importing == nil, exporting == nil, !listUnreadable,
+              let items = try? FileManager.default.contentsOfDirectory(at: Self.inbox, includingPropertiesForKeys: nil, options: .skipsHiddenFiles) else { return }
+        for folder in items where !MachineFiles.reserved.contains(folder.lastPathComponent) && Self.hasDisk(folder) && Self.required.allSatisfy({ FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }) {
             await adopt(folder, move: true)
         }
     }
@@ -138,66 +199,86 @@ final class Machines: ObservableObject {
     }
 
     private func adopt(_ folder: URL, move: Bool) async {
+        guard importing == nil, exporting == nil else { return }
+        guard !listUnreadable else { lastError = Self.unreadableMessage; return }
+        importing = folder.lastPathComponent
+        unpacked = 0
+        lastError = nil
+        defer { importing = nil }
         do {
-            let data = try Data(contentsOf: folder.appendingPathComponent("machine.json"))
-            let info = try JSONDecoder().decode(MachineFile.self, from: data)
-            let missing = Self.required.filter { !FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }
-            guard missing.isEmpty, Self.hasDisk(folder) else { throw message("The folder is missing \((missing + (Self.hasDisk(folder) ? [] : ["disk.img"])).joined(separator: ", ")).") }
-            var mac = VirtualMac(name: info.name ?? folder.lastPathComponent, ecid: info.ecid, seed: info.seed ?? 0,
-                                 ramMB: info.ramMB ?? 2048, diskBytes: 0, soundEnabled: info.soundEnabled)
-            importing = mac.name
-            unpacked = 0
-            let dest = mac.directory
-            let fm = FileManager.default
-            try fm.createDirectory(at: dest, withIntermediateDirectories: true)
-            excludeFromBackup()
-            for name in ["AVPBooter.vmapple2.bin", "auxiliary.bin", "machine.json", "disk.img"] {
-                let from = folder.appendingPathComponent(name)
-                guard fm.fileExists(atPath: from.path) else { continue }
-                if move { try fm.moveItem(at: from, to: dest.appendingPathComponent(name)) }
-                else { try fm.copyItem(at: from, to: dest.appendingPathComponent(name)) }
+            let source = try await Task.detached(priority: .userInitiated) { try MachineFiles.Source(folder) }.value
+            var mac = try Self.machine(from: source.metadata, id: UUID(), fallback: folder.lastPathComponent, recovering: false)
+            // An interruption between publishing a catalog entry and clearing a
+            // Finder drop must never import it again on every launch.
+            if move && all.contains(where: { $0.ecid == mac.ecid }) {
+                throw message("A Mac with the same identifier is already in Henge. The original folder is still in Files.")
             }
-            let packed = folder.appendingPathComponent(Self.packedDisk)
-            if fm.fileExists(atPath: packed.path) {
-                // Off the main thread: unpacking tens of gigabytes takes minutes.
-                let target = mac.disk.path, source = packed.path
-                let ok = await Task.detached { () -> Bool in
-                    hv_sparse_unpack(source, target, { done, total, _ in
+            importing = mac.name
+            let stage = try MachineFiles.staging(in: Self.root, for: .importing)
+            excludeFromBackup()
+            let fm = FileManager.default
+            defer { try? fm.removeItem(at: stage) }
+            let size = try await Task.detached(priority: .userInitiated) {
+                try source.prepare(in: stage) { archive, target in
+                    hv_sparse_unpack(archive, target, { done, total, _ in
                         let fraction = Double(done) / Double(max(total, 1))
                         Task { @MainActor in Machines.shared.unpacked = fraction }
                     }, nil) == 0
-                }.value
-                guard ok else { try? fm.removeItem(at: dest); throw message("The packed disk could not be unpacked (not enough space?).") }
-                if move { try? fm.removeItem(at: packed) }
+                }
+            }.value
+            guard mac.diskBytes <= 0 || mac.diskBytes == size else {
+                throw message("The disk size does not match machine.json. Wait for the transfer to finish and try again.")
             }
-            if move { try? fm.removeItem(at: folder) }
-            mac.diskBytes = (try? fm.attributesOfItem(atPath: mac.disk.path)[.size] as? Int64) ?? 0
-            all.append(mac)
-            save()
-            HengeLog.log("machines", "imported \(mac.name) (ECID \(mac.ecid), \(mac.diskBytes >> 30) GB disk)")
+            mac.diskBytes = size
+            try JSONEncoder().encode(mac).write(to: stage.appendingPathComponent("machine.json"), options: .atomic)
+            try (mac.osName ?? "").write(to: stage.appendingPathComponent(Self.installedMarker), atomically: true, encoding: .utf8)
+            try fm.moveItem(at: stage, to: mac.directory)
+            do {
+                try publish(all + [mac])
+            } catch {
+                // Only this operation's new clone can be discarded. The
+                // originals have not been touched, even for Finder drops.
+                try? fm.removeItem(at: mac.directory)
+                throw error
+            }
+            if move {
+                do { try source.consume() }
+                catch { lastError = error.localizedDescription }
+            }
+            HengeLog.log("machines", "imported \(mac.name) (\(mac.diskBytes >> 30) GB disk)")
         } catch {
             lastError = error.localizedDescription
             HengeLog.log("machines", "import of \(folder.lastPathComponent) failed: \(error.localizedDescription)")
         }
-        importing = nil
     }
 
     /// Makes a folder "Bring in a Mac" can read back (the same files tools/export_ios.sh writes),
     /// in Documents/Exports, which the Files app can reach. Deleting Henge deletes that folder too,
     /// so it has to be moved out of Henge before a reinstall that replaces the app's data.
     func export(_ mac: VirtualMac) {
-        guard exporting == nil, importing == nil else { return }
+        guard exporting == nil, importing == nil, !Installer.shared.busy else { return }
+        guard !SavedSession.hasSave(for: mac) else {
+            lastError = "Resume and shut down macOS before exporting. A disk export can’t include a paused session."
+            return
+        }
+        exportingID = mac.id
         exporting = mac.name
         exported = 0
+        lastExportID = nil
         lastExport = nil
         lastError = nil
         UIApplication.shared.isIdleTimerDisabled = true // a locked screen would suspend the app mid-way
         Task {
             defer {
+                exportingID = nil
                 exporting = nil
                 UIApplication.shared.isIdleTimerDisabled = false
             }
-            do { lastExport = try await writeExport(mac) } catch {
+            do {
+                let url = try await writeExport(mac)
+                lastExportID = mac.id
+                lastExport = url
+            } catch {
                 lastError = error.localizedDescription
                 HengeLog.log("machines", "export of \(mac.name) failed: \(error.localizedDescription)")
             }
@@ -207,58 +288,63 @@ final class Machines: ObservableObject {
     private func writeExport(_ mac: VirtualMac) async throws -> URL {
         let fm = FileManager.default
         let exports = Self.inbox.appendingPathComponent("Exports", isDirectory: true)
-        let safeName = mac.name.replacingOccurrences(of: "/", with: "-")
-        let final = exports.appendingPathComponent(safeName, isDirectory: true)
-        // Not under its final name until it is whole, so a cut-short export can't be mistaken for a Mac.
-        let partial = exports.appendingPathComponent(safeName + ".partial", isDirectory: true)
-        try? fm.removeItem(at: partial)
-        try? fm.removeItem(at: final)
         let used = (try? mac.disk.resourceValues(forKeys: [.totalFileAllocatedSizeKey]))?.totalFileAllocatedSize ?? 0
         let free = (try? Self.root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage ?? 0
         let needed = Int64(used) + (256 << 20)
         if free > 0 && free < needed {
-            throw message("Exporting \(mac.name) needs about \(ByteText.string(UInt64(needed))) free; this \(Device.name) has \(ByteText.string(UInt64(free))). Deleting a downloaded macOS installer (Install macOS, swipe it) frees about 16 GB.")
+            throw message("Exporting \(mac.name) needs about \(ByteText.string(UInt64(needed))) free. This \(Device.name) has \(ByteText.string(UInt64(free))).")
         }
-        try fm.createDirectory(at: partial, withIntermediateDirectories: true)
-        do {
-            try fm.copyItem(at: mac.rom, to: partial.appendingPathComponent("AVPBooter.vmapple2.bin"))
-            try fm.copyItem(at: mac.aux, to: partial.appendingPathComponent("auxiliary.bin"))
-            let info: [String: Any] = ["name": mac.name, "ecid": mac.ecid, "seed": mac.seed, "ramMB": mac.ramMB, "soundEnabled": mac.soundEnabled ?? true]
-            try JSONSerialization.data(withJSONObject: info).write(to: partial.appendingPathComponent("machine.json"))
-            let source = mac.disk.path, target = partial.appendingPathComponent(Self.packedDisk).path
-            let ok = await Task.detached { () -> Bool in
-                hv_sparse_pack_progress(source, target, { done, total, _ in
-                    let fraction = Double(done) / Double(max(total, 1))
-                    Task { @MainActor in Machines.shared.exported = fraction }
-                }, nil) == 0
-            }.value
-            guard ok else { throw message("The disk could not be written (not enough space?).") }
-            try fm.moveItem(at: partial, to: final)
-        } catch {
-            try? fm.removeItem(at: partial)
-            throw error
-        }
+        let stage = try MachineFiles.staging(in: Self.root, for: .exporting)
+        defer { try? fm.removeItem(at: stage) }
+        try fm.copyItem(at: mac.rom, to: stage.appendingPathComponent("AVPBooter.vmapple2.bin"))
+        try fm.copyItem(at: mac.aux, to: stage.appendingPathComponent("auxiliary.bin"))
+        var portable = mac
+        portable.lastUsed = nil
+        portable.diskBytes = try Self.diskSize(mac.disk)
+        try JSONEncoder().encode(portable).write(to: stage.appendingPathComponent("machine.json"))
+        let source = mac.disk.path, target = stage.appendingPathComponent(MachineFiles.packed).path
+        let ok = await Task.detached(priority: .userInitiated) {
+            hv_sparse_pack_progress(source, target, { done, total, _ in
+                let fraction = Double(done) / Double(max(total, 1))
+                Task { @MainActor in Machines.shared.exported = fraction }
+            }, nil) == 0
+        }.value
+        guard ok else { throw message("Henge couldn’t copy the disk. Check free space and keep the Mac shut down while exporting.") }
+        let final = try MachineFiles.publishExport(stage, name: mac.name, in: exports)
         HengeLog.log("machines", "exported \(mac.name) to \(final.path)")
         return final
     }
 
     /// A machine made here (the installer), already in its directory.
-    func add(_ mac: VirtualMac) {
-        all.removeAll { $0.id == mac.id }
-        all.append(mac)
-        save()
+    func add(_ mac: VirtualMac) throws {
+        try publish(all.filter { $0.id != mac.id } + [mac])
     }
 
     func update(_ mac: VirtualMac) {
-        guard let i = all.firstIndex(where: { $0.id == mac.id }) else { return }
-        all[i] = mac
-        save()
+        guard let i = all.firstIndex(where: { $0.id == mac.id }), all[i] != mac else { return }
+        var updated = all
+        updated[i] = mac
+        do {
+            try publish(updated)
+            // Keep the per-Mac copy current for recovery after a lost catalog.
+            try JSONEncoder().encode(mac).write(to: mac.directory.appendingPathComponent("machine.json"), options: .atomic)
+        } catch { lastError = error.localizedDescription }
     }
 
     func delete(_ id: UUID) {
-        try? FileManager.default.removeItem(at: Self.directory(for: id))
-        all.removeAll { $0.id == id }
-        save()
+        guard all.contains(where: { $0.id == id }), exportingID != id else { return }
+        let before = all
+        do {
+            try publish(all.filter { $0.id != id })
+            let path = Self.directory(for: id)
+            if FileManager.default.fileExists(atPath: path.path) {
+                do { try FileManager.default.removeItem(at: path) }
+                catch {
+                    try publish(before)
+                    throw error
+                }
+            }
+        } catch { lastError = error.localizedDescription }
     }
 
     private var listURL: URL { Self.root.appendingPathComponent("machines.json") }
@@ -273,23 +359,36 @@ final class Machines: ObservableObject {
         try? url.setResourceValues(values)
     }
 
-    /// machines.json is there but did not decode (damaged, or written by a newer Henge).
-    private var listUnreadable = false
+    private static let unreadableMessage = "Henge couldn’t read the list of Macs. Unlock the device and reopen Henge. Your files have been kept."
+    private(set) var listUnreadable = false
 
     private func load() {
-        guard let data = try? Data(contentsOf: listURL) else { return }
-        guard let list = try? JSONDecoder().decode([VirtualMac].self, from: data) else {
+        do {
+            let list = try MachineFiles.catalog([VirtualMac].self, at: listURL) ?? []
+            guard Set(list.map(\.id)).count == list.count else { throw message(Self.unreadableMessage) }
+            try list.forEach(Self.validate)
+            all = list
+        } catch {
             listUnreadable = true
-            HengeLog.log("machines", "machines.json (\(data.count) bytes) could not be read")
-            return
+            lastError = Self.unreadableMessage
+            HengeLog.log("machines", "cannot read the list of Macs: \(error.localizedDescription)")
         }
-        all = list.filter { FileManager.default.fileExists(atPath: $0.disk.path) }
     }
 
-    private func save() {
-        try? FileManager.default.createDirectory(at: Self.root, withIntermediateDirectories: true)
+    private func publish(_ list: [VirtualMac]) throws {
+        guard !listUnreadable else { throw message(Self.unreadableMessage) }
+        try FileManager.default.createDirectory(at: Self.root, withIntermediateDirectories: true)
         excludeFromBackup()
-        if let data = try? JSONEncoder().encode(all) { try? data.write(to: listURL, options: .atomic) }
+        try JSONEncoder().encode(list).write(to: listURL, options: .atomic)
+        all = list
+    }
+
+    private func save(_ list: [VirtualMac]) {
+        do { try publish(list) }
+        catch {
+            lastError = "Couldn’t save the list of Macs. \(error.localizedDescription)"
+            HengeLog.log("machines", lastError ?? error.localizedDescription)
+        }
     }
 
     private func message(_ text: String) -> NSError {

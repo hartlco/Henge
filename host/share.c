@@ -54,17 +54,46 @@ static pthread_cond_t clip_cond = PTHREAD_COND_INITIALIZER;
 static char *device_clip; /* the device's items, for the guest */
 static size_t device_clip_len;
 static unsigned long device_seq;
+static unsigned long paste_seq;
+static int paste_status;
+static unsigned long share_session;
 static char *guest_clip; /* the guest's items, until the device takes them */
 static size_t guest_clip_len;
 static time_t agent_seen;
 static time_t helper_seen;
 static char helper_seen_version[32];
+static unsigned guest_pressure, guest_swap_mb;
+static uint64_t memory_sample_ns;
 static char *status_json; /* the device's status for the helper's menu */
 static unsigned long status_seq;
 static unsigned requests; /* from the helper: HV_SHARE_PAUSE */
 static _Atomic uint64_t sleep_ticket;
 static int sleep_allowed, sleep_answer;
 static uint64_t sleep_deadline;
+
+void hv_share_reset_session(void) {
+    pthread_mutex_lock(&clip_mu);
+    share_session++;
+    free(device_clip);
+    device_clip = NULL, device_clip_len = 0;
+    free(guest_clip);
+    guest_clip = NULL, guest_clip_len = 0;
+    free(status_json);
+    status_json = NULL;
+    // A resumed Mac can still have an old sequence in memory, even across a process restart.
+    // Give each session a fresh range below the helper's initial "skip old copies" sentinel.
+    device_seq = ((unsigned long)arc4random() + 1) << 28;
+    status_seq++;
+    paste_seq = 0;
+    requests = 0;
+    agent_seen = helper_seen = 0;
+    memory_sample_ns = 0;
+    helper_seen_version[0] = 0;
+    atomic_store(&sleep_ticket, 0);
+    sleep_answer = HV_SLEEP_WAITING;
+    pthread_cond_broadcast(&clip_cond);
+    pthread_mutex_unlock(&clip_mu);
+}
 
 /* The next item at *at, or 0 at the end; -1 if the list is malformed. */
 static int clip_next(const char *items, size_t n, size_t *at, const char **type, const char **data, size_t *len) {
@@ -110,18 +139,25 @@ char *hv_clip_add(char *items, size_t *n, const char *type, const void *data, si
     return grown;
 }
 
-void hv_share_set_clipboard_items(const void *items, size_t n) {
-    if (!hv_clip_valid(items, n)) return;
+static unsigned long publish_clipboard(const void *items, size_t n, int paste) {
+    if (!hv_clip_valid(items, n)) return 0;
     char *copy = malloc(n + 1);
-    if (!copy) return;
+    if (!copy) return 0;
     memcpy(copy, items, n);
     copy[n] = 0;
     pthread_mutex_lock(&clip_mu);
     free(device_clip);
     device_clip = copy, device_clip_len = n;
-    device_seq++;
+    unsigned long seq = ++device_seq;
+    paste_seq = paste ? seq : 0;
+    paste_status = 0;
     pthread_cond_broadcast(&clip_cond);
     pthread_mutex_unlock(&clip_mu);
+    return seq;
+}
+
+void hv_share_set_clipboard_items(const void *items, size_t n) {
+    publish_clipboard(items, n, 0);
 }
 
 void hv_share_set_clipboard(const char *text) {
@@ -129,6 +165,35 @@ void hv_share_set_clipboard(const char *text) {
     char *items = hv_clip_add(NULL, &n, "text", text, strlen(text));
     if (items) hv_share_set_clipboard_items(items, n);
     free(items);
+}
+
+uint64_t hv_share_begin_paste(const char *text) {
+    if (!text || !*text || strlen(text) > SMALL_BODY_MAX - 48) return 0;
+    size_t n = 0;
+    char *items = hv_clip_add(NULL, &n, "text", text, strlen(text));
+    unsigned long seq = items ? publish_clipboard(items, n, 1) : 0;
+    free(items);
+    return seq;
+}
+
+int hv_share_paste_status(uint64_t ticket) {
+    pthread_mutex_lock(&clip_mu);
+    int status = ticket && ticket == paste_seq ? paste_status : -1;
+    pthread_mutex_unlock(&clip_mu);
+    return status;
+}
+
+static void end_paste(void) {
+    if (!paste_seq) return;
+    paste_seq = 0;
+    free(device_clip);
+    device_clip = NULL, device_clip_len = 0;
+}
+
+void hv_share_end_paste(uint64_t ticket) {
+    pthread_mutex_lock(&clip_mu);
+    if (ticket == paste_seq) end_paste();
+    pthread_mutex_unlock(&clip_mu);
 }
 
 void *hv_share_take_clipboard_items(size_t *n) {
@@ -163,6 +228,15 @@ long hv_share_helper_seen(char *version, size_t n) {
     if (version && n) snprintf(version, n, "%s", helper_seen_version);
     pthread_mutex_unlock(&clip_mu);
     return ago;
+}
+
+int hv_share_guest_memory(uint32_t *swap_mb) {
+    pthread_mutex_lock(&clip_mu);
+    int valid = memory_sample_ns && clock_gettime_nsec_np(CLOCK_MONOTONIC) - memory_sample_ns < 40ull * 1000000000;
+    *swap_mb = valid ? guest_swap_mb : 0;
+    int pressure = valid ? (int)guest_pressure : 0;
+    pthread_mutex_unlock(&clip_mu);
+    return pressure;
 }
 
 /* The status without "busy" and "cpus" (Sharing.swift writes sorted keys, plain values): they change every few seconds
@@ -250,6 +324,7 @@ void hv_share_set_helper(const char *path, const char *version) {
 
 typedef struct Conn {
     int fd;
+    unsigned long session;
     char buf[64 * 1024]; /* read ahead */
     size_t at, have;
 } Conn;
@@ -898,14 +973,15 @@ static void heard_from(const Request *r) {
     }
 }
 
-/* Waits (clip_mu held) until *seq is past since, at most 25 s. */
-static void wait_past(const unsigned long *seq, unsigned long since) {
+/* Wait with clip_mu held for a change, at most 25 s. A first poll (or a restored helper
+   ahead of us) needs the current cursor immediately, without skipping the next 25 s of copies. */
+static void wait_for_change(const Conn *c, const unsigned long *seq, unsigned long since) {
     struct timespec until;
     struct timeval now;
     gettimeofday(&now, NULL);
     until.tv_sec = now.tv_sec + 25;
     until.tv_nsec = now.tv_usec * 1000;
-    while (*seq <= since && pthread_cond_timedwait(&clip_cond, &clip_mu, &until) != ETIMEDOUT) {}
+    while (c->session == share_session && *seq == since && pthread_cond_timedwait(&clip_cond, &clip_mu, &until) == 0) {}
 }
 
 static unsigned long since_of(const Request *r) {
@@ -919,14 +995,29 @@ static int clipboard_get(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
     unsigned long since = since_of(r);
     int items = strstr(r->query, "items=1") != NULL;
+    const char *ack = items && r->helper[0] ? strstr(r->query, "&applied=") : NULL;
     pthread_mutex_lock(&clip_mu);
+    if (c->session != share_session) {
+        pthread_mutex_unlock(&clip_mu);
+        return -1;
+    }
     heard_from(r);
-    wait_past(&device_seq, since);
+    if (ack && paste_seq && since == paste_seq && paste_status == 0) {
+        char *end;
+        unsigned long applied = strtoul(ack + 9, &end, 10);
+        if (end != ack + 9 && !*end) paste_status = applied == paste_seq ? 1 : -1;
+    }
+    wait_for_change(c, &device_seq, since);
+    if (c->session != share_session) {
+        pthread_mutex_unlock(&clip_mu);
+        return -1;
+    }
     heard_from(r);
     unsigned long seq = device_seq;
     char *body = NULL;
     size_t len = 0;
-    if (seq > since && device_clip) {
+    // Even a freshly started helper can receive a pending, explicitly requested paste.
+    if ((seq > since || (ack && paste_seq && !paste_status && seq != since)) && device_clip) {
         const char *data;
         if (items) {
             body = malloc(device_clip_len);
@@ -961,6 +1052,12 @@ static int clipboard_put(Conn *c, Request *r) {
         free(body);
     }
     pthread_mutex_lock(&clip_mu);
+    if (c->session != share_session) {
+        pthread_mutex_unlock(&clip_mu);
+        free(items);
+        return -1;
+    }
+    end_paste();
     free(guest_clip);
     guest_clip = items, guest_clip_len = n;
     heard_from(r);
@@ -973,11 +1070,28 @@ static int status_get(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
     unsigned long since = since_of(r);
     pthread_mutex_lock(&clip_mu);
+    if (c->session != share_session) {
+        pthread_mutex_unlock(&clip_mu);
+        return -1;
+    }
     heard_from(r);
-    wait_past(&status_seq, since);
+    const char *mem = r->helper[0] ? strstr(r->query, "&memory=") : NULL;
+    unsigned pressure, used;
+    char extra;
+    if (mem && sscanf(mem + 8, "%u,%u%c", &pressure, &used, &extra) == 2 &&
+        (pressure == 1 || pressure == 2 || pressure == 4) && used < 1048576) {
+        guest_pressure = pressure;
+        guest_swap_mb = used;
+        memory_sample_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    }
+    wait_for_change(c, &status_seq, since);
+    if (c->session != share_session) {
+        pthread_mutex_unlock(&clip_mu);
+        return -1;
+    }
     heard_from(r);
     unsigned long seq = status_seq;
-    char *json = seq > since && status_json ? strdup(status_json) : NULL;
+    char *json = seq != since && status_json ? strdup(status_json) : NULL;
     pthread_mutex_unlock(&clip_mu);
     char headers[96];
     snprintf(headers, sizeof headers, "X-Henge-Seq: %lu\r\nContent-Type: application/json\r\n", seq);
@@ -992,6 +1106,10 @@ static int request_post(Conn *c, Request *r, unsigned what) {
     if (!what) return respond_empty(c, r, 400, "Bad Request");
     static const unsigned pairs[][2] = {{HV_SHARE_SHOW_CONTROLS, HV_SHARE_HIDE_CONTROLS}, {HV_SHARE_AUTOHIDE_ON, HV_SHARE_AUTOHIDE_OFF}};
     pthread_mutex_lock(&clip_mu);
+    if (c->session != share_session) {
+        pthread_mutex_unlock(&clip_mu);
+        return -1;
+    }
     for (int k = 0; k < 2; k++) {
         if (what & pairs[k][0]) requests &= ~pairs[k][1];
         if (what & pairs[k][1]) requests &= ~pairs[k][0];
@@ -1013,7 +1131,7 @@ static int sleep_post(Conn *c, Request *r) {
                : !strcmp(result, "display") ? HV_SLEEP_DISPLAY : !strcmp(result, "unknown") ? HV_SLEEP_UNKNOWN : 0;
     if (!answer) return respond_empty(c, r, 400, "Bad Request");
     pthread_mutex_lock(&clip_mu);
-    int valid = clock_gettime_nsec_np(CLOCK_MONOTONIC) < sleep_deadline &&
+    int valid = c->session == share_session && clock_gettime_nsec_np(CLOCK_MONOTONIC) < sleep_deadline &&
                 atomic_compare_exchange_strong(&sleep_ticket, &ticket, 0);
     if (valid) sleep_answer = answer;
     int sleep = valid && sleep_allowed && answer == HV_SLEEP_CLEAR;
@@ -1215,7 +1333,14 @@ static void *listener(void *arg) {
         int on = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
         Conn *c = calloc(1, sizeof *c);
+        if (!c) {
+            close(fd);
+            continue;
+        }
         c->fd = fd;
+        pthread_mutex_lock(&clip_mu);
+        c->session = share_session;
+        pthread_mutex_unlock(&clip_mu);
         pthread_t t;
         pthread_attr_t a;
         pthread_attr_init(&a);

@@ -147,10 +147,14 @@ int hv_disk_discard(HvDisk *d, uint64_t off, uint64_t len) {
 /* HV_FLUSH: 0 fsync; 1 nothing here, what was written is safe in the host's cache as long as the
    host runs; 2 fcntl(F_BARRIERFSYNC). */
 int hv_disk_flush(HvDisk *d) {
-    if (d->readonly) return 0;
-    switch (hv_knob[HV_K_FLUSH]) {
-    case 1: return 0;
-    case 2: return fcntl(d->fd, F_BARRIERFSYNC) == -1 ? -1 : 0;
-    default: return fsync(d->fd);
+    if (d->readonly || hv_knob[HV_K_FLUSH] == 1) return 0;
+    int rc;
+    if (hv_knob[HV_K_FLUSH] == 2) {
+        do rc = fcntl(d->fd, F_BARRIERFSYNC); while (rc < 0 && errno == EINTR);
+        if (rc >= 0) return 0;
+        if (errno != EINVAL && errno != ENOTSUP) return -1;
+        /* A volume without barriers can still honor a full flush. */
     }
+    do rc = fsync(d->fd); while (rc < 0 && errno == EINTR);
+    return rc;
 }

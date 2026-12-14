@@ -12,6 +12,16 @@ struct HardwareScrollPicker: View {
     }
 }
 
+struct BatteryBoostControl: View {
+    @AppStorage(EngineTuning.boostKey) private var shorter = false
+
+    var body: some View {
+        Toggle("Shorter boosts on battery", isOn: $shorter)
+        Text("Let the CPU slow down sooner after typing or scrolling. This takes effect immediately on battery. Turn it off if input feels less responsive.")
+            .font(.footnote).foregroundStyle(.secondary)
+    }
+}
+
 struct SettingsView: View {
     private enum Page: Hashable { case keyboard }
 
@@ -36,6 +46,7 @@ struct SettingsView: View {
     @AppStorage("henge.guestSleep") private var guestSleep = true
     @AppStorage(GuestSleep.batteryKey) private var batteryMinutes = GuestSleep.defaultMinutes
     @AppStorage(GuestSleep.pluggedKey) private var pluggedMinutes = 0
+    @AppStorage(GuestSleep.lockKey) private var displayLock = Device.isPad ? GuestSleep.DisplayLock.battery : .never
 
     /// The second footer paragraph: how you click, given the selected input mode.
     private var inputDescription: String {
@@ -138,6 +149,7 @@ struct SettingsView: View {
                     .listRowBackground(Desk.card)
                 }
                 Section("Performance") {
+                    if Device.isPad { BatteryBoostControl() }
                     Picker("Mac refresh rate", selection: $refreshRate) {
                         Text("30 Hz").tag(30)
                         Text("60 Hz").tag(60)
@@ -170,11 +182,20 @@ struct SettingsView: View {
                 .listRowBackground(Desk.card)
                 Section("Instant Resume") {
                     Toggle("Resume where you left off", isOn: $instantResume)
-                    Text("When you leave Henge, the running Mac is saved to storage, and opening it again picks up where it was in a few seconds, even after iOS closes Henge. The save is about the size of the Mac's memory in use, compressed. The Mac pauses while Henge is in the background, so its sound stops. Experimental.")
+                    Text(instantResume
+                         ? "When you switch apps, Henge pauses the Mac and saves it to storage. A quick return cancels an unfinished save and resumes from memory. For important work, use Pause and wait for it to finish."
+                         : "Switching apps pauses the Mac in memory and stops its sound. If the system closes Henge, unsaved work can be lost. Use Pause before leaving for longer.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)
                 Section("Sleep") {
+                    Picker("Lock with Mac Display", selection: $displayLock) {
+                        Text("Never").tag(GuestSleep.DisplayLock.never)
+                        Text("On Battery").tag(GuestSleep.DisplayLock.battery)
+                        Text("Always").tag(GuestSleep.DisplayLock.always)
+                    }
+                    Text("When macOS turns off its display, let this \(Device.name) dim and lock on its usual schedule. Henge checks for active work first and saves the Mac if the device locks. Tap or press a key to wake the display.")
+                        .font(.footnote).foregroundStyle(.secondary)
                     Toggle("Let the Mac sleep on battery", isOn: $guestSleep)
                     if guestSleep {
                         Picker("On Battery", selection: $batteryMinutes) {

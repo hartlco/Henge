@@ -60,7 +60,8 @@ void hv_virtio_init(HvVirtio *v, HvMachine *m, int device_id, uint32_t class_cod
 
 /* 1 and an element if the driver made one available, 0 if not, -1 if the ring is broken. */
 int hv_virtq_pop(HvVirtio *v, int q, HvVirtqElem *e);
-void hv_virtq_push(HvVirtio *v, int q, const HvVirtqElem *e, uint32_t written);
+/* 1 if the used ring was published to the guest. */
+int hv_virtq_push(HvVirtio *v, int q, const HvVirtqElem *e, uint32_t written);
 void hv_virtio_interrupt(HvVirtio *v);
 /* Offer MSI-X with n vectors (at most HV_VIRTIO_MSIX_MAX), after hv_virtio_init. A driver that turns it on gets its
    interrupts as writes of each vector's data to its address (the GIC's MSI frame on vmapple); one that does not

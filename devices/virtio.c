@@ -309,7 +309,7 @@ int hv_virtq_pop(HvVirtio *v, int qi, HvVirtqElem *e) {
     return -1;
 }
 
-void hv_virtq_push(HvVirtio *v, int qi, const HvVirtqElem *e, uint32_t written) {
+int hv_virtq_push(HvVirtio *v, int qi, const HvVirtqElem *e, uint32_t written) {
     HvVirtq *q = &v->q[qi];
     if (e->head >= q->size || !q->out[e->head]) {
         /* Not something the driver gave us (or given back already): pushing it
@@ -318,11 +318,11 @@ void hv_virtq_push(HvVirtio *v, int qi, const HvVirtqElem *e, uint32_t written) 
         if (said++ < 10)
             fprintf(stderr, "virtio %04x q%d: completion of head %u that is not outstanding (dropped)\n",
                     v->pci.config[2] | v->pci.config[3] << 8, qi, e->head);
-        return;
+        return 0;
     }
     q->out[e->head] = 0;
     uint8_t *used = hv_phys_ptr(v->m, q->used, 4 + 8u * q->size);
-    if (!used) return;
+    if (!used) return 0;
     uint16_t idx;
     memcpy(&idx, used + 2, 2);
     uint32_t id = e->head;
@@ -331,6 +331,7 @@ void hv_virtq_push(HvVirtio *v, int qi, const HvVirtqElem *e, uint32_t written) 
     __atomic_thread_fence(__ATOMIC_RELEASE);
     idx++;
     memcpy(used + 2, &idx, 2);
+    return 1;
 }
 
 static uint32_t copy(HvVirtio *v, const HvVirtqElem *e, int writable, uint32_t off, uint8_t *buf, uint32_t len) {

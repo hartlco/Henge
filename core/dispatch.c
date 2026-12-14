@@ -990,14 +990,21 @@ void hv_debug_el0_in_kernel(HvCpu *cpu, const char *what) {
    if nothing happened. */
 static int wait_for_interrupt(HvCpu *cpu) {
     HvMachine *m = cpu->m;
-    uint64_t deadline = m->tick ? m->tick(m, cpu) : 0;
+    uint64_t deadline = cpu->timer_due = m->tick ? m->tick(m, cpu) : 0;
     HvPerCpu *p = cpu->pc_state;
     if (p->irq_line || p->fiq_line) return 0;
     if (!m->tick) return -1; /* nothing could ever wake us */
-    uint64_t now = mach_absolute_time();
-    uint64_t wait_ticks = deadline && deadline > now ? deadline - now : 240000; /* the counter runs at 24 MHz */
-    if (wait_ticks > 240000) wait_ticks = 240000;
     uint64_t t0 = mach_absolute_time();
+    /* CPU 0 polls the devices after sampling its timer. If that work
+       took us past the deadline, refresh the line immediately. Only a
+       missing deadline can use the full polling interval by default. */
+    if (deadline && t0 >= deadline) {
+        cpu->timer_due = m->tick(m, cpu);
+        return 0;
+    }
+    /* Parking, spinning, and waiting for the wake mutex all consume the
+       same budget. Convert to a relative timeout only at the actual wait. */
+    if (!deadline || deadline - t0 > 240000) deadline = t0 + 240000; /* 10 ms at 24 MHz */
     /* Sleep until the next timer event or until a device thread has work for us. */
     hv_big_unlock(m); /* let the other CPUs run while this one sleeps */
     park(cpu);
@@ -1005,9 +1012,10 @@ static int wait_for_interrupt(HvCpu *cpu) {
        (a pipe, a Mach message: macOS is made of these), and waking a sleeping host
        thread takes far longer than that: watch for it a little first. HV_WFI_SPIN: microseconds. */
     int spin_us = hv_knob[HV_K_WFI_SPIN];
-    if (spin_us) {
+    if (spin_us > 0) {
         int sleep_ok = host_wfe_wakes();
-        uint64_t until = mach_absolute_time() + (uint64_t)spin_us * 24;
+        uint64_t until = t0 + (uint64_t)spin_us * 24;
+        if (until > deadline) until = deadline;
         for (;;) {
             uint32_t v;
             __asm__ volatile("ldaxr %w0, [%1]" : "=r"(v) : "r"(&p->wake_pending) : "memory"); /* a store to it wakes the WFE */
@@ -1019,14 +1027,18 @@ static int wait_for_interrupt(HvCpu *cpu) {
     }
     if (hv_wfi_on_address()) {
         __atomic_store_n(&p->sleeping, HV_SLEEP_ADDRESS, __ATOMIC_SEQ_CST); /* before looking at wake_pending: see hv_cpu_wake */
-        if (!__atomic_load_n(&p->wake_pending, __ATOMIC_SEQ_CST)) hv_wfi_sleep_on_address(p, wait_ticks);
+        if (!__atomic_load_n(&p->wake_pending, __ATOMIC_SEQ_CST)) {
+            uint64_t now = mach_absolute_time();
+            if (now < deadline) hv_wfi_sleep_on_address(p, deadline - now);
+        }
         __atomic_store_n(&p->sleeping, HV_SLEEP_NONE, __ATOMIC_SEQ_CST);
         __atomic_store_n(&p->wake_pending, 0, __ATOMIC_SEQ_CST);
     } else {
         pthread_mutex_lock(&p->wake_mu);
         __atomic_store_n(&p->sleeping, HV_SLEEP_CONDVAR, __ATOMIC_SEQ_CST); /* before looking at wake_pending: see hv_cpu_wake */
-        if (!__atomic_load_n(&p->wake_pending, __ATOMIC_SEQ_CST)) {
-            struct timespec ts = {(time_t)(wait_ticks / 24000000), (long)(wait_ticks % 24000000) * 1000 / 24};
+        uint64_t now = mach_absolute_time();
+        if (!__atomic_load_n(&p->wake_pending, __ATOMIC_SEQ_CST) && now < deadline) {
+            struct timespec ts = {0, (long)(deadline - now) * 1000 / 24};
             pthread_cond_timedwait_relative_np(&p->wake_cv, &p->wake_mu, &ts);
         }
         __atomic_store_n(&p->sleeping, HV_SLEEP_NONE, __ATOMIC_SEQ_CST);
@@ -1038,7 +1050,7 @@ static int wait_for_interrupt(HvCpu *cpu) {
     hv_big_lock(m);
     hv_cpu_stats(cpu)->wfi++;
     hv_cpu_stats(cpu)->wfi_ticks += mach_absolute_time() - t0;
-    m->tick(m, cpu);
+    cpu->timer_due = m->tick(m, cpu);
     return 0;
 }
 

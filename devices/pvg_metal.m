@@ -218,6 +218,8 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     BOOL drawable_retry_pending;
     double drawable_retry_cooldown; /* fresh work coalesces one wake at its expiry */
     uint64_t screen_requests; /* fresh frames/cursor changes, not automatic retries */
+    uint64_t latest_swap_ns;  /* worker's last guest swap, 0 outside a scroll trace */
+    uint64_t screen_swap_ns;  /* follows screen_tex under screen_lock */
     double drawable_retry_deadline; /* at most two seconds of retrying an unavailable target */
     uint32_t screen_w, screen_h;
     id<MTLBuffer> test_readback; /* HV_PVG_GPU_TEST: the drawable's pixels for screenshots */
@@ -380,19 +382,20 @@ static id<MTLBuffer> buffer_over_mapping(HvReplay *r, HvObject *o) {
 }
 
 /* The guest's table for this range against what is mapped: a change means a new mapping. */
-static void refresh_pages(HvReplay *r, uint32_t task, HvObject *o) {
-    if (!o->mapped) return;
+static BOOL refresh_pages(HvReplay *r, uint32_t task, HvObject *o) {
+    if (!o->mapped) return YES;
     uint64_t n = (o->length + 0x3fff) >> 14;
-    if (hv_pvg_lite_task_pages_match(r->lite, task, o->vpage, n, o->pages)) return;
+    if (hv_pvg_lite_task_pages_match(r->lite, task, o->vpage, n, o->pages)) return YES;
     uint8_t *old = o->mapped;
     BOOL old_in_buffer = o->mapping_in_buffer;
-    if (!map_pages(r, task, o)) return;
+    if (!map_pages(r, task, o)) return NO;
     if (!old_in_buffer) vm_deallocate(mach_task_self(), (vm_address_t)old, n << 14);
     o->mapping_in_buffer = NO;
     o->generation++;
     o->guest_copy = nil;
     if (o->plain_buffer) o->object = buffer_over_mapping(r, o);
     r->remaps++;
+    return YES;
 }
 
 static void set_framebuffer_only(MTLTextureDescriptor *t, BOOL on) {
@@ -1102,6 +1105,7 @@ static unsigned long long archive_cap(void) {
         if ((uint64_t)(rec - d) + 12 > size) { [self complain:@"depth and stencil texture entry too small"]; return; }
     } else {
         o->tex_layout = malloc(table);
+        if (!o->tex_layout) { [self complain:@"out of memory for the texture layout"]; return; }
         memcpy(o->tex_layout, layout + 0x18, table);
         o->guest_backed = YES;
     }
@@ -1678,7 +1682,7 @@ static const uint32_t *surface_page_table(HvPvgLite *lite, uint32_t list, uint64
 static id<MTLBuffer> guest_copy(HvReplay *r, uint32_t task, HvObject *o) {
     if (!o->vpage || !o->length) return nil;
     if (!o->mapped && !map_pages(r, task, o)) return nil;
-    refresh_pages(r, task, o);
+    if (!refresh_pages(r, task, o)) return nil; /* the old pages may now belong to another object */
     if (!o->guest_copy) o->guest_copy = buffer_over_mapping(r, o);
     return o->guest_copy;
 }
@@ -1691,20 +1695,24 @@ static BOOL has_guest_pages(HvObject *o) {
 }
 
 /* Between guest memory and the GPU's own copy, in the layout the guest was told. */
-- (void)page:(HvObject *)o toGuest:(BOOL)down task:(uint32_t)task blit:(id<MTLBlitCommandEncoder> *)blit commandBuffer:(id<MTLCommandBuffer>)cb {
+- (BOOL)page:(HvObject *)o toGuest:(BOOL)down task:(uint32_t)task blit:(id<MTLBlitCommandEncoder> *)blit commandBuffer:(id<MTLCommandBuffer>)cb {
+    if (!o->vpage || !o->length) return YES; /* no guest backing */
     id<MTLBuffer> copy = guest_copy(self, task, o);
-    if (!copy || !has_guest_pages(o)) return;
+    if (!copy) return NO;
+    if (!has_guest_pages(o)) return YES;
     if (o->heap_whole) {
         if (!*blit) *blit = [cb blitCommandEncoder];
+        if (!*blit) return NO;
         NSUInteger bytes = MIN(copy.length, o->heap_whole.length);
         if (down) [*blit copyFromBuffer:o->heap_whole sourceOffset:0 toBuffer:copy destinationOffset:0 size:bytes];
         else [*blit copyFromBuffer:copy sourceOffset:0 toBuffer:o->heap_whole destinationOffset:0 size:bytes];
-        return;
+        return YES;
     }
     id<MTLTexture> tex = o->object;
-    if (!tex || !o->tex_layout || tex.sampleCount > 1 || tex.isFramebufferOnly) return;
+    if (!tex || !o->tex_layout || tex.sampleCount > 1 || tex.isFramebufferOnly) return YES;
     NSUInteger faces = tex.textureType == MTLTextureTypeCube || tex.textureType == MTLTextureTypeCubeArray ? 6 : 1;
     if (!*blit) *blit = [cb blitCommandEncoder];
+    if (!*blit) return NO;
     for (uint32_t s = 0; s < o->tex_slices * faces; s++)
         for (uint32_t m = 0; m < o->tex_mips; m++) {
             const uint8_t *mip = o->tex_layout + m * 36;
@@ -1722,6 +1730,7 @@ static BOOL has_guest_pages(HvObject *o) {
                 [*blit copyFromBuffer:copy sourceOffset:from sourceBytesPerRow:row sourceBytesPerImage:image
                            sourceSize:MTLSizeMake(w, h, d) toTexture:tex destinationSlice:s destinationLevel:m destinationOrigin:MTLOriginMake(0, 0, 0)];
         }
+    return YES;
 }
 
 /* The guest asks to see what the GPU made: {task, count, refs}. */
@@ -3028,6 +3037,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
     os_unfair_lock_lock(&screen_lock);
     BOOL resized = !screen_tex || surface->surface_w != screen_w || surface->surface_h != screen_h;
     screen_tex = surface->scanout, screen_half = half, screen_w = surface->surface_w, screen_h = surface->surface_h;
+    screen_swap_ns = latest_swap_ns;
     screen_dirty = YES;
     hv_scroll_trace_add(HV_ST_SWAPS, 1);
     [self queueCursorLocked:resized];
@@ -3115,6 +3125,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         /* Something newer came during the wait? Then that is the frame to show. */
         os_unfair_lock_lock(&screen_lock);
         tex = screen_tex, half = screen_half, ctex = cursor_tex, shown = cursor_shown;
+        uint64_t swap_ns = screen_swap_ns;
         cw0 = cursor_w, ch0 = cursor_h, hx = cursor_hot_x, hy = cursor_hot_y;
         BOOL same_target = layer_generation == generation && layer == target;
         BOOL same_size = screen_w == W && screen_h == H;
@@ -3193,7 +3204,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         os_unfair_lock_lock(&screen_lock);
         if (layer_generation == generation && layer == target) {
             uint64_t capture = hv_scroll_trace_active();
-            int slot = hv_scroll_trace_commit(capture, waited);
+            int slot = hv_scroll_trace_commit(capture, waited, swap_ns);
             if (slot >= 0) {
                 [drawable addPresentedHandler:^(id<MTLDrawable> done) {
                     if (done.presentedTime > 0) hv_scroll_trace_shown(capture, slot, (uint64_t)(done.presentedTime * 1e9));
@@ -3386,6 +3397,8 @@ void hv_pvg_metal_destroy(HvPvgMetal *m) {
 
 void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *cmd, uint32_t len) {
     HvReplay *r = (__bridge HvReplay *)m;
+    uint64_t swap_ns = len >= 28 && (cmd[0] & 0xffff) == 8 && len >= 28 + (cmd[0] >> 16) * 8
+        ? hv_scroll_trace_scanout() : 0;
     dispatch_async(r->worker, ^{
         @autoreleasepool {
             uint32_t op = cmd[0] & 0xffff, skip = (cmd[0] >> 16) * 8; /* the barriers come first */
@@ -3431,6 +3444,7 @@ void hv_pvg_metal_submit(HvPvgMetal *m, HvPvgLite *lite, uint32_t ch, uint32_t *
                         uint64_t shown = (uint64_t)args[3] << 32 | args[2];
                         if (r->tracing) fprintf(stderr, "trace: swap to %llu\n", shown);
                         cp_note_swap(r, shown, args, n);
+                        r->latest_swap_ns = swap_ns;
                         [r present:shown];
                     }
                     if (op == 4) [r cursorGlyph:args length:n];
@@ -3599,15 +3613,16 @@ int hv_pvg_metal_frame(HvPvgMetal *m, const uint8_t **pixels, uint32_t *w, uint3
 }
 
 @interface HvReplay (Resume)
-- (void)page:(HvObject *)o toGuest:(BOOL)down task:(uint32_t)task blit:(id<MTLBlitCommandEncoder> *)blit commandBuffer:(id<MTLCommandBuffer>)cb;
+- (BOOL)page:(HvObject *)o toGuest:(BOOL)down task:(uint32_t)task blit:(id<MTLBlitCommandEncoder> *)blit commandBuffer:(id<MTLCommandBuffer>)cb;
 @end
 
 /* Instant resume: the CPUs are stopped. Finish what the guest handed over, then copy what only the GPU holds (it drew
    into private memory and the guest has not asked for it back) into guest memory, where a replay made after a restore
    reads it from. A texture in a heap goes with its heap's bytes, as the heap is what is made again from guest memory. */
-void hv_pvg_metal_quiesce(HvPvgMetal *m) {
-    if (!m) return;
+int hv_pvg_metal_quiesce(HvPvgMetal *m) {
+    if (!m) return 0;
     HvReplay *r = (__bridge HvReplay *)m;
+    __block int result = 0;
     @autoreleasepool {
         dispatch_sync(r->worker, ^{});
         dispatch_group_wait(r->completions, DISPATCH_TIME_FOREVER);
@@ -3615,7 +3630,7 @@ void hv_pvg_metal_quiesce(HvPvgMetal *m) {
             [r saveArchive:YES]; /* a suspended app may not come back */
             id<MTLCommandBuffer> cb = nil;
             id<MTLBlitCommandEncoder> blit = nil;
-            unsigned copied = 0;
+            NSMutableArray<HvObject *> *pending = [NSMutableArray array];
             for (NSNumber *task in r->tasks) {
                 NSMutableDictionary<NSNumber *, HvObject *> *objs = r->tasks[task];
                 for (NSNumber *ref in objs) {
@@ -3623,20 +3638,31 @@ void hv_pvg_metal_quiesce(HvPvgMetal *m) {
                     if (!o->guest_backed || !o->host_valid || !o->guest_stale) continue;
                     if (o->parent && o->parent->heap_whole) continue;
                     if (!cb) cb = [r->queue commandBuffer];
-                    [r page:o toGuest:YES task:task.unsignedIntValue blit:&blit commandBuffer:cb];
-                    o->guest_stale = NO;
-                    copied++;
+                    if (!cb || ![r page:o toGuest:YES task:task.unsignedIntValue blit:&blit commandBuffer:cb]) {
+                        result = -1;
+                        continue;
+                    }
+                    [pending addObject:o];
                 }
             }
             [blit endEncoding];
             if (cb) {
                 [cb commit];
                 [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted) {
+                    fprintf(stderr, "hengevm: pvg-metal: pause writeback failed: %s\n", cb.error.description.UTF8String ?: "unknown");
+                    result = -1;
+                }
             }
-            fprintf(stderr, "hengevm: pvg-metal: quiesced, %u GPU-only objects copied to guest memory\n", copied);
+            /* Keep dirty flags for a retry if the GPU refused background access or a mapping failed. */
+            if (!result) {
+                for (HvObject *o in pending) o->guest_stale = NO;
+                fprintf(stderr, "hengevm: pvg-metal: quiesced, %lu GPU-only objects copied to guest memory\n", (unsigned long)pending.count);
+            }
         });
         dispatch_group_wait(r->completions, DISPATCH_TIME_FOREVER);
     }
+    return result;
 }
 
 typedef struct DisplayState {

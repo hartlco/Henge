@@ -12,6 +12,7 @@
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -214,14 +215,25 @@ static NSString *const QuietOfferedKey = @"QuietMacOffered";
 
 // ---- status ----
 
+// Include current guest memory figures on the existing status poll, without a new timer.
+static NSString *statusPath(unsigned long seq) {
+    NSString *path = [NSString stringWithFormat:@"/.henge/status?since=%lu", seq];
+    int pressure = 0;
+    struct xsw_usage swap = {0};
+    size_t ps = sizeof pressure, ss = sizeof swap;
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &pressure, &ps, NULL, 0) ||
+        sysctlbyname("vm.swapusage", &swap, &ss, NULL, 0) || ps != sizeof pressure || ss != sizeof swap) return path;
+    return [path stringByAppendingFormat:@"&memory=%d,%llu", pressure, (unsigned long long)(swap.xsu_used >> 20)];
+}
+
 - (void)followStatus {
     unsigned long seq = 0;
     NSString *shutDownDone = nil; /* the iPad's request, once acted on */
     NSNumber *checked = nil;
-    for (;;) {
+    for (;;) @autoreleasepool {
         int status = 0;
         unsigned long now = seq;
-        NSData *body = request(@"GET", [NSString stringWithFormat:@"/.henge/status?since=%lu", seq], nil, nil, &status, &now);
+        NSData *body = request(@"GET", statusPath(seq), nil, nil, &status, &now);
         if (!body) {
             sleep(5);
             continue;
@@ -831,22 +843,27 @@ static NSMenuItem *info(NSString *title) {
 
 // The device's clipboard, as it changes. The server holds each request until there is something new.
 - (void)followDeviceClipboard {
-    unsigned long seq = 0;
-    for (BOOL first = YES;; first = NO) {
+    unsigned long seq = ULONG_MAX >> 1, applied = 0;
+    for (;;) @autoreleasepool {
         int status = 0;
         unsigned long now = seq;
-        NSData *body = request(@"GET", [NSString stringWithFormat:@"/.henge/clipboard?items=1&since=%lu", first ? ULONG_MAX >> 1 : seq],
+        NSData *body = request(@"GET", [NSString stringWithFormat:@"/.henge/clipboard?items=1&since=%lu&applied=%lu", seq, applied],
                                nil, nil, &status, &now);
-        if (!body) {
+        if (!body || (status != 200 && status != 204)) {
             sleep(5);
             continue;
         }
-        BOOL news = !first && status == 200 && now != seq;
-        seq = now; // what the device had before this helper started isn't news
-        if (!news || ![NSUserDefaults.standardUserDefaults boolForKey:SyncKey]) continue;
+        if (now == seq) continue;
+        seq = now;
+        applied = 0;
+        if (status != 200 || ![NSUserDefaults.standardUserDefaults boolForKey:SyncKey]) continue;
         NSDictionary<NSString *, NSData *> *items = parseItems(body);
         if (!items.count) continue;
-        dispatch_async(dispatch_get_main_queue(), ^{
+        // The next poll confirms the actual write, including a refusal when sync is off.
+        // A scheduled main-queue block alone is too early to send Command-V.
+        __block BOOL wrote = NO;
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            if (![NSUserDefaults.standardUserDefaults boolForKey:SyncKey]) return;
             NSPasteboardItem *item = [NSPasteboardItem new];
             NSString *text = items[@"text"] ? [[NSString alloc] initWithData:items[@"text"] encoding:NSUTF8StringEncoding] : nil;
             NSString *url = items[@"url"] ? [[NSString alloc] initWithData:items[@"url"] encoding:NSUTF8StringEncoding] : nil;
@@ -858,11 +875,13 @@ static NSMenuItem *info(NSString *title) {
                 if (!text) [item setString:url forType:NSPasteboardTypeString];
             }
             NSPasteboard *board = NSPasteboard.generalPasteboard;
+            if (!item.types.count) return;
             [board clearContents];
-            [board writeObjects:@[ item ]];
+            wrote = [board writeObjects:@[ item ]];
             self.lastChange = board.changeCount;
-            self.syncedAt = [NSDate date];
+            if (wrote) self.syncedAt = [NSDate date];
         });
+        if (wrote) applied = now;
     }
 }
 

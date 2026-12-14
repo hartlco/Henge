@@ -8,6 +8,7 @@ enum EngineTuning {
     static let superblocksKey = "henge.perf.superblocks"
     static let wfiSpinKey = "henge.perf.wfiSpin"
     static let fastFlushKey = "henge.perf.fastFlush"
+    static let boostKey = "henge.perf.shorterBoosts"
     static let groupsKey = "henge.perf.groups"
     static let sipKey = "henge.perf.sip"
 

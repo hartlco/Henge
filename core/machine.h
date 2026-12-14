@@ -263,12 +263,15 @@ int hv_guest_qos(uint32_t effective_policy, int base_pri);
    the CPUs lightly loaded, their threads ask for a class the host keeps on its efficiency cores; input, or more load
    than those cores carry, brings them back. */
 enum { HV_QOS_FAST, HV_QOS_SLOW, HV_QOS_POINTER };
+enum { HV_BOOST_DEFAULT = 0, HV_BOOST_TYPING = 1, HV_BOOST_SCROLL = 2 };
 typedef struct HvQos {
     int on;                      /* 0: the CPUs keep the fast class */
     int slow;                    /* qos_class_t when slow (fast: hv_qos_base) */
     uint64_t hold, period, settle; /* ticks: input keeps them fast this long; evaluation period; how long below down */
     double up, down;             /* busy CPU threads (smoothed) above which they go fast without input, below which back */
-    uint64_t input_at;           /* the last user input (hv_qos_input) */
+    uint64_t input_until;        /* latest expiration across overlapping input */
+    uint64_t scroll_until;       /* absolute limit for frame extensions after a scroll */
+    int adaptive;                /* which inputs can use a shorter hold, HV_BOOST_* */
     uint64_t grace, grace_until; /* fast for the start, whatever the load */
     uint64_t grace_restored;     /* the start after a restore from a file (HV_EFFICIENCY_RESTORE_GRACE_S): ticks */
     int restored;                /* hv_qos_restored: this machine started from a saved file */
@@ -613,7 +616,12 @@ void hv_cpu_wake(HvCpu *cpu);
    input (any thread), and each CPU thread's own look at whether to change class (it may only change its own). */
 extern int hv_qos_base;
 uint64_t mach_absolute_time(void);
-void hv_qos_input(HvMachine *m);
+void hv_qos_boost(HvQos *q, int kind, uint64_t now);
+static inline void hv_qos_input_for(HvMachine *m, int kind) {
+    if (m->qos.on) hv_qos_boost(&m->qos, kind, mach_absolute_time());
+}
+static inline void hv_qos_input(HvMachine *m) { hv_qos_input_for(m, HV_BOOST_DEFAULT); }
+void hv_qos_scroll_frame(HvQos *q, uint64_t now);
 void hv_qos_pointer(HvMachine *m); /* a pointer move: hv_qos_input unless HV_EFFICIENCY_POINTER */
 void hv_qos_restored(HvMachine *m); /* before the CPUs start: the machine was restored from a file (its own start) */
 void hv_qos_follow(HvCpu *cpu, uint64_t now);

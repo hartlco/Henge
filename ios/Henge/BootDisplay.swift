@@ -56,27 +56,42 @@ struct BootDisplay: View {
                     stopped = true
                     image = nil
                     gpuLive = false
-                } else {
+                } else if state == 1 && henge_vm_sleeping() == 0 {
                     stopped = false
                     if !gpuLive && henge_vm_gpu_frames() > 0 {
                         gpuLive = true
                         image = nil
                     }
-                    if !gpuLive { image = Self.snapshot() ?? image }
+                    if !gpuLive {
+                        // Finding the progress bar can fault in guest memory.
+                        // Wait for this read before scheduling another one.
+                        let frame = await Task.detached(priority: .utility) { Self.snapshot() }.value
+                        guard !Task.isCancelled else { return }
+                        if let frame, henge_vm_generation() == generation, henge_vm_state() == 1,
+                           henge_vm_sleeping() == 0, henge_vm_gpu_frames() == 0 {
+                            image = frame
+                        }
+                    }
                 }
-                try? await Task.sleep(nanoseconds: gpuLive ? 250_000_000 : 100_000_000)
+                let slow = gpuLive || state == 2 || state == 4 || henge_vm_sleeping() != 0
+                try? await Task.sleep(for: .milliseconds(slow ? 1000 : 250))
             }
         }
     }
 
-    static func snapshot() -> CGImage? {
+    nonisolated static func snapshot() -> CGImage? {
         var px: UnsafePointer<UInt8>?
         var w: Int32 = 0, h: Int32 = 0, stride: Int32 = 0
         guard henge_vm_boot_display(&px, &w, &h, &stride) == 0, let px else { return nil }
-        defer { henge_vm_free_display(px) }
         let bytes = Int(stride) * Int(h)
-        let data = Data(bytes: px, count: bytes) // a copy: the guest keeps drawing
-        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        // The bridge already copied the frame out of guest RAM. Let Core
+        // Graphics keep that immutable allocation for the image's lifetime.
+        guard let provider = CGDataProvider(dataInfo: nil, data: px, size: bytes, releaseData: { _, data, _ in
+            henge_vm_free_display(data.assumingMemoryBound(to: UInt8.self))
+        }) else {
+            henge_vm_free_display(px)
+            return nil
+        }
         let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
         return CGImage(width: Int(w), height: Int(h), bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: Int(stride),
                        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: info, provider: provider, decode: nil,

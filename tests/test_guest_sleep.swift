@@ -55,6 +55,57 @@ struct GuestSleepTests {
         precondition(step(10900, power: .plugged, plugged: 15) == .askToSleep)
         precondition(step(10901, .clear) == .none && !policy.allowLock)
         precondition(step(10961, battery: 1) == .askToSleep)
+        testDisplaySleep()
         print("Guest sleep policy passed")
+    }
+
+    static func testDisplaySleep() {
+        precondition(GuestSleep.DisplayLock.battery.enabled(on: .battery))
+        precondition(!GuestSleep.DisplayLock.battery.enabled(on: .plugged))
+        precondition(!GuestSleep.DisplayLock.always.enabled(on: .unknown))
+        precondition(GuestSleep.DisplayLock.always.enabled(on: .plugged))
+        precondition(!GuestSleep.DisplayLock.never.enabled(on: .battery))
+        var policy = GuestSleep()
+        var input: UInt64 = 10
+        func step(_ at: TimeInterval, _ panel: GuestSleep.Display, _ answer: GuestSleep.Answer = .waiting,
+                  _ minutes: Int = 0) -> GuestSleep.Action {
+            policy.update(now: at, input: input, power: .battery, batteryMinutes: minutes,
+                          pluggedMinutes: 0, answer: answer, display: panel)
+        }
+        precondition(step(0, .on) == .none)
+        // A display-only check must never ask macOS to go to sleep.
+        precondition(step(10, .checkHelper) == .checkDisplay && !policy.allowLock)
+        precondition(step(12, .checkHelper, .system) == .none && !policy.allowLock)
+        precondition(step(26, .checkHelper) == .none)
+        precondition(step(27, .checkHelper) == .checkDisplay)
+        precondition(step(28, .checkHelper, .clear) == .none && policy.allowLock && policy.saveOnExit)
+        precondition(step(43, .checkHelper) == .checkDisplay && policy.allowLock)
+        precondition(step(44, .checkHelper, .display) == .none && !policy.allowLock)
+        precondition(step(59, .checkHelper) == .checkDisplay)
+        precondition(step(69, .checkHelper, .clear) == .none && !policy.allowLock)
+        precondition(step(84, .checkHelper) == .checkDisplay)
+        input += 1
+        precondition(step(85, .checkHelper, .clear) == .none && !policy.allowLock && !policy.checking)
+        precondition(step(86, .checkHelper) == .checkDisplay)
+        precondition(step(88, .on, .clear) == .none && !policy.allowLock && !policy.checking)
+        // Absent helper. Busy work, audio, input or a lit screen break the quiet period.
+        precondition(step(100, .quietWithoutHelper) == .none)
+        precondition(step(109, .quietWithoutHelper) == .none && !policy.allowLock)
+        precondition(step(110, .on) == .none && !policy.allowLock)
+        precondition(step(111, .quietWithoutHelper) == .none && !policy.allowLock)
+        precondition(step(121, .quietWithoutHelper) == .none && policy.allowLock && policy.saveOnExit)
+        precondition(policy.keepScreenAwake(asleep: true, recovery: .saving, lockDuringSleep: true))
+        precondition(policy.keepScreenAwake(asleep: true, recovery: .failed, lockDuringSleep: true))
+        precondition(!policy.keepScreenAwake(asleep: true, recovery: .saved, lockDuringSleep: true))
+        precondition(step(122, .on) == .none && !policy.allowLock && !policy.saveOnExit)
+        // Display sleep never overrides a timed guest sleep or reuses its reply.
+        precondition(step(140, .checkHelper, .waiting, 1) == .checkDisplay)
+        precondition(step(142, .checkHelper, .clear, 1) == .none && policy.displayCleared)
+        precondition(step(182, .checkHelper, .waiting, 1) == .askToSleep)
+        precondition(step(183, .checkHelper, .system, 1) == .none && !policy.allowLock)
+        precondition(step(198, .checkHelper, .waiting, 1) == .askToSleep)
+        precondition(step(199, .checkHelper, .clear, 1) == .none && policy.allowLock)
+        precondition(step(259, .checkHelper, .waiting, 1) == .checkBeforeSave)
+        precondition(step(260, .checkHelper, .clear, 1) == .save && !policy.allowLock)
     }
 }

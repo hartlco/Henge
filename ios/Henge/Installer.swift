@@ -110,6 +110,14 @@ final class Installer: NSObject, ObservableObject {
 
     func start(_ release: MacOSRelease, name: String, ramMB: Int, cpus: Int, keepImage: Bool) {
         guard !busy else { return }
+        guard !Machines.shared.listUnreadable else {
+            phase = .failed("Unlock the device and reopen Henge so it can read the list of Macs.")
+            return
+        }
+        guard Machines.shared.exporting == nil, Machines.shared.importing == nil else {
+            phase = .failed("Wait for the Mac transfer to finish before installing macOS.")
+            return
+        }
         phase = .checking
         machineName = name
         UIApplication.shared.isIdleTimerDisabled = true // the screen locking would suspend the download and the restore
@@ -125,11 +133,12 @@ final class Installer: NSObject, ObservableObject {
                 HengeLog.log("install", "boot ROM ready")
                 let ipsw = try await download(release)
                 phase = .preparing
-                var mac = try prepare(name: name, ramMB: ramMB, rom: rom)
-                mac.osName = release.name
+                let mac = try prepare(name: name, osName: release.name, ramMB: ramMB, rom: rom)
                 made = mac
                 phase = .installing
                 try await install(mac, ipsw: ipsw, cpus: cpus)
+                made = nil // Never discard a finished install on a catalog write failure.
+                try finish(mac)
                 if !keepImage { try? FileManager.default.removeItem(at: ipsw) }
                 HengeLog.log("install", "\(name): installed \(release.name)")
                 phase = .done("\(release.name) is installed on \(name). Quit Henge (swipe it away) and open it again, then tap Start.")
@@ -193,24 +202,27 @@ final class Installer: NSObject, ObservableObject {
 
     // MARK: The new machine
 
-    private func prepare(name: String, ramMB: Int, rom: URL) throws -> VirtualMac {
+    private func prepare(name: String, osName: String, ramMB: Int, rom: URL) throws -> VirtualMac {
         // A new machine identity, as VZMacMachineIdentifier makes one: a random ECID.
         let ecid = UInt64.random(in: 1 << 40 ..< 1 << 62)
         var mac = VirtualMac(name: name, ecid: ecid, seed: 0, ramMB: ramMB, diskBytes: 64 << 30)
+        mac.osName = osName
         (mac.screenWidth, mac.screenHeight) = Device.fittingScreen
         let fm = FileManager.default
-        try fm.createDirectory(at: mac.directory, withIntermediateDirectories: true)
+        try fm.createDirectory(at: Machines.root, withIntermediateDirectories: true)
+        try fm.createDirectory(at: mac.directory, withIntermediateDirectories: false)
+        var ready = false
+        defer { if !ready { try? fm.removeItem(at: mac.directory) } }
         Machines.excludeFromBackup(Machines.root)
-        try? fm.removeItem(at: mac.rom)
+        try osName.write(to: mac.directory.appendingPathComponent(Machines.installingMarker), atomically: true, encoding: .utf8)
         try fm.copyItem(at: rom, to: mac.rom)
         guard fm.createFile(atPath: mac.disk.path, contents: nil) else { throw message("Cannot create the disk.") }
         let h = try FileHandle(forWritingTo: mac.disk)
         try h.truncate(atOffset: UInt64(64) << 30) // sparse: blocks are only used as macOS writes them
         try h.close()
         guard henge_make_aux(mac.aux.path) == 0 else { throw message("Cannot create the auxiliary storage.") }
-        let info: [String: Any] = ["name": name, "ecid": ecid, "seed": 0, "ramMB": ramMB]
-        try JSONSerialization.data(withJSONObject: info).write(to: mac.directory.appendingPathComponent("machine.json"))
-        mac.diskBytes = 64 << 30
+        try JSONEncoder().encode(mac).write(to: mac.directory.appendingPathComponent("machine.json"))
+        ready = true
         HengeLog.log("install", "new machine \(name): ECID \(ecid), 64 GB disk")
         return mac
     }
@@ -247,13 +259,21 @@ final class Installer: NSObject, ObservableObject {
                 throw message("The machine stopped during the restore (\(String(cString: henge_vm_exit_reason()))).")
             }
         }
-        // In the list before anything else: stopping the restore system can take a while, and if Henge is
-        // stopped meanwhile (the phone locked) a finished Mac must not be left on the disk unlisted.
-        try? (mac.osName ?? "").write(to: mac.directory.appendingPathComponent(Machines.installedMarker), atomically: true, encoding: .utf8)
-        Machines.shared.add(mac)
+    }
+
+    private func finish(_ mac: VirtualMac) throws {
+        // Mark completion before stopping the restore system. This can take
+        // a while, and the OS can terminate Henge during that wait.
+        let pending = mac.directory.appendingPathComponent(Machines.installingMarker)
+        let installed = mac.directory.appendingPathComponent(Machines.installedMarker)
+        if rename(pending.path, installed.path) != 0 { try? FileManager.default.removeItem(at: pending) }
+        defer {
+            if henge_vm_state() == 1 { henge_vm_stop() }
+            try? FileManager.default.removeItem(at: mac.directory.appendingPathComponent("restore"))
+        }
+        do { try Machines.shared.add(mac) }
+        catch { throw message("macOS installed, but Henge couldn’t update its list. Free some space and reopen Henge. The Mac is still on this device.") }
         HengeLog.log("install", "\(mac.name): restore finished, added to the Macs")
-        if henge_vm_state() == 1 { henge_vm_stop() }
-        try? FileManager.default.removeItem(at: work)
     }
 
     static func stepName(_ step: Int) -> String {

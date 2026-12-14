@@ -67,6 +67,9 @@ void hv_virtio_fs_stop(HvVirtioFs *f);
 int hv_virtio_fs_start(HvVirtioFs *f);
 /* Stopped and every request handed back. */
 int hv_virtio_fs_idle(HvVirtioFs *f);
+/* 1 while the guest has this file open, 0 once closed, -1 if unavailable.
+   The caller keeps the machine alive for the duration of this call. */
+int hv_virtio_fs_file_open(HvVirtioFs *f, uint64_t dev, uint64_t ino);
 void hv_virtio_fs_destroy(HvVirtioFs *f);
 
 /* Saving the machine: the nodes and handles the guest holds, as bytes (buf NULL: the size needed). Loading puts them

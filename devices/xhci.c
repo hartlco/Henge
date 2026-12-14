@@ -1050,6 +1050,13 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
 
 /* ---- the keyboard's reports ---- */
 
+/* Each report describes the entire keyboard. When saturated, keep the
+   final state in the last slot so a key-up can never get stranded. */
+static void key_queue(HvXhci *x) {
+    uint32_t slot = x->rtail - x->rhead < HV_XHCI_REPORTS ? x->rtail++ : x->rtail - 1;
+    memcpy(x->reports[slot % HV_XHCI_REPORTS], x->state, sizeof x->state);
+}
+
 void hv_xhci_key(HvXhci *x, uint8_t usage, int down) {
     if (!x || !usage) return;
     pthread_mutex_lock(&x->mu);
@@ -1068,7 +1075,7 @@ void hv_xhci_key(HvXhci *x, uint8_t usage, int down) {
             s[7] = 0;
         }
     }
-    if (x->rtail - x->rhead < HV_XHCI_REPORTS) memcpy(x->reports[x->rtail++ % HV_XHCI_REPORTS], s, 8);
+    key_queue(x);
     pthread_mutex_unlock(&x->mu);
     hv_machine_wake(x->m);
 }
@@ -1152,9 +1159,8 @@ static int tp_build_report(HvXhci *x, uint8_t *out) {
    which is what sends scroll inertia flying on release. tp_now_ms is only the fallback
    for the physical button, which has no sample clock. */
 static uint32_t tp_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint32_t)((uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000);
+    /* UITouch timestamps use system uptime, excluding time the iPad slept. */
+    return (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000);
 }
 
 /* Queue the current state as a report, stamped with the touch sample's clock (ms);
@@ -1164,7 +1170,7 @@ static void tp_queue(HvXhci *x, uint32_t ts_ms, int scroll_move) {
     /* Strictly increasing: two frames with the same timestamp would give the guest a
        zero time delta (speed = distance / 0) and it can throw the frame away. */
     uint32_t now = ts_ms ? ts_ms : tp_now_ms();
-    x->tp_ts = now > x->tp_ts ? now : x->tp_ts + 1;
+    x->tp_ts = !x->tp_ts || (int32_t)(now - x->tp_ts) > 0 ? now : x->tp_ts + 1;
     int len = tp_build_report(x, r);
     unsigned queued = x->tp_rtail - x->tp_rhead;
     /* The positions are absolute. If the guest falls behind, keep the first unread
@@ -1175,7 +1181,9 @@ static void tp_queue(HvXhci *x, uint32_t ts_ms, int scroll_move) {
     if (scroll_move && queued >= 2 && x->tp_scroll_moves == 2) {
         slot = x->tp_rtail - 1;
     } else {
-        if (queued == HV_TP_REPORTS) return;
+        /* A full queue must still accept both reports of a lift. Every
+           report includes all contacts, so retire the oldest sample. */
+        if (queued == HV_TP_REPORTS) x->tp_rhead++;
         if (x->tp_scroll_moves > queued) x->tp_scroll_moves = (uint8_t)queued;
         if (scroll_move) x->tp_scroll_moves++;
         slot = x->tp_rtail++;
@@ -1194,13 +1202,12 @@ static struct HvTpFinger *tp_new_finger(HvXhci *x) {
    fingers land and lift together, just as it sees their motion together. */
 static struct HvTpFinger *tp_contact(HvXhci *x, int id, int phase, int px, int py) {
     struct HvTpFinger *f = NULL;
-    if (phase == 0) {
+    for (int i = 0; i < HV_TP_FINGERS; i++) {
+        if (x->tp_fingers[i].in && x->tp_fingers[i].id == id) { f = &x->tp_fingers[i]; break; }
+    }
+    if (!f && phase == 0) {
         f = tp_new_finger(x);
         if (f) { f->in = 1; f->id = id; }
-    } else {
-        for (int i = 0; i < HV_TP_FINGERS; i++) {
-            if (x->tp_fingers[i].in && x->tp_fingers[i].id == id) { f = &x->tp_fingers[i]; break; }
-        }
     }
     if (f) {
         f->state = phase == 2 ? 7 : 4;
@@ -1214,6 +1221,33 @@ static void tp_lift(HvXhci *x, struct HvTpFinger *first, struct HvTpFinger *seco
     if (first) first->in = first->state = 0;
     if (second) second->in = second->state = 0;
     tp_queue(x, ts_ms, 0);
+}
+
+void hv_xhci_release_all(HvXhci *x) {
+    if (!x) return;
+    pthread_mutex_lock(&x->mu);
+    /* An older save can also contain a full queue with a release
+       reflected in state but missing from the last queued report. */
+    if (x->state[0] || x->state[2] ||
+        (x->rhead != x->rtail && memcmp(x->state, x->reports[(x->rtail - 1) % HV_XHCI_REPORTS], sizeof x->state))) {
+        memset(x->state, 0, sizeof x->state);
+        key_queue(x);
+    }
+    int contacts = 0;
+    for (int i = 0; i < HV_TP_FINGERS; i++) {
+        if (!x->tp_fingers[i].in) continue;
+        x->tp_fingers[i].state = 7;
+        contacts++;
+    }
+    int pressed = x->tp_button;
+    x->tp_button = 0;
+    if (contacts) {
+        tp_queue(x, 0, 0);
+        memset(x->tp_fingers, 0, sizeof x->tp_fingers);
+    }
+    if (contacts || pressed || (x->tp_rhead != x->tp_rtail && x->tp_rlen[(x->tp_rtail - 1) % HV_TP_REPORTS] > 12))
+        tp_queue(x, 0, 0);
+    pthread_mutex_unlock(&x->mu);
 }
 
 void hv_xhci_touch(HvXhci *x, int id, int phase, int px, int py, uint32_t ts_ms) {

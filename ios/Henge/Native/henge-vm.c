@@ -36,6 +36,8 @@ static _Atomic uint64_t generation;
 static int installer_session;
 static pthread_mutex_t save_lock = PTHREAD_MUTEX_INITIALIZER;
 static char paused_save[PATH_MAX]; /* owned by this paused VM, until it runs or is released */
+static uint64_t next_ticket, prepared_ticket; /* protected by api_lock */
+static char prepared_path[PATH_MAX];
 static uint64_t stopped_blocks, stopped_tx, stopped_rx;
 static const char *exit_description(void);
 static int lock_running(void);
@@ -106,8 +108,9 @@ static void on_exit(int reason) {
        Normal guest sessions release everything before another boot is allowed. */
     if (!installer_session) hv_vm_destroy();
     state = 2;
-    fprintf(stderr, "henge: the machine stopped (%s, halt reason %d); CPU threads ended, disks flushed%s\n",
-            exit_description(), halt, installer_session ? "" : ", machine released");
+    fprintf(stderr, "henge: the machine stopped (%s, halt reason %d); CPU threads ended, %s%s\n",
+            exit_description(), halt, reason == HV_VM_EXIT_DISK ? "disk flush failed" : "disks flushed",
+            installer_session ? "" : ", machine released");
     pthread_rwlock_unlock(&api_lock);
 }
 
@@ -154,16 +157,42 @@ static int started(const char *resume, char *err, size_t errlen) {
 }
 
 static int boot_or_resume(const char *rom, const char *disk, const char *aux, uint64_t ecid, uint64_t seed, uint64_t ram_mb,
-                          int cpus, const char *resume, const char *ident, char *err, size_t errlen);
+                          int cpus, const char *resume, const char *ident, HvRestoreProgress progress,
+                          uint64_t *ticket, char *err, size_t errlen);
 
 int henge_vm_boot(const char *rom, const char *disk, const char *aux, uint64_t ecid, uint64_t seed, uint64_t ram_mb,
                   int cpus, char *err, size_t errlen) {
-    return boot_or_resume(rom, disk, aux, ecid, seed, ram_mb, cpus, NULL, NULL, err, errlen);
+    return boot_or_resume(rom, disk, aux, ecid, seed, ram_mb, cpus, NULL, NULL, NULL, NULL, err, errlen);
 }
 
 int henge_vm_resume(const char *rom, const char *disk, const char *aux, uint64_t ecid, uint64_t seed, uint64_t ram_mb,
                     int cpus, const char *path, const char *ident, char *err, size_t errlen) {
-    return boot_or_resume(rom, disk, aux, ecid, seed, ram_mb, cpus, path, ident, err, errlen);
+    return boot_or_resume(rom, disk, aux, ecid, seed, ram_mb, cpus, path, ident, NULL, NULL, err, errlen);
+}
+
+int henge_vm_prepare_start(const char *rom, const char *disk, const char *aux, uint64_t ecid, uint64_t seed, uint64_t ram_mb,
+                           int cpus, const char *path, const char *ident, HvRestoreProgress progress,
+                           uint64_t *ticket, char *err, size_t errlen) {
+    if (!ticket) return -1;
+    *ticket = 0;
+    if (path && (!*path || strlen(path) >= sizeof prepared_path)) {
+        snprintf(err, errlen, "Invalid save location.");
+        return -1;
+    }
+    return boot_or_resume(rom, disk, aux, ecid, seed, ram_mb, cpus, path, ident, progress, ticket, err, errlen);
+}
+
+int henge_vm_finish_start(uint64_t ticket, int run, char *err, size_t errlen) {
+    pthread_rwlock_wrlock(&api_lock);
+    if (!ticket || ticket != prepared_ticket || state != 3) {
+        pthread_rwlock_unlock(&api_lock);
+        snprintf(err, errlen, "This Mac session is no longer waiting to start.");
+        return -1;
+    }
+    prepared_ticket = 0;
+    if (run) return started(prepared_path[0] ? prepared_path : NULL, err, errlen);
+    failed_start();
+    return 0;
 }
 
 int henge_vm_saved_ok(const char *path, const char *ident, uint64_t *bytes, int64_t *saved_at) {
@@ -202,8 +231,14 @@ int henge_vm_pause(char *err, size_t errlen) {
     return 0;
 }
 
-int henge_vm_save(const char *path, const char *ident, char *err, size_t errlen) {
+static int save_paused(const char *path, const char *ident, uint64_t expected, HvSaveCancelled cancelled,
+                       uint64_t *written, char *err, size_t errlen) {
+    if (written) *written = 0;
     pthread_rwlock_rdlock(&api_lock);
+    if (cancelled && (expected != atomic_load(&generation) || cancelled())) {
+        pthread_rwlock_unlock(&api_lock);
+        return 1;
+    }
     if (state != 4) {
         pthread_rwlock_unlock(&api_lock);
         snprintf(err, errlen, "The Mac is not paused.");
@@ -220,13 +255,23 @@ int henge_vm_save(const char *path, const char *ident, char *err, size_t errlen)
     if (strlen(path) >= sizeof paused_save || (paused_save[0] && strcmp(path, paused_save))) {
         snprintf(err, errlen, "Invalid or changed save location.");
     } else {
-        r = hv_snapshot_save(path, ident, err, errlen);
+        r = hv_snapshot_save_interruptible(path, ident, cancelled, written, err, errlen);
         if (!r) strlcpy(paused_save, path, sizeof paused_save);
     }
     pthread_mutex_unlock(&save_lock);
     pthread_rwlock_unlock(&api_lock);
-    fprintf(stderr, "henge: %s\n", r ? err : "the paused Mac is saved");
+    fprintf(stderr, "henge: %s\n", r == 1 ? "withdrew the automatic save" : r ? err : "the paused Mac is saved");
     return r;
+}
+
+int henge_vm_save(const char *path, const char *ident, char *err, size_t errlen) {
+    return save_paused(path, ident, 0, NULL, NULL, err, errlen);
+}
+
+int henge_vm_save_automatic(const char *path, const char *ident, uint64_t expected, HvSaveCancelled cancelled,
+                            uint64_t *written, char *err, size_t errlen) {
+    if (!cancelled) return 1;
+    return save_paused(path, ident, expected, cancelled, written, err, errlen);
 }
 
 int henge_vm_suspend(const char *path, const char *ident, char *err, size_t errlen) {
@@ -244,20 +289,25 @@ int henge_vm_continue(void) {
     }
     state = 1;
     int r = hv_vm_continue(paused_save[0] ? paused_save : NULL);
-    paused_save[0] = 0;
-    if (r != 0) {
-        /* No threads for its CPUs: it cannot run on. Release it, as a stop would. */
+    if (r && !paused_save[0] && hv_vm_paused()) {
+        /* A cancelled automatic save left RAM as the only copy. Keep the
+           Mac available for a retry or a foreground Pause. */
+        state = 4;
+    } else if (r) {
+        /* An existing recovery file can be opened again from Home. */
         hv_vm_destroy();
         exit_outcome = HENGE_VM_OUTCOME_ERROR;
         state = 2;
     }
+    paused_save[0] = 0;
     pthread_rwlock_unlock(&api_lock);
     fprintf(stderr, "henge: %s\n", r ? "the Mac could not resume" : "the Mac runs on");
     return r;
 }
 
 static int boot_or_resume(const char *rom, const char *disk, const char *aux, uint64_t ecid, uint64_t seed, uint64_t ram_mb,
-                          int cpus, const char *resume, const char *ident, char *err, size_t errlen) {
+                          int cpus, const char *resume, const char *ident, HvRestoreProgress progress,
+                          uint64_t *ticket, char *err, size_t errlen) {
     { extern void hv_prof_ios_start(void); hv_prof_ios_start(); }
     if (begin_start(err, errlen)) return -1;
     HengeDualMapping *jit = henge_ios_jit_get_mapping();
@@ -279,13 +329,19 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
             jit->size >> 20);
     if (hv_vm_create(&c, err, errlen) != 0) return failed_start();
     if (resume) {
-        int restored = hv_snapshot_restore(resume, ident, err, errlen);
+        int restored = hv_snapshot_restore_progress(resume, ident, progress, err, errlen);
         if (restored != 0) {
             fprintf(stderr, "henge: resume failed: %s\n", err);
             return failed_start();
         }
     }
     if (getenv("HV_STATS")) hv_vm_machine()->stats_interval = atoi(getenv("HV_STATS"));
+    if (ticket) {
+        strlcpy(prepared_path, resume ? resume : "", sizeof prepared_path);
+        prepared_ticket = *ticket = ++next_ticket;
+        pthread_rwlock_unlock(&api_lock);
+        return 0;
+    }
     return started(resume, err, errlen);
 }
 
@@ -342,6 +398,10 @@ int henge_make_aux(const char *path) {
 
 int henge_vm_state(void) { return state; }
 int henge_vm_sleeping(void) { return hv_vm_sleeping(); }
+const char *henge_vm_last_wake(void) { return hv_vm_last_wake(); }
+void henge_vm_allow_wake(int allowed) {
+    if (state == 1 || state == 4) hv_vm_allow_wake(allowed);
+}
 void henge_vm_set_sleep_save(const char *path, const char *ident) {
     pthread_rwlock_wrlock(&api_lock);
     if (state == 1 && !installer_session) hv_vm_set_sleep_save(path, ident);
@@ -350,6 +410,7 @@ void henge_vm_set_sleep_save(const char *path, const char *ident) {
 int henge_vm_sleep_save_status(void) { return hv_vm_sleep_save_status(); }
 uint64_t henge_vm_generation(void) { return atomic_load(&generation); }
 int henge_vm_can_start(void) {
+    if (state != 0 && state != 2) return 0;
     pthread_rwlock_rdlock(&api_lock);
     int ready = (state == 0 || state == 2) && !installer_session;
     pthread_rwlock_unlock(&api_lock);
@@ -383,6 +444,14 @@ static int lock_running(void) {
     pthread_rwlock_unlock(&api_lock);
     return 0;
 }
+void henge_vm_shorter_boosts(int enabled) {
+    if (getenv("HV_EFFICIENCY_ADAPTIVE") || !lock_running()) return; /* explicit tuning wins */
+    HvQos *q = &hv_vm_machine()->qos;
+    int mode = enabled ? HV_BOOST_TYPING | HV_BOOST_SCROLL : 0;
+    if (__atomic_exchange_n(&q->adaptive, mode, __ATOMIC_RELAXED) != mode)
+        fprintf(stderr, "henge: shorter input boosts on battery %s\n", mode ? "active" : "inactive");
+    pthread_rwlock_unlock(&api_lock);
+}
 void henge_vm_stop(void) {
     if (state == 4) { /* paused: its CPU threads have ended already, so nothing calls on_exit */
         pthread_rwlock_wrlock(&api_lock);
@@ -406,6 +475,11 @@ void henge_vm_stop(void) {
    and the helper's network traffic must not keep an idle Mac awake. */
 static _Atomic uint64_t input_serial;
 uint64_t henge_vm_input_serial(void) { return atomic_load(&input_serial); }
+
+/* Another key or click may change the insertion point for a pending paste.
+   Moving a pointer while typing is harmless. */
+static _Atomic uint64_t press_serial;
+uint64_t henge_vm_press_serial(void) { return atomic_load(&press_serial); }
 
 static int lock_input(void) {
     if (!lock_running()) return 0;
@@ -537,18 +611,32 @@ int henge_vm_guest_el0(void) {
 }
 
 void henge_vm_share(const char *folder, const char *socket_path, const char *agent, const char *audio_tool) {
+    hv_share_reset_session();
     if (hv_share_start(folder, socket_path, agent, audio_tool, hv_virtio_fs_dup_folder) == 0) hv_net_set_share_socket(socket_path);
     hv_virtio_fs_set_folder(folder); /* the Mac also gets the folder as a disk of its own (devices/virtio_fs.c) */
 }
 void henge_vm_share_helper(const char *path, const char *version) { hv_share_set_helper(path, version); }
 int henge_vm_share_folder(const char *name, const char *path) { return -hv_virtio_fs_add_folder(name, path); }
 void henge_vm_unshare_folder(const char *name) { hv_virtio_fs_remove_folder(name); }
+int henge_vm_shared_file_open(uint64_t device, uint64_t inode) {
+    if (!lock_running()) return -1;
+    int open = hv_virtio_fs_file_open(hv_vm_board()->fs, device, inode);
+    pthread_rwlock_unlock(&api_lock);
+    return open;
+}
 void henge_share_set_clipboard(const char *text) { hv_share_set_clipboard(text); }
+uint64_t henge_share_begin_paste(const char *text) { return hv_share_begin_paste(text); }
+int henge_share_paste_status(uint64_t ticket) { return hv_share_paste_status(ticket); }
+void henge_share_end_paste(uint64_t ticket) { hv_share_end_paste(ticket); }
 char *henge_share_take_clipboard(void) { return hv_share_take_clipboard(); }
 void henge_share_set_clipboard_items(const void *items, size_t n) { hv_share_set_clipboard_items(items, n); }
 void *henge_share_take_clipboard_items(size_t *n) { return hv_share_take_clipboard_items(n); }
 long henge_share_agent_seen(void) { return hv_share_agent_seen(); }
 long henge_share_helper_seen(char *version, size_t n) { return hv_share_helper_seen(version, n); }
+int henge_share_guest_memory(uint32_t *swap_mb) { return hv_share_guest_memory(swap_mb); }
+unsigned henge_vm_scroll_memory(uint32_t *wait_ms, uint32_t *swap_mb, uint32_t *decompressed_mb) {
+    return hv_scroll_trace_memory(wait_ms, swap_mb, decompressed_mb);
+}
 void henge_share_set_status(const char *json) { hv_share_set_status(json); }
 void henge_share_sleep_check(uint64_t ticket, int allow_sleep) { hv_share_sleep_check(ticket, allow_sleep); }
 void henge_share_cancel_sleep(void) { hv_share_cancel_sleep(); }
@@ -572,11 +660,13 @@ void henge_vm_set_display_mm(uint32_t width_mm, uint32_t height_mm) { hv_pvg_lit
 
 void henge_vm_key(uint16_t code, int down) {
     if (!lock_input()) return;
+    if (down) atomic_fetch_add_explicit(&press_serial, 1, memory_order_relaxed);
     hv_vm_key(code, down);
     pthread_rwlock_unlock(&api_lock);
 }
 void henge_vm_key_hid(uint8_t usage, int down) {
     if (!lock_input()) return;
+    if (down) atomic_fetch_add_explicit(&press_serial, 1, memory_order_relaxed);
     hv_vm_key_hid(usage, down);
     pthread_rwlock_unlock(&api_lock);
 }
@@ -587,6 +677,7 @@ void henge_vm_mouse_move(int dx, int dy) {
 }
 void henge_vm_mouse_button(int button, int down) {
     if (!lock_input()) return;
+    if (down) atomic_fetch_add_explicit(&press_serial, 1, memory_order_relaxed);
     hv_vm_mouse_button(button, down);
     pthread_rwlock_unlock(&api_lock);
 }
@@ -615,6 +706,7 @@ int henge_vm_snapshot(uint8_t *bgra, int width, int height) {
 }
 void henge_vm_touch(int finger, int phase, int x, int y, uint32_t ts_ms) {
     if (!lock_input()) return;
+    if (!phase) atomic_fetch_add_explicit(&press_serial, 1, memory_order_relaxed);
     hv_vm_touch(finger, phase, x, y, ts_ms);
     pthread_rwlock_unlock(&api_lock);
 }
@@ -631,6 +723,7 @@ void henge_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_
 
 void henge_vm_touch_button(int down) {
     if (!lock_input()) return;
+    if (down) atomic_fetch_add_explicit(&press_serial, 1, memory_order_relaxed);
     hv_vm_touch_button(down);
     pthread_rwlock_unlock(&api_lock);
 }
@@ -651,11 +744,27 @@ void henge_vm_set_display_layer(void *layer) {
        Main-thread layer detachment need not wait for disk/GPU teardown. */
     hv_vm_set_display_layer(layer);
 }
+uint32_t henge_vm_display_hz(void) {
+    if (!lock_running()) return 0;
+    uint32_t hz = hv_pvg_lite_display_hz(hv_vm_board()->pvg);
+    pthread_rwlock_unlock(&api_lock);
+    return hz;
+}
 int henge_vm_display_off(void) {
     if (!lock_running()) return 0;
     int off = hv_vm_display_off();
     pthread_rwlock_unlock(&api_lock);
     return off;
+}
+int henge_vm_sound_running(void) {
+    if (!lock_running()) return 0;
+    HvMachine *m = hv_vm_machine();
+    hv_dev_lock(m);
+    HvVirtioSnd *sound = hv_vm_board()->snd;
+    int running = sound && sound->running;
+    hv_dev_unlock(m);
+    pthread_rwlock_unlock(&api_lock);
+    return running;
 }
 uint64_t henge_vm_gpu_frames(void) {
     if (!lock_running()) return 0;

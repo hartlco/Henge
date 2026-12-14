@@ -5,6 +5,9 @@ JIT instead of hardware virtualization, so the same engine can run on iOS, where
 apps have no hypervisor access. The engine is built and tested on the Mac
 (`build/hengevm`) and linked into the iPhone app (`make ios-lib`).
 
+[Measuring iPad efficiency](ipad-efficiency.md) covers repeatable desktop and
+battery tests and the results of earlier scheduling, graphics and I/O experiments.
+
 The guest's terminal power requests and iOS session cleanup are described in
 [Guest shutdown](guest-shutdown.md). The lab's SIP-off boots, where the engine
 finds and holds the kernel's live `csr_config`, are described in

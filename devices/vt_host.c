@@ -464,31 +464,49 @@ static void answer_frame(VtHost *h, Dec *d, Frame *f) {
     send_out(h, &o);
 }
 
-static uint64_t copy_picture(VtRef image, IOSurfaceRef s) {
+/* One decoded picture into the Mac's surface. Every plane is checked before any is copied, so a picture that
+   doesn't fit leaves the Mac's surface as it was instead of mixing two pictures. 0 when the picture is in. */
+static int copy_picture(VtRef image, IOSurfaceRef s, uint64_t *took) {
     uint64_t t = now_ns();
-    if (vtapi.lock(image, 1 /* read only */)) return 0;
+    if (vtapi.lock(image, 1 /* read only */)) return 1;
     if (IOSurfaceLock(s, 0, NULL)) {
         vtapi.unlock(image, 1);
-        return 0;
+        return 1;
     }
     size_t sp = vtapi.planes(image), dp = IOSurfaceGetPlaneCount(s);
-    size_t planes = sp && dp ? (sp < dp ? sp : dp) : 1;
-    for (size_t p = 0; p < planes; p++) {
-        const uint8_t *src = sp ? vtapi.plane_base(image, p) : vtapi.base(image);
-        size_t srow = sp ? vtapi.plane_row(image, p) : vtapi.row(image);
-        size_t sh = sp ? vtapi.plane_height(image, p) : vtapi.height(image);
-        uint8_t *dst = dp ? IOSurfaceGetBaseAddressOfPlane(s, p) : IOSurfaceGetBaseAddress(s);
-        size_t drow = dp ? IOSurfaceGetBytesPerRowOfPlane(s, p) : IOSurfaceGetBytesPerRow(s);
-        size_t dh = dp ? IOSurfaceGetHeightOfPlane(s, p) : IOSurfaceGetHeight(s);
-        if (!src || !dst) continue;
-        size_t rows = sh < dh ? sh : dh, w = srow < drow ? srow : drow;
-        if (srow == drow) memcpy(dst, src, rows * srow);
-        else
-            for (size_t r = 0; r < rows; r++) memcpy(dst + r * drow, src + r * srow, w);
-    }
+    uint32_t sf = vtapi.pixel_format(image), df = IOSurfaceGetPixelFormat(s);
+    int bad = (sp <= 1 && dp <= 1) ? 0 : sp != dp;
+    if (sf && df && sf != df) bad = 1;
+    size_t planes = sp > 1 ? sp : 1;
+    if (!bad)
+        for (size_t p = 0; p < planes; p++) {
+            const uint8_t *src = sp ? vtapi.plane_base(image, p) : vtapi.base(image);
+            size_t srow = sp ? vtapi.plane_row(image, p) : vtapi.row(image);
+            size_t sh = sp ? vtapi.plane_height(image, p) : vtapi.height(image);
+            uint8_t *dst = dp ? IOSurfaceGetBaseAddressOfPlane(s, p) : IOSurfaceGetBaseAddress(s);
+            size_t drow = dp ? IOSurfaceGetBytesPerRowOfPlane(s, p) : IOSurfaceGetBytesPerRow(s);
+            size_t dh = dp ? IOSurfaceGetHeightOfPlane(s, p) : IOSurfaceGetHeight(s);
+            if (!src || !dst || sh != dh || drow < srow) {
+                bad = 1;
+                break;
+            }
+        }
+    if (!bad)
+        for (size_t p = 0; p < planes; p++) {
+            const uint8_t *src = sp ? vtapi.plane_base(image, p) : vtapi.base(image);
+            size_t srow = sp ? vtapi.plane_row(image, p) : vtapi.row(image);
+            uint8_t *dst = dp ? IOSurfaceGetBaseAddressOfPlane(s, p) : IOSurfaceGetBaseAddress(s);
+            size_t drow = dp ? IOSurfaceGetBytesPerRowOfPlane(s, p) : IOSurfaceGetBytesPerRow(s);
+            size_t sh = sp ? vtapi.plane_height(image, p) : vtapi.height(image);
+            if (srow == drow) memcpy(dst, src, sh * srow);
+            else
+                for (size_t r = 0; r < sh; r++) memcpy(dst + r * drow, src + r * srow, srow);
+        }
     IOSurfaceUnlock(s, 0, NULL);
     vtapi.unlock(image, 1);
-    return now_ns() - t;
+    if (bad) return 1;
+    *took = now_ns() - t;
+    return 0;
 }
 
 /* On the queue: a picture is out of Henge's decoder. Into the Mac's surface, and the Mac is told. */
@@ -503,8 +521,16 @@ static void picture_out(VtHost *h, uint64_t serial, int64_t frm, OSStatus status
     }
     int got = image != NULL;
     if (image && f->surface) {
-        d->copy_ns += copy_picture(image, f->surface);
-        d->pictures++;
+        uint64_t took = 0;
+        if (copy_picture(image, f->surface, &took)) {
+            if (h->warned++ < 10)
+                fprintf(stderr, "hengevm: video: picture %lld did not fit the Mac's surface; not shown\n",
+                        (long long)frm);
+            got = 0, status = MALFUNCTION, info = 0;
+        } else {
+            d->copy_ns += took;
+            d->pictures++;
+        }
     }
     if (image) CFRelease(image);
     if (!(f->dfl & DECODE_ASYNC)) info &= ~DECODE_ASYNC; /* a synchronous decode, for the Mac */

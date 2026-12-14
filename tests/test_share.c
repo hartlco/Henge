@@ -2,12 +2,14 @@
    and as plain text (the first helper), the status the menu bar helper shows, its pause request, and its download. */
 #include "../host/share.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 static int failures, checks;
@@ -64,6 +66,37 @@ static int sleep_reply(const char *query) {
     char path[128];
     snprintf(path, sizeof path, "/.henge/sleep?%s", query);
     return http("POST", path, "X-Henge-Helper: 1.test\r\n", NULL, 0, NULL, 0, NULL, NULL);
+}
+
+typedef struct Poll {
+    uint64_t seq, applied;
+    int status;
+} Poll;
+
+static void *poll_paste(void *arg) {
+    Poll *p = arg;
+    char path[160];
+    snprintf(path, sizeof path, "/.henge/clipboard?items=1&since=%llu&applied=%llu", p->seq, p->applied);
+    p->status = http("GET", path, "X-Henge-Helper: 1.test\r\n", NULL, 0, NULL, 0, NULL, NULL);
+    return NULL;
+}
+
+static void check_paste_write(int accepted) {
+    uint64_t ticket = hv_share_begin_paste("first text");
+    check("paste waits for confirmation", ticket && hv_share_paste_status(ticket) == 0);
+    Poll first = {9223372036854775807ull, 0, 0};
+    poll_paste(&first);
+    check("fresh helper sees pending paste", first.status == 200 && hv_share_paste_status(ticket) == 0);
+    Poll ack = {ticket, accepted ? ticket : 0, 0};
+    pthread_t tid;
+    pthread_create(&tid, NULL, poll_paste, &ack);
+    for (int i = 0; i < 1000 && !hv_share_paste_status(ticket); i++) usleep(1000);
+    check(accepted ? "ack after write" : "sync disabled", hv_share_paste_status(ticket) == (accepted ? 1 : -1));
+    hv_share_end_paste(ticket);
+    check("ended paste cannot be repeated", hv_share_paste_status(ticket) < 0);
+    hv_share_set_clipboard("next");
+    pthread_join(tid, NULL);
+    check("poll still receives next change", ack.status == 200);
 }
 
 int main(void) {
@@ -131,11 +164,53 @@ int main(void) {
     check("text got by the first helper", s == 200 && blen == 5 && !memcmp(body, "hello", 5));
     free(body);
 
+    uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    Poll first = {9223372036854775807ull, 0, 0};
+    poll_paste(&first);
+    check("initial poll ignores previous clipboard without a long wait",
+          first.status == 204 && clock_gettime_nsec_np(CLOCK_MONOTONIC) - start < 1000000000);
+    check_paste_write(1);
+    check_paste_write(0);
+    uint64_t old = hv_share_begin_paste("old");
+    uint64_t current = hv_share_begin_paste("current");
+    hv_share_end_paste(old);
+    Poll stale = {old, old, 0};
+    poll_paste(&stale);
+    check("old acknowledgment cannot submit next paste", stale.status == 200 && hv_share_paste_status(old) < 0 &&
+          hv_share_paste_status(current) == 0);
+    hv_share_set_clipboard("new device copy");
+    check("device copy supersedes pending paste", hv_share_paste_status(current) < 0);
+    current = hv_share_begin_paste("current");
+    s = http("PUT", "/.henge/clipboard", tag, "new guest copy", 14, NULL, 0, NULL, NULL);
+    check("guest copy supersedes pending paste", s == 204 && hv_share_paste_status(current) < 0);
+    current = hv_share_begin_paste("one Mac");
+    Poll waiting = {current, current, 0};
+    pthread_t poller;
+    pthread_create(&poller, NULL, poll_paste, &waiting);
+    for (int i = 0; i < 1000 && !hv_share_paste_status(current); i++) usleep(1000);
+    check("old session is polling", hv_share_paste_status(current) == 1);
+    hv_share_reset_session();
+    hv_share_set_clipboard("another Mac");
+    pthread_join(poller, NULL);
+    check("switch closes old poll and drops paste", waiting.status == -1 && hv_share_paste_status(current) < 0);
+    check("switch clears helper and guest copies", hv_share_agent_seen() < 0 && hv_share_helper_seen(NULL, 0) < 0 &&
+          hv_share_take_clipboard() == NULL);
+
     /* Status and requests. */
     hv_share_set_status("{\"battery\":50}");
     s = http("GET", "/.henge/status?since=0", "X-Henge-Helper: 1.test\r\n", NULL, 0, head, sizeof head, &body, &blen);
     check("status got", s == 200 && !strcmp(body, "{\"battery\":50}") && strstr(head, "application/json"));
     free(body);
+    uint32_t guest_swap = 0;
+    check("old helpers report no guest pressure", hv_share_guest_memory(&guest_swap) == 0);
+    http("GET", "/.henge/status?since=0&memory=1,203", NULL, NULL, 0, NULL, 0, NULL, NULL);
+    check("memory requires helper", hv_share_guest_memory(&guest_swap) == 0);
+    http("GET", "/.henge/status?since=0&memory=9,203", tag, NULL, 0, NULL, 0, NULL, NULL);
+    check("unknown memory state ignored", hv_share_guest_memory(&guest_swap) == 0);
+    http("GET", "/.henge/status?since=0&memory=4,2513", tag, NULL, 0, NULL, 0, NULL, NULL);
+    check("guest pressure and swap", hv_share_guest_memory(&guest_swap) == 4 && guest_swap == 2513);
+    hv_share_reset_session();
+    check("guest pressure cleared on switch", hv_share_guest_memory(&guest_swap) == 0 && guest_swap == 0);
     check("no request yet", hv_share_take_requests() == 0);
     check("pause posted", http("POST", "/.henge/pause", "X-Henge-Helper: 1.test\r\n", NULL, 0, NULL, 0, NULL, NULL) == 204);
     check("pause taken", hv_share_take_requests() == HV_SHARE_PAUSE);

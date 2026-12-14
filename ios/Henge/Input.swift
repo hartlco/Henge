@@ -156,11 +156,30 @@ enum Keys {
         henge_vm_key(modifier, 0)
     }
 
+    /// Capture before the first delay. A view can outlive a Mac during a pause, relaunch or switch.
+    struct TextTarget {
+        let generation = henge_vm_generation()
+        var press = henge_vm_press_serial()
+
+        @MainActor var current: Bool {
+            !Task.isCancelled && UIApplication.shared.applicationState == .active &&
+            generation == henge_vm_generation() && press == henge_vm_press_serial() &&
+            henge_vm_state() == 1 && henge_vm_sleeping() == 0
+        }
+    }
+
+    static func canType(_ text: String) -> Bool {
+        text.allSatisfy { $0.isASCII && ($0.isLetter || plain[$0] != nil || shifted[$0] != nil) }
+    }
+
     /// One character at a time, for what the Mac has to keep up with.
-    @MainActor static func typeSlowly(_ text: String) async {
+    @MainActor static func typeSlowly(_ text: String, into target: TextTarget = TextTarget()) async {
+        var target = target
         for c in text {
+            guard target.current else { return }
             type(c)
-            try? await Task.sleep(nanoseconds: 25_000_000)
+            target.press = henge_vm_press_serial()
+            do { try await Task.sleep(for: .milliseconds(25)) } catch { return }
         }
     }
 
