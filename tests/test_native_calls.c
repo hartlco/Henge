@@ -1,6 +1,7 @@
 /* Exercise the post-recognition helper with real stage-1 tables. */
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <zlib.h>
 
@@ -105,7 +106,14 @@ static void reject(void) {
 }
 
 int main(void) {
+    /* A fresh VM honors the opt-out. Removing it restores the default. */
+    assert(!setenv("HV_NATIVE_CALLS", "0", 1));
     assert(!hv_machine_init(&machine, 1 << 20));
+    assert(hv_knob[HV_K_NATIVE_CALLS] == 0);
+    hv_machine_free(&machine);
+    assert(!unsetenv("HV_NATIVE_CALLS"));
+    assert(!hv_machine_init(&machine, 1 << 20));
+    assert(hv_knob[HV_K_NATIVE_CALLS] == 1);
     assert(!hv_machine_add_ram(&machine, BASE, sizeof ram, ram, 0));
     hv_cpu_reset(&cpu, &machine);
     uint32_t state = 42;

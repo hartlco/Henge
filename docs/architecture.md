@@ -98,11 +98,11 @@ measures that specific worst case and should be reported separately.
 
 ### Native library calls
 
-The [native call experiment](native-library-calls.md) recognizes the entry
-to one versioned macOS zlib function during translation. With
-`HV_NATIVE_CALLS=1`, eligible `uncompress` calls use the host's zlib and
-return to the guest caller. The block still contains the original guest
-instructions for every fallback. This experiment is off by default.
+The [native call bridge](native-library-calls.md) recognizes two verified
+macOS zlib entry pages during translation. Eligible `uncompress` calls with
+input and output buffers up to 32 KiB use the host's zlib by default.
+The block still contains the original guest instructions for every
+fallback. Set `HV_NATIVE_CALLS=0` to run all calls in the guest.
 
 ## Device model
 

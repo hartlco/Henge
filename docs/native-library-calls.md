@@ -1,11 +1,14 @@
 # Native zlib calls from a macOS guest
 
 [Issue #55](https://github.com/hartlco/Henge/issues/55) asks whether a Mac
-app can spend less time in translated library code. The experiment uses
+app can spend less time in translated library code. The bridge uses
 Darwin's arm64 `uncompress` from the host's public zlib. It needs no guest
 agent, modified app, library injection or copy of macOS code in Henge.
-Keep it off by default. A faster decompressor helps only if the app actually
-calls that function.
+Starting with build 235, the bridge is enabled by default. Set
+`HV_NATIVE_CALLS=0` before starting a VM to disable it. On iPad, add
+that line to `henge-env.txt` in Henge's Documents folder. Remove the line
+to restore the default. A faster decompressor helps only if the app
+actually calls that function.
 
 ## What runs natively
 
@@ -54,7 +57,7 @@ On an Apple silicon Mac, run the engine tests and build the client.
 
 ```sh
 make test
-HV_NATIVE_CALLS=1 make test-vm-lifecycle
+make test-vm-lifecycle
 make build/bench_native_calls
 ```
 
@@ -193,7 +196,7 @@ state and a second invocation after a destination remap. The lifecycle
 suite covers pause and resume with the setting enabled. It does not force
 a pause mid-decode.
 
-Before enabling this by default, repeat with normal CPU scheduling and a
-real application that reaches the helper. Measure user-visible latency
-and energy for the complete task. In particular, a faster zlib benchmark
-does not justify substituting image operations that could change colors.
+The default covers only the two verified zlib pages and bounded buffers.
+Further work should measure user-visible latency and energy with normal
+CPU scheduling in an application that reaches the helper. Image operations
+need separate pixel and color checks before any substitution.

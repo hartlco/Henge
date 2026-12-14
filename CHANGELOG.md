@@ -6,6 +6,12 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Native decompression
+- Henge now uses the host's zlib for verified macOS `uncompress` calls
+  with input and output buffers up to 32 KiB. Other calls keep using the
+  guest implementation. Set `HV_NATIVE_CALLS=0` to disable the bridge.
+  See the [measurements and supported versions](docs/native-library-calls.md).
+
 ### Session recovery
 - A failed resume keeps the saved Mac available for Retry. Only a confirmed
   Start Up Fresh discards it. Henge restores the saved RAM size and CPU count
