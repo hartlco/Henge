@@ -914,7 +914,9 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
         hv_tlb_stream_pair(cpu, cpu->x[info->insn & 31], cpu->x[info->insn >> 5]);
         return 0;
     case HV_OP_VIMAGE_PROFILE:
-        hv_vimage_observe(cpu, info->pc, info->insn);
+    case HV_OP_VIMAGE_FORMAT:
+    case HV_OP_VIMAGE_INFO:
+        hv_vimage_observe(cpu, info->pc, info->insn, info->op);
         return 0;
     case HV_OP_NATIVE:
         return hv_native_call(cpu, info->pc, info->insn);

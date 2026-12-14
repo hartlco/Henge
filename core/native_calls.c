@@ -40,6 +40,24 @@ static const struct {
         0x71, 0x18, 0xb2, 0x09, 0xab, 0xdf, 0xc2, 0x8f, 0xc9, 0x0f, 0x47, 0x38, 0x3c, 0xe8, 0xb2, 0xde,
         0xae, 0x63, 0x6a, 0x73, 0xf2, 0x2d, 0xc0, 0x86, 0xc4, 0x48, 0xa9, 0x29, 0x31, 0x50, 0x6b, 0xf7,
     }},
+    /* vImageConverter_CreateWithCGImageFormat */
+    {0x38ac, 0xd102c3ff, HV_OP_VIMAGE_FORMAT, { /* 15.6.1 (24G90) */
+        0x51, 0x9c, 0x14, 0xa1, 0x4f, 0xa0, 0xbc, 0x3a, 0x63, 0xc3, 0x0f, 0x27, 0xc3, 0x97, 0x4f, 0x0a,
+        0x5c, 0x5a, 0xd0, 0x66, 0x85, 0x52, 0xa5, 0x8b, 0xc0, 0x09, 0x70, 0xcd, 0xc7, 0x3d, 0x90, 0x6c,
+    }},
+    {0x38ac, 0xd102c3ff, HV_OP_VIMAGE_FORMAT, { /* 15.8.3 (24H241) */
+        0xc1, 0x78, 0x98, 0x18, 0x55, 0xed, 0x21, 0x81, 0x16, 0xd2, 0x61, 0xc4, 0x87, 0x99, 0x61, 0x7c,
+        0x0c, 0x3a, 0x73, 0x4a, 0xed, 0x32, 0x06, 0x8b, 0x31, 0x12, 0x58, 0x84, 0xbb, 0xf4, 0xa7, 0xd6,
+    }},
+    /* vImageConverter_CreateWithCGColorConversionInfo */
+    {0x0a64, 0xd10303ff, HV_OP_VIMAGE_INFO, { /* 15.6.1 (24G90) */
+        0x3e, 0xf3, 0x94, 0x2a, 0xd4, 0x08, 0xe5, 0x0b, 0x49, 0xb7, 0xc3, 0x6b, 0x33, 0xbb, 0x7a, 0x06,
+        0xc9, 0xf3, 0x3b, 0xb1, 0xe5, 0x73, 0x9c, 0xb1, 0xd3, 0xe4, 0x5b, 0xfd, 0x7b, 0x58, 0xff, 0x49,
+    }},
+    {0x0a8c, 0xd10303ff, HV_OP_VIMAGE_INFO, { /* 15.8.3 (24H241) */
+        0xf9, 0x88, 0x0d, 0xe8, 0x4d, 0x5a, 0x36, 0x2a, 0x4f, 0x61, 0x07, 0x99, 0x1f, 0xa7, 0x16, 0x2e,
+        0x3e, 0x12, 0x7d, 0xca, 0x1a, 0x41, 0x59, 0x37, 0xb5, 0xb3, 0x95, 0xa0, 0xcc, 0xd8, 0x08, 0x5e,
+    }},
 };
 
 int hv_native_entry(HvMachine *m, const HvBlock *b, const uint32_t *code, uint32_t avail) {
@@ -125,85 +143,182 @@ static void *ptr(HvCpu *cpu, Span span) {
     return hv_phys_ptr(cpu->m, span.pa, span.n);
 }
 
-/* The converter is an opaque guest object. Observe only the first source
-   and destination descriptors, never the converter, scratch or pixel data.
-   The arrays may alias, and a descriptor may straddle a page boundary. */
+/* Copy only the public LP64 descriptors. Never follow color spaces, decode
+   arrays, converter objects, scratch or pixel data. A descriptor can span
+   noncontiguous pages. The two descriptors may alias. */
 typedef struct {
     uint64_t data, height, width, row_bytes;
 } ImagePlane;
 
-static int read_plane(HvCpu *cpu, uint64_t va, ImagePlane *plane) {
+typedef struct {
+    uint32_t bpc, bpp;
+    uint64_t space;
+    uint32_t bitmap, version;
+    uint64_t decode;
+    uint32_t intent;
+} ImageFormat;
+_Static_assert(sizeof(ImageFormat) == sizeof(vImage_CGImageFormat) &&
+               offsetof(ImageFormat, intent) == offsetof(vImage_CGImageFormat, renderingIntent), "LP64 format");
+
+static int read_descriptor(HvCpu *cpu, uint64_t va, void *out, size_t size) {
     Plan p = {0};
-    if ((va & 7) || !user_range(va, sizeof *plane) ||
-        !append(cpu, &p, va, sizeof *plane, HV_ACC_READ)) return 0;
-    uint8_t *dst = (uint8_t *)plane;
+    if ((va & 7) || !user_range(va, size) || !append(cpu, &p, va, size, HV_ACC_READ)) return 0;
+    uint8_t *dst = out;
     for (unsigned i = 0; i < p.count; i++) {
         memcpy(dst, ptr(cpu, p.spans[i]), p.spans[i].n);
         dst += p.spans[i].n;
     }
-    return plane->data && plane->row_bytes && plane->height && plane->width &&
+    return 1;
+}
+
+static int read_plane(HvCpu *cpu, uint64_t va, ImagePlane *plane) {
+    return read_descriptor(cpu, va, plane, sizeof *plane) &&
+           plane->data && plane->row_bytes && plane->height && plane->width &&
            plane->width <= UINT32_MAX / plane->height;
 }
 
-static void count_conversion(HvVImageStats *s, int query, int readable,
-                             const ImagePlane *src, const ImagePlane *dst, int scratch) {
+static int read_format(HvCpu *cpu, uint64_t va, ImageFormat *f) {
+    return read_descriptor(cpu, va, f, sizeof *f) && !f->version && f->bpc && f->bpc <= 64 &&
+           f->bpp >= f->bpc && f->bpp <= 512 && f->intent <= 4 && !(f->bitmap & ~0xffffu);
+}
+
+static void count_format(HvVImageStats *s, int info, int readable) {
+    if (info) s->infos++;
+    else s->formats++;
+    s->bad_format += !readable;
+}
+
+/* Compare just the previous observed wide row on this CPU. Matching an
+   opaque handle is evidence of reuse, never authority to replace a call.
+   Only count complete, disjoint strips in which BOTH planes advance. */
+static void count_conversion(HvVImageStats *s, int query, int readable, const ImagePlane *src,
+                             const ImagePlane *dst, int scratch, const HvVImageHistory *prev,
+                             const HvVImageKey *key, uint64_t *run) {
     s->calls++;
     if (query) {
         s->queries++;
-    } else if (!readable) {
-        s->unreadable++;
-    } else {
-        uint64_t pixels = dst->width * dst->height;
-        s->pixels += pixels;
-        s->rows += dst->height == 1;
-        s->in_place += src->data == dst->data;
-        s->scratch += scratch;
-        if (pixels <= 512) s->tiny++;
-        else if (pixels <= 16384) s->medium++;
-        else s->large++;
+        return;
     }
+    *run = 0;
+    if (!readable) {
+        s->unreadable++;
+        return;
+    }
+    uint64_t pixels = dst->width * dst->height;
+    s->pixels += pixels;
+    s->rows += dst->height == 1;
+    s->in_place += src->data == dst->data;
+    s->scratch += scratch;
+    if (pixels <= 512) s->tiny++;
+    else if (pixels <= 16384) s->medium++;
+    else s->large++;
+    if (src->height != 1 || dst->height != 1 || src->width != dst->width || dst->width <= 512) return;
+    s->wide++;
+    *run = 1;
+    if (!prev->run || !key->converter || memcmp(key, &prev->key, sizeof *key)) return;
+    s->repeat++;
+    s->same_src += src->data == prev->src;
+    s->same_dst += dst->data == prev->dst;
+    int a = src->data > prev->src && src->data - prev->src == src->row_bytes;
+    int b = dst->data > prev->dst && dst->data - prev->dst == dst->row_bytes;
+    s->next_src += a;
+    s->next_dst += b;
+    if (a && b) {
+        s->both_next++;
+        *run = prev->run + 1;
+        s->strips16 += *run % 16 == 0;
+    }
+    s->both_prev += src->data < prev->src && prev->src - src->data == src->row_bytes &&
+                    dst->data < prev->dst && prev->dst - dst->data == dst->row_bytes;
 }
 
-void hv_vimage_observe(HvCpu *cpu, uint64_t pc, uint32_t page) {
+static int process_group(HvCpu *cpu, int *unknown) {
+    char name[24];
+    if (!cpu->m->vimage_procs[0][0]) return 0;
+    if (!hv_guest_process(cpu, name)) {
+        *unknown = 1;
+        return 0;
+    }
+    for (int i = 0; i < HV_VIMAGE_GROUPS; i++) {
+        const char *prefix = cpu->m->vimage_procs[i];
+        if (!*prefix) break;
+        if (!strncmp(name, prefix, strlen(prefix))) return i + 1;
+    }
+    return 0;
+}
+
+void hv_vimage_observe(HvCpu *cpu, uint64_t pc, uint32_t page, unsigned op) {
     if (hv_knob[HV_K_PROFILE_VIMAGE] != 1 || cpu->el || !cpu->pc_state ||
         !(cpu->sctlr_el1 & 1) || ((cpu->tcr_el1 >> 14) & 3) != 2) return;
+    HvVImageHistory *h = &cpu->pc_state->vimage;
+    uint64_t epoch = __atomic_load_n(&cpu->m->vimage_epoch, __ATOMIC_RELAXED);
+    if (h->key.epoch != epoch) {
+        *h = (HvVImageHistory){0};
+        h->key.epoch = epoch;
+    }
+    int conversion = op == HV_OP_VIMAGE_PROFILE, info = op == HV_OP_VIMAGE_INFO;
     int query = cpu->x[4] & kvImageGetTempBufferSize;
-    ImagePlane src, dst;
+    ImagePlane src = {0}, dst = {0};
+    ImageFormat a, b;
+    int readable = 0, unknown = 0;
     hv_fp_leave(cpu);
     hv_mmu_bulk_begin(cpu);
     int mapped = entry_mapped(cpu, pc, page);
-    int readable = mapped && !query && read_plane(cpu, cpu->x[1], &src) && read_plane(cpu, cpu->x[2], &dst);
-    char name[24];
-    int grouped = mapped && cpu->m->vimage_procs[0][0];
-    int known = grouped && hv_guest_process(cpu, name);
+    int group = mapped ? process_group(cpu, &unknown) : 0;
+    if (mapped && conversion && !query)
+        readable = read_plane(cpu, cpu->x[1], &src) && read_plane(cpu, cpu->x[2], &dst);
+    if (mapped && !conversion)
+        readable = read_format(cpu, cpu->x[info], &a) && read_format(cpu, cpu->x[info + 1], &b);
     hv_mmu_bulk_end(cpu);
-    if (mapped) {
-        HvStats *stats = hv_cpu_stats(cpu);
-        count_conversion(&stats->vimage[0], query, readable, &src, &dst, cpu->x[3] != 0);
-        if (grouped && !known) stats->vimage_unknown++;
-        for (int i = 0; known && i < HV_VIMAGE_GROUPS; i++) {
-            const char *prefix = cpu->m->vimage_procs[i];
-            if (!*prefix) break;
-            if (!strncmp(name, prefix, strlen(prefix))) {
-                count_conversion(&stats->vimage[i + 1], query, readable, &src, &dst, cpu->x[3] != 0);
-                break;
-            }
+    HvStats *stats = hv_cpu_stats(cpu);
+    if (!mapped) {
+        h->run = 0;
+    } else if (conversion) {
+        HvVImageKey key = {epoch, cpu->ttbr0_el1, cpu->tpidr_el1, cpu->x[30], cpu->x[0],
+                           (uint32_t)cpu->x[4], dst.width, src.row_bytes, dst.row_bytes};
+        uint64_t run = h->run;
+        stats->vimage_unknown += unknown;
+        count_conversion(&stats->vimage[0], query, readable, &src, &dst, cpu->x[3] != 0, h, &key, &run);
+        if (group)
+            count_conversion(&stats->vimage[group], query, readable, &src, &dst, cpu->x[3] != 0, h, &key, &run);
+        if (!query) {
+            h->key = key;
+            h->src = src.data;
+            h->dst = dst.data;
+            h->run = run;
+        }
+    } else {
+        h->run = 0;
+        count_format(&stats->vimage[0], info, readable);
+        if (group) count_format(&stats->vimage[group], info, readable);
+        /* At most 16 samples per selected group, CPU and marker interval.
+           No guest addresses or color profile contents in the log. */
+        if (group && readable && h->samples[group] < 16) {
+            h->samples[group]++;
+            fprintf(stderr, "vImage format group %d info %d src %u/%u/%04x/%u dst %u/%u/%04x/%u "
+                    "same_space %d decode %d\n", group, info, a.bpc, a.bpp, a.bitmap, a.intent,
+                    b.bpc, b.bpp, b.bitmap, b.intent, a.space && a.space == b.space, !!(a.decode || b.decode));
         }
     }
     hv_fp_enter(cpu);
 }
 
-void hv_vimage_mark(const HvMachine *m, int mark) {
+void hv_vimage_mark(HvMachine *m, int mark) {
+    __atomic_add_fetch(&m->vimage_epoch, 1, __ATOMIC_RELAXED);
     HvStats total;
     hv_stats_total(m, &total);
     for (int i = HV_VIMAGE_GROUPS; i >= 0; i--) {
         const HvVImageStats *s = &total.vimage[i];
-        if (i && !s->calls) continue;
+        if (i && !s->calls && !s->formats && !s->infos) continue;
         /* Print the overall counts last so readers can acknowledge the marker. */
         fprintf(stderr, "vImage %s %d: group %d calls %llu queries %llu unreadable %llu tiny %llu medium %llu "
-                "large %llu pixels %llu rows %llu in_place %llu scratch %llu unknown %llu\n",
+                "large %llu pixels %llu rows %llu in_place %llu scratch %llu unknown %llu "
+                "wide %llu repeat %llu same_src %llu same_dst %llu next_src %llu next_dst %llu "
+                "both_next %llu both_prev %llu strips16 %llu formats %llu infos %llu bad_format %llu\n",
                 i ? "detail" : "mark", mark, i, s->calls, s->queries, s->unreadable, s->tiny, s->medium,
-                s->large, s->pixels, s->rows, s->in_place, s->scratch, total.vimage_unknown);
+                s->large, s->pixels, s->rows, s->in_place, s->scratch, total.vimage_unknown,
+                s->wide, s->repeat, s->same_src, s->same_dst, s->next_src, s->next_dst,
+                s->both_next, s->both_prev, s->strips16, s->formats, s->infos, s->bad_format);
     }
 }
 

@@ -63,13 +63,19 @@ static void prepare(void) {
     CHECK([text writeToFile:@"assets/trip.txt" atomically:YES encoding:NSUTF8StringEncoding error:NULL]);
 }
 
-static void identify(void) {
-    uintptr_t pc = (uintptr_t)vImageConvert_AnyToAny, page = pc & ~(uintptr_t)16383;
+static void identifyEntry(const char *name, uintptr_t pc) {
+    uintptr_t page = pc & ~(uintptr_t)16383;
     unsigned char hash[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256((void *)page, 16384, hash);
-    printf("vImageConvert_AnyToAny +%04lx sha256 ", (unsigned long)(pc - page));
+    printf("%s +%04lx sha256 ", name, (unsigned long)(pc - page));
     for (size_t i = 0; i < sizeof hash; i++) printf("%02x", hash[i]);
     puts("");
+}
+
+static void identify(void) {
+    identifyEntry("vImageConvert_AnyToAny", (uintptr_t)vImageConvert_AnyToAny);
+    identifyEntry("vImageConverter_CreateWithCGImageFormat", (uintptr_t)vImageConverter_CreateWithCGImageFormat);
+    identifyEntry("vImageConverter_CreateWithCGColorConversionInfo", (uintptr_t)vImageConverter_CreateWithCGColorConversionInfo);
 }
 
 /* A known call count at each size, including a separate scratch size query.

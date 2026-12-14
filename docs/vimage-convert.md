@@ -107,12 +107,10 @@ any background work, 2,837,565 of 3,058,272 lookup attempts ran natively.
 Mapping checks rejected 212,836 calls and interrupts rejected 7,871.
 Of 1.285 seconds inside the helper, 0.261 seconds were in the library.
 
-Keep the lookup disabled. The next experiment should identify the exact
-source and destination formats at converter creation and check whether
-the same transform is reused across consecutive wide rows. Test any
-candidate against the PDF and WebKit jobs with pixel comparisons and
-task timings. This study establishes neither a safe converter replacement
-nor a user-visible speedup.
+Keep the lookup disabled. The [row reuse experiment](vimage-rows.md)
+checked converter creation and consecutive rows on both machines. In
+PDFKit and WebKit on the iPad, matching calls reused the input address.
+Each call still has to finish before the caller can refill its buffer.
 
 ## Reproduce the study
 
@@ -125,9 +123,10 @@ make test
 HV_PROFILE_VIMAGE=1 make test-vm-lifecycle
 ```
 
-In the guest, `./daily --identify` prints the 16 KiB entry-page hash
-and offset. Both measured images have offset `0x08b8` and distinct
-hashes. See `core/native_calls.c`. An unknown page stays uninstrumented.
+In the guest, `./daily --identify` prints each observed function's
+16 KiB entry-page hash and offset. Both measured images have offset
+`0x08b8` for `vImageConvert_AnyToAny` and distinct hashes. See
+`core/native_calls.c`. An unknown page stays uninstrumented.
 Run `HENGE_DAILY_ROUNDS=2 bash bench_daily.sh ./daily` in a graphical
 session for the checks and timings without counters.
 
@@ -141,8 +140,10 @@ export HV_VIMAGE_PROCS='daily,com.apple.WebKit,QuickLook,quicklook,com.apple.qui
 The reporter expects this order. The first matching process-name prefix
 wins. This uses Henge's existing best-effort XNU process attribution.
 Group zero includes the whole guest. Groups 1–12 are optional. Missing
-process names contribute to the global unknown count. The new log lines
-contain group numbers and aggregate counts only.
+process names contribute to the global unknown count. The counter lines
+contain group numbers and aggregate counts only. The separate
+[format samples](vimage-rows.md#what-we-know-about-the-formats) record
+pixel layouts for the selected groups.
 
 On the Mac host, start Henge with a shared directory, an existing
 `HV_INPUT_FILE` and stderr redirected to a fresh log. For a VM using

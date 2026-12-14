@@ -72,11 +72,24 @@ typedef struct HvNativeStats {
     uint64_t calls, handled, bytes, copied, unsupported, unmapped, interrupted, failed, ticks, zlib_ticks;
 } HvNativeStats;
 
-/* Observations at vImageConvert_AnyToAny entry, before guest execution. */
+/* Observations at vImage entry, before guest execution. */
 #define HV_VIMAGE_GROUPS 12
 typedef struct HvVImageStats {
     uint64_t calls, queries, unreadable, tiny, medium, large, pixels, rows, in_place, scratch;
+    uint64_t wide, repeat, same_src, same_dst, next_src, next_dst, both_next, both_prev, strips16;
+    uint64_t formats, infos, bad_format;
 } HvVImageStats;
+
+/* Private to one vCPU. Never dereference a remembered address. */
+typedef struct {
+    uint64_t epoch, ttbr, thread, caller, converter, flags, width, src_stride, dst_stride;
+} HvVImageKey;
+
+typedef struct {
+    HvVImageKey key;
+    uint64_t src, dst, run;
+    unsigned samples[1 + HV_VIMAGE_GROUPS];
+} HvVImageHistory;
 
 /* Counters for --stats: where the time goes. */
 typedef struct HvStats {
@@ -254,6 +267,7 @@ typedef struct HvPerCpu {
     struct HvProcSample *procs;  /* written by the sampling thread (hv_proc_sample_all), read by print_stats */
     uint32_t proc_gen;
     int in_wait;                 /* waiting in place for an event (WFE, an empty ISR_EL1 read): the guest is idle */
+    HvVImageHistory vimage;
 } HvPerCpu;
 
 /* One guest process a CPU was found running: its proc (xnu), its name, samples, of them in the kernel, of them in a
@@ -459,6 +473,7 @@ typedef struct HvMachine {
        still starting up: its window server never drew. */
     uint64_t cntvoff;
     char vimage_procs[HV_VIMAGE_GROUPS][24]; /* optional guest process prefixes */
+    uint64_t vimage_epoch;
     HvQos qos;           /* efficiency cores: see HvQos */
     int kernel_named; /* the guest kernel's version string has been looked for (print_stats) */
 } HvMachine;

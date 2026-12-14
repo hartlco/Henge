@@ -9,6 +9,7 @@
 #include "dispatch.h"
 #include "mmu.h"
 #include "native_calls.h"
+#include "translate.h"
 
 enum { PAGE = 16384, SIZE = 2 * PAGE - 64, CODE = 2, LENGTH = 3, SRC = 4, DST = 8, IN_OFF = 97, OUT_OFF = 113 };
 #define BASE 0x80000000ull
@@ -120,7 +121,7 @@ static void check_profile(void) {
     memcpy(ram[10], plane, sizeof plane);
     HvVImageStats *s = &hv_cpu_stats(&cpu)->vimage[0];
     assert(!hv_knob[HV_K_PROFILE_VIMAGE]);
-    hv_vimage_observe(&cpu, cpu.pc, PA(CODE) >> 14);
+    hv_vimage_observe(&cpu, cpu.pc, PA(CODE) >> 14, HV_OP_VIMAGE_PROFILE);
     assert(!s->calls && !hv_knob_set(&machine, "HV_VIMAGE_MARK", 0));
     hv_knob[HV_K_PROFILE_VIMAGE] = 1;
     uint32_t *insn = (uint32_t *)(ram[CODE] + 0x8b8);
@@ -129,14 +130,14 @@ static void check_profile(void) {
     HvBlock b = {.va = cpu.pc, .pa = PA(CODE) + 0x8b8};
     assert(!hv_native_entry(&machine, &b, insn, 2)); /* Wrong page digest. */
     uint32_t page = PA(CODE) >> 14;
-    hv_vimage_observe(&cpu, cpu.pc, page + 1);
+    hv_vimage_observe(&cpu, cpu.pc, page + 1, HV_OP_VIMAGE_PROFILE);
     assert(!s->calls);
     uint64_t regs[31];
     memcpy(regs, cpu.x, sizeof regs);
     cpu.fpcr = 1 << 22;
     cpu.fpsr = 1 << 4;
     hv_fp_enter(&cpu);
-    hv_vimage_observe(&cpu, cpu.pc, page);
+    hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_PROFILE);
     hv_fp_leave(&cpu);
     assert(cpu.fpcr == (1 << 22) && cpu.fpsr == (1 << 4));
     hv_fp_enter(&cpu);
@@ -148,20 +149,92 @@ static void check_profile(void) {
     for (unsigned i = 0; i < 2; i++) {
         uint64_t h = 32 + i;
         memcpy(ram[LENGTH] + PAGE - 8, &h, sizeof h);
-        hv_vimage_observe(&cpu, cpu.pc, page);
+        hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_PROFILE);
     }
     assert(s->medium == 1 && s->large == 1 && s->scratch == 2 && s->pixels == 512 * 66);
     memset(ram[6], 0xff, 8);
-    hv_vimage_observe(&cpu, cpu.pc, page); /* Malformed dimensions. */
+    hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_PROFILE); /* Malformed dimensions. */
     leaf[SRC] = 0;
-    hv_vimage_observe(&cpu, cpu.pc, page);
+    hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_PROFILE);
     cpu.x[4] |= kvImageGetTempBufferSize;
-    hv_vimage_observe(&cpu, cpu.pc, page); /* A query needs no descriptor read. */
+    hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_PROFILE); /* A query needs no descriptor read. */
     assert(s->unreadable == 2 && s->queries == 1 && s->calls == 6);
     assert(hv_cpu_stats(&cpu)->vimage_unknown == 6 && !hv_cpu_stats(&cpu)->vimage[1].calls);
     assert(!(cpu.pc_state->walk_seq & 1));
     int flush = machine.flush_pending;
     assert(hv_knob_set(&machine, "HV_VIMAGE_MARK", 42) && machine.flush_pending == flush);
+}
+
+static void check_rows(void) {
+    reset();
+    uint32_t page = PA(CODE) >> 14;
+    cpu.x[0] = 1;
+    cpu.x[1] = VA(SRC);
+    cpu.x[2] = VA(DST);
+    cpu.x[4] = kvImageDoNotTile;
+    HvVImageStats *s = &hv_cpu_stats(&cpu)->vimage[0];
+    uint64_t a[] = {VA(22), 1, 1536, 4608}, b[] = {VA(48), 1, 1536, 6144};
+    for (int i = 0; i < 16; i++) {
+        memcpy(ram[6], a, sizeof a);
+        memcpy(ram[10], b, sizeof b);
+        hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_PROFILE);
+        a[0] += a[3];
+        b[0] += b[3];
+    }
+    assert(s->wide == 16 && s->repeat == 15 && s->both_next == 15 && s->strips16 == 1);
+    /* A size query in between does not make the next row independent. */
+    cpu.x[4] |= kvImageGetTempBufferSize;
+    hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_PROFILE);
+    cpu.x[4] = kvImageDoNotTile;
+    hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_PROFILE);
+    assert(s->same_src == 1 && s->same_dst == 1 && cpu.pc_state->vimage.run == 1);
+    memcpy(ram[10], b, sizeof b);
+    hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_PROFILE);
+    assert(s->same_src == 2 && s->next_dst == 16 && s->next_src == 15);
+    /* Thread, caller, handle, flags, markers, mapping failures and factories
+       must each break a sequence, even with identical pixel addresses. */
+    cpu.tpidr_el1++;
+    hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_PROFILE);
+    cpu.x[30] += 4;
+    hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_PROFILE);
+    cpu.x[0]++;
+    hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_PROFILE);
+    cpu.x[4] = 0;
+    hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_PROFILE);
+    hv_vimage_mark(&machine, 43);
+    hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_PROFILE);
+    hv_vimage_observe(&cpu, cpu.pc, page + 1, HV_OP_VIMAGE_PROFILE);
+    hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_PROFILE);
+    assert(s->wide == 24 && s->repeat == 17);
+    cpu.ttbr0_el1 ^= 1ull << 48; /* Same translations, different ASID. */
+    hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_PROFILE);
+    assert(s->repeat == 17);
+    a[0] -= 2 * a[3];
+    b[0] -= b[3];
+    memcpy(ram[6], a, sizeof a);
+    memcpy(ram[10], b, sizeof b);
+    hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_PROFILE);
+    assert(s->repeat == 18 && s->both_prev == 1 && s->strips16 == 1);
+    assert(hv_knob_set(&machine, "HV_PROFILE_VIMAGE", 0));
+    assert(hv_knob_set(&machine, "HV_PROFILE_VIMAGE", 1));
+    hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_PROFILE);
+    assert(s->repeat == 18);
+
+    vImage_CGImageFormat f = {8, 24, NULL, 0, 0, NULL, 0};
+    memcpy(ram[LENGTH] + PAGE - 16, &f, 16);
+    memcpy(ram[6], (uint8_t *)&f + 16, sizeof f - 16);
+    cpu.x[1] = VA(LENGTH) + PAGE - 16;
+    f.bitsPerPixel = 32;
+    memcpy(ram[10], &f, sizeof f);
+    hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_INFO);
+    assert(!cpu.pc_state->vimage.run && s->infos == 1 && !s->bad_format);
+    cpu.x[0] = cpu.x[1];
+    cpu.x[1] = cpu.x[2];
+    hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_FORMAT);
+    assert(s->formats == 1 && !s->bad_format);
+    leaf[SRC] = 0;
+    hv_vimage_observe(&cpu, cpu.pc, page, HV_OP_VIMAGE_FORMAT);
+    assert(s->formats == 2 && s->bad_format == 1 && !memcmp(ram[10], &f, sizeof f));
 }
 
 int main(void) {
@@ -265,6 +338,7 @@ int main(void) {
     assert(!memcmp(ram[14], plain + PAGE - OUT_OFF, PAGE));
     for (int i = 0; i < PAGE; i++) assert(ram[9][i] == 0x5a);
     check_profile();
+    check_rows();
     hv_machine_free(&machine);
     puts("native calls: ok");
     return 0;
