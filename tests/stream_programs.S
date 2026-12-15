@@ -7,6 +7,19 @@
     .globl _stream_begin, _stream_finish
 _stream_begin:
 
+// CASP returns a different page in the second register of its compare
+// pair. Neither the old range nor its cached addend applies to this page.
+PROGRAM refill_casp
+    ldrb w16, [x0, xzr]
+    add x3, x0, #4, lsl #12
+    stp xzr, x3, [x1]
+    mov x16, #1
+    mov x17, x0
+    ldr w7, [x17]
+    casp x16, x17, x10, x11, [x1]
+    ldrb w6, [x17, #8]
+END refill_casp
+
 // Compare a lookahead, and address both buffers by the same byte index.
 PROGRAM indexed
 1:  add x7, x0, x9

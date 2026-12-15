@@ -2493,6 +2493,9 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
         /* Another load or store: what it may write. */
         if (op.load && !op.vec) KILL(op.rt), KILL(op.rt2);
         KILL(op.rs);
+        /* CASP returns both old values in Rs and its implicit successor,
+           including on a failed comparison. Either may be a tracked base. */
+        if (op.kind == HV_MEM_CASP) KILL(op.rs + 1);
         if (op.mode == HV_ADDR_PRE || op.mode == HV_ADDR_POST || op.mode == HV_ADDR_REG) KILL(op.rn);
         if (op.kind == HV_MEM_VEC_MULTI || op.kind == HV_MEM_VEC_SINGLE) KILL(op.rn);
     }

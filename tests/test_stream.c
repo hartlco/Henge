@@ -8,6 +8,7 @@ DECLARE_PROGRAM(indexed);
 DECLARE_PROGRAM(indexed_offset);
 DECLARE_PROGRAM(refill_scratch);
 DECLARE_PROGRAM(refill);
+DECLARE_PROGRAM(refill_casp);
 extern const char refill_last[];
 DECLARE_PROGRAM(brighten);
 DECLARE_PROGRAM(pipe_copy);
@@ -306,6 +307,18 @@ static int gathers(void) {
 }
 
 static int refills(void) {
+    static const TestProgram casp = TEST_PROGRAM(refill_casp);
+    hv_knob[HV_K_GROUPS] = 0;
+    uint32_t separate = words(&casp, 0, 0);
+    hv_knob[HV_K_GROUPS] = 1;
+    /* Check the plan before executing a possibly stale grouped address. */
+    if (words(&casp, 0, 0) != separate) {
+        puts("CASP second compare register reused as an unchanged base");
+        return 1;
+    }
+    hv_flush_blocks(&m);
+    if (check(&casp, 64, 2 * PAGE + 16, 1)) return 1;
+
     static const TestProgram bytes = TEST_PROGRAM(refill), scratch = TEST_PROGRAM(refill_scratch);
     hv_knob[HV_K_GROUPS] = hv_knob[HV_K_SUPERBLOCKS] = 1;
     hv_knob[HV_K_JIT_REFILL] = 0;
