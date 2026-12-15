@@ -1,5 +1,5 @@
 #!/bin/bash
-# Host: bench_daily_sync.sh profile|lookup|jit|images SHARE INPUT LOG
+# Host: bench_daily_sync.sh profile|lookup|jit|compression|images SHARE INPUT LOG
 # Guest: use the same script as HENGE_DAILY_MARK or HENGE_DAILY_SWITCH.
 set -euo pipefail
 
@@ -23,6 +23,7 @@ case "$mode" in
     profile) start=0; last=$((8*${HENGE_DAILY_ROUNDS:-1})) ;;
     lookup) start=1; last=8; knob=HV_NATIVE_VIMAGE ;;
     jit) start=1; last=8; knob=HV_JIT_GATHER ;;
+    compression) start=1; last=8; knob=HV_LOAD_FORWARD ;;
     images) start=1; last=16 ;;
     *) exit 2 ;;
 esac
@@ -58,7 +59,7 @@ for ((step=start; step<=last; step++)); do
         echo "knob $knob $enabled" >> "$input"
         sleep 5
         if tail -c "+$((offset+1))" "$log" | grep -F "no knob $knob"; then exit 1; fi
-        if [[ $mode == jit ]]; then
+        if [[ $mode == jit || $mode == compression ]]; then
             tail -c "+$((offset+1))" "$log" | grep -F "input: knob $knob $enabled"
         fi
     fi

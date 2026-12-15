@@ -227,6 +227,9 @@ $(B)/bench_stream: tests/bench_stream.c | $(B)
 $(B)/bench_native_calls: tests/bench_native_calls.c | $(B)
 	$(CC) $(CFLAGS) -arch arm64 -mmacosx-version-min=13 $< -lz -o $@
 
+$(B)/bench_zstream: tests/bench_zstream.c | $(B)
+	$(CC) $(CFLAGS) -arch arm64 -mmacosx-version-min=13 $< -lz -o $@
+
 $(B)/bench_daily: tests/bench_daily.m | $(B)
 	$(CC) -Wall -Wextra -O2 -arch arm64 -mmacosx-version-min=13 -fobjc-arc $< -o $@ \
 	    -framework AppKit -framework ImageIO -framework PDFKit -framework WebKit -framework Accelerate
