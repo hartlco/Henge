@@ -15,13 +15,35 @@ DECLARE_PROGRAM(long_block);
 DECLARE_PROGRAM(pstate_bits);
 DECLARE_PROGRAM(pac);
 DECLARE_PROGRAM(hop);
+DECLARE_PROGRAM(bit_chain);
 extern const char jit_programs_begin[], jit_programs_finish[];
 
 static const TestProgram programs[] = {
     TEST_PROGRAM(arith),   TEST_PROGRAM(loop),   TEST_PROGRAM(condbr),
     TEST_PROGRAM(csel_ops), TEST_PROGRAM(bl_sub), TEST_PROGRAM(simd_fp),
     TEST_PROGRAM(stolen),  TEST_PROGRAM(pcrel),  TEST_PROGRAM(long_block), TEST_PROGRAM(pstate_bits), TEST_PROGRAM(hop),
+    TEST_PROGRAM(bit_chain),
 };
+
+/* The upper five bits of an imm19 displacement overlap the bit number
+   in TBZ/TBNZ. Check the encoding independently of the linker's mask. */
+static int test_bit_branch_range(void) {
+    static const int offsets[] = {-8193, -8192, -1, 0, 1, 8191, 8192};
+    int bad = 0;
+    for (unsigned bit = 0; bit < 64; bit++) {
+        for (unsigned nz = 0; nz < 2; nz++) {
+            uint32_t op = 0x36000013u | (nz << 24) | ((bit & 31) << 19) | ((bit >> 5) << 31);
+            for (unsigned i = 0; i < sizeof offsets / sizeof *offsets; i++) {
+                int off = offsets[i], fits = off >= -8192 && off <= 8191;
+                uint32_t old = op | (123u << 5), insn = old;
+                bad |= hv_branch_retarget(&insn, off) != fits;
+                bad |= insn != (fits ? op | (((uint32_t)off & 0x3fffu) << 5) : old);
+            }
+        }
+    }
+    printf("test-bit branch range and bit selection: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
 
 /* The hot branch and its exit can straddle B's 128 MiB limit. Each word
    needs restoring independently, including a conditional close to the victim. */
@@ -38,7 +60,9 @@ static int test_eviction_branch_range(void) {
         {32, range + 32, range + 33, 0x14000000, 1, 0},
         {64, range + 65, range + 64, 0x14000000, 0, 1},
         {96, range + 110, range + 109, 0x54000000, 0, 0},
-        {split - 16, split + 8, split + 7, 0x54000000, 1, 1}
+        {split - 16, split + 8, split + 7, 0x54000000, 1, 1},
+        {split - 8176, split + 17, split + 16, 0xb6380002, 1, 1}, /* TBZ x2, #39 */
+        {split - 8177, split + 25, split + 24, 0x37900001, 1, 0} /* TBNZ w1, #18 */
     };
     int bad = 0;
     for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
@@ -63,7 +87,7 @@ static int test_eviction_branch_range(void) {
         bad |= m.slots[i] != 0 || m.slot_tseg[i] != 0 || m.jit.base[cases[i].site] != 0x14000004 ||
                m.jit.base[cases[i].hot] != hot_branch;
     }
-    bad |= m.stats.evict_unchained != 4 || m.stats.evict_slot_only != 1;
+    bad |= m.stats.evict_unchained != sizeof cases / sizeof *cases || m.stats.evict_slot_only != 1;
     hv_machine_free(&m);
     printf("eviction at branch range limits: %s\n", bad ? "FAIL" : "ok");
     return bad;
@@ -164,7 +188,7 @@ int main(void) {
     uint64_t sp = (uint64_t)(uintptr_t)stack + 32768;
 
     m.trace = getenv("HV_TRACE") != NULL;
-    int failed = test_eviction_branch_range() + test_incoming_slots();
+    int failed = test_bit_branch_range() + test_eviction_branch_range() + test_incoming_slots();
     size_t count = sizeof programs / sizeof programs[0];
     for (size_t i = 0; i < count; i++) {
         const TestProgram *p = &programs[i];

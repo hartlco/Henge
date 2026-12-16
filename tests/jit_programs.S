@@ -111,6 +111,21 @@ PROGRAM condbr
 11:
 END condbr
 
+// Run the same taken edges again after chaining. Both the W and X forms
+// must keep their tested bit, even when the new target is very close.
+PROGRAM bit_chain
+    mov x0, #0
+    mov x1, #0x40000
+    mov x2, #0x100000000
+    mov x3, #4
+0:  tbnz w1, #18, 1f
+    orr x0, x0, #1
+1:  tbz x2, #39, 2f
+    orr x0, x0, #2
+2:  subs x3, x3, #1
+    b.ne 0b
+END bit_chain
+
 PROGRAM csel_ops
     cmp x1, x2
     csel x0, x3, x4, lt

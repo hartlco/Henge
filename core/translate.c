@@ -2289,10 +2289,14 @@ static void patch_branch(uint32_t *w, int64_t off) {
 /* The hot-part branch at `at` to the next cold word. TBZ and TBNZ reach only 32 KB, so they
    go through one word at the end of the hot part. */
 static uint32_t link_site(Emit *e, uint32_t at) {
-    if (!e->flat && (e->hot[at] & 0x7e000000) == 0x36000000) {
-        uint32_t v = e->other_n++;
-        if (v < MAX_WORDS) e->hot[v] = B_OP;
-        patch_branch(&e->hot[at], (int64_t)v - at);
+    if ((e->hot[at] & 0x7e000000) == 0x36000000) {
+        uint32_t v = e->flat ? e->n : e->other_n;
+        if (v >= MAX_WORDS || !hv_branch_retarget(&e->hot[at], (int64_t)v - at)) {
+            e->overflow = 1;
+            return at;
+        }
+        if (e->flat) return at;
+        e->hot[e->other_n++] = B_OP;
         at = v;
     }
     link_here(e, at, 0);
@@ -2647,16 +2651,13 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
 
 uint32_t hv_translate_last_words(void) { return E.flat ? E.pool_at : E.nhot; } /* hot words (no pool) of this thread's last block */
 
-/* A B, B.cond, CBZ or CBNZ now going off words away, if it reaches. 1 if it does. */
+/* Link or undo a branch only if the displacement in words fits.
+   TBZ/TBNZ use imm14, leaving bits 23:19 for the tested bit number. */
 int hv_branch_retarget(uint32_t *w, int64_t off) {
-    uint32_t op = *w;
-    if ((op & 0x7c000000) == B_OP) {
-        if (off < -(1 << 25) || off >= (1 << 25)) return 0;
-        *w = (op & 0xfc000000) | (off & 0x3ffffff);
-        return 1;
-    }
-    if (off < -(1 << 18) || off >= (1 << 18)) return 0;
-    *w = (op & ~(0x7ffffu << 5)) | (uint32_t)(off & 0x7ffff) << 5;
+    int limit = (*w & 0x7c000000) == B_OP ? 1 << 25 :
+                (*w & 0x7e000000) == 0x36000000 ? 1 << 13 : 1 << 18;
+    if (off < -limit || off >= limit) return 0;
+    patch_branch(w, off);
     return 1;
 }
 
