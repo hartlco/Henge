@@ -122,6 +122,60 @@ static int test_incoming_slots(void) {
     return bad;
 }
 
+/* With no request the linked back edge should finish the loop inside hv_enter.
+   With a request it must leave after one iteration, at the guest's choice of PC.
+   Both paths give the same final state through hv_run, even if every iteration
+   takes an unnecessary trip through the dispatcher. */
+static int test_hoisted_loops(uint64_t sp) {
+    static const uint32_t loops[][2] __attribute__((aligned(64))) = {
+        {0xf1000463u, 0x54ffffe1u}, /* subs x3,x3,#1; b.ne .-4 */
+        {0xf1000463u, 0xb5ffffe3u}, /* subs x3,x3,#1; cbnz x3,.-4 */
+        {0xf1000463u, 0x3707ffe3u}, /* subs x3,x3,#1; tbnz x3,#0,.-4 */
+    };
+    static HvMachine m;
+    static HvCpu cpu;
+    if (hv_machine_init(&m, 4 << 20)) return 1;
+    m.chain = 1;
+    int bad = 0;
+    int flat = hv_knob[HV_K_TEST2], hoist = hv_knob[HV_K_HOIST];
+    hv_knob[HV_K_HOIST] = 1;
+    for (int layout = 0; layout <= 1; layout++) {
+        hv_knob[HV_K_TEST2] = layout;
+        for (size_t i = 0; i < sizeof loops / sizeof *loops; i++) {
+            uintptr_t va = (uintptr_t)loops[i];
+            HvBlock b = {.va = va, .pa = va, .gen = m.jit_gen};
+            m.stop_pc = va + 8;
+            if (hv_translate_block(&m, &b, loops[i], 2)) {
+                bad++;
+                continue;
+            }
+            for (int request = 0; request <= 1; request++) {
+                for (int count = 1; count <= 2; count++) {
+                    hv_cpu_reset(&cpu, &m);
+                    seed_cpu(&cpu, 73, sp);
+                    cpu.x[3] = count;
+                    cpu.exit_req = request;
+                    uint64_t x0 = cpu.x[0], x1 = cpu.x[1];
+                    hv_enter(&cpu, b.code);
+                    uint64_t left = request && count == 2;
+                    if (cpu.x[3] != left || cpu.pc != (left ? va : va + 8) ||
+                        cpu.nzcv != (left ? 0x20000000u : 0x60000000u) ||
+                        cpu.x[0] != x0 || cpu.x[1] != x1) {
+                        printf("loop %zu flat=%d request=%d count=%d: wrong state at first exit\n",
+                               i, layout, request, count);
+                        bad++;
+                    }
+                }
+            }
+        }
+    }
+    hv_knob[HV_K_TEST2] = flat;
+    hv_knob[HV_K_HOIST] = hoist;
+    hv_machine_free(&m);
+    printf("hoisted loop exits: %s\n", bad ? "FAIL" : "ok");
+    return bad;
+}
+
 /* Enter the fallback stubs directly so a short host branch cannot skip them. */
 static int test_chain_stubs(HvMachine *m, uint64_t sp) {
     uint32_t ids[2], n = 0;
@@ -206,6 +260,7 @@ int main(void) {
         }
     }
     failed += test_chain_stubs(&m, sp);
+    failed += test_hoisted_loops(sp);
     /* PAC: compare against the inputs, with canonical pointers in the registers. */
     {
         static HvCpu init, jit;

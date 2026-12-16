@@ -43,7 +43,7 @@ typedef struct {
     uint8_t cold; /* the instruction is in the cold part */
 } LitFix;
 
-enum { OOL_EXIT, OOL_SLOW, OOL_SYS, OOL_MRS, OOL_MSR, OOL_GROUP };
+enum { OOL_EXIT, OOL_SLOW, OOL_SYS, OOL_MRS, OOL_MSR, OOL_GROUP, OOL_CHECK };
 
 typedef struct {
     uint32_t at;        /* the branch that jumps here */
@@ -845,18 +845,28 @@ static void put_exit_to(Emit *e, uint64_t va) { /* to the dispatcher at va, gues
     put(e, BR_X(1));
 }
 
-static void put_hoisted_check(Emit *e, uint32_t bare, uint64_t target, uint64_t pc) {
-    put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 15); /* ldr w15, [x28, #exit_req] */
-    uint32_t to_req = e->n;
-    put(e, 0x35000000u | 15);                                         /* cbnz w15, asked (below) */
-    int p0 = e->in_cold;
-    if (!p0) cold_on(e);
-    link_here(e, to_req, p0);
+static void put_requested_exit(Emit *e, uint32_t bare, uint64_t target, uint64_t pc) {
     uint32_t to_taken = e->n;
     put(e, bare);                                                     /* the guest's condition: taken? */
     put_exit_to(e, pc + 4);
     patch_branch(&e->w[to_taken], (int64_t)e->n - to_taken);
     put_exit_to(e, target);
+}
+
+static void put_hoisted_check(Emit *e, uint32_t bare, uint64_t target, uint64_t pc) {
+    put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 15); /* ldr w15, [x28, #exit_req] */
+    uint32_t to_req = e->n;
+    put(e, 0x35000000u | 15);                                         /* cbnz w15, asked (below) */
+    if (e->flat) {
+        /* No separate cold buffer: defer the requested exit so the common
+           path falls through to the guest branch, never into the exit. */
+        put_ool(e, (Ool){.kind = OOL_CHECK, .insn = bare, .pc = target});
+        return;
+    }
+    int p0 = e->in_cold;
+    if (!p0) cold_on(e);
+    link_here(e, to_req, p0);
+    put_requested_exit(e, bare, target, pc);
     if (!p0) cold_off(e);
 }
 
@@ -2316,6 +2326,10 @@ static void emit_ool(Emit *e) {
             plink(e, e->n - 1, 1, o->retry, 0);
         }
         uint32_t site_at = link_site(e, o->at);
+        if (o->kind == OOL_CHECK) {
+            put_requested_exit(e, o->insn, o->pc, o->site);
+            continue;
+        }
         if (o->recheck) { /* the fast check refuses a page's last 15 bytes: check exactly, and go back if it fits */
             put(e, LDR_X(o->u, o->t, o->tag_off));
             put(e, SUB_X(o->u, o->addr, o->u));
