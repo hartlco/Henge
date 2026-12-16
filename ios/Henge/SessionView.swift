@@ -892,7 +892,7 @@ struct SessionView: View {
                     Button("Type the Undo Command") {
                         typeDetailsCommand(Sharing.unlightenCommand)
                     }
-                    Text("Less drawing for the emulated CPUs: window and Dock animations, desktop widgets, the screen saver and a moving wallpaper go. Open Terminal on the Mac, tap the button and press Return, then log out and back in. Also turn on Reduce Motion and Reduce Transparency in the Mac's System Settings, Accessibility. Undo puts it back, apart from the wallpaper. Needs the Mac's keyboard layout to be U.S.")
+                    Text("Lighter macOS shortens window, Dock, Quick Look and Launchpad effects, hides desktop widgets, turns off the screen saver and sets a still wallpaper. Undo leaves the wallpaper in place.\n\nUse the U.S. keyboard layout in the Mac. Open Terminal, tap a button above and press Return. Log out and back in. Check Reduce Motion and Reduce Transparency in System Settings under Accessibility.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 SequoiaAudioSection(typeCommand: typeDetailsCommand)

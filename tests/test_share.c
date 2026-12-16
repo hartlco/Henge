@@ -68,6 +68,26 @@ static int sleep_reply(const char *query) {
     return http("POST", path, "X-Henge-Helper: 1.test\r\n", NULL, 0, NULL, 0, NULL, NULL);
 }
 
+/* Test the actual scripts returned to the Mac. PATH prevents the test shell
+   from finding defaults, osascript, killall or any other host utility. */
+static void check_lighter(void) {
+    char *on = NULL, *off = NULL;
+    size_t n, m;
+    int ok = http("GET", "/.henge/lighten", NULL, NULL, 0, NULL, 0, &on, &n) == 200 &&
+             http("GET", "/.henge/unlighten", NULL, NULL, 0, NULL, 0, &off, &m) == 200;
+    check("Lighter scripts served", ok);
+    if (ok) {
+        FILE *sh = popen("/usr/bin/env -i PATH=/dev/null /bin/sh -s", "w");
+        if (sh) {
+            fprintf(sh, "lighten() {\n%s\n}\nunlighten() {\n%s\n}\n. ./tests/test_lighter.sh\n", on, off);
+            ok = pclose(sh) == 0;
+        } else ok = 0;
+        check("Lighter saves and restores window effects", ok);
+    }
+    free(on);
+    free(off);
+}
+
 typedef struct Poll {
     uint64_t seq, applied;
     int status;
@@ -112,6 +132,7 @@ int main(void) {
     fclose(f);
     check("server starts", hv_share_start(folder, sock_path, NULL, NULL, NULL) == 0);
     hv_share_set_helper(helper, "1.test");
+    check_lighter();
 
     const char *tag = "X-Henge-Helper: 1.test\r\n";
     check("preview requires helper header", http("POST", HV_PREVIEW_PATH, NULL, "{}", 2, NULL, 0, NULL, NULL) == 400);

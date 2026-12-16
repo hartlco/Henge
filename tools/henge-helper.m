@@ -949,15 +949,21 @@ static NSString *run(NSString *command) {
     [self refreshSIP];
     // macOS lets the script write Reduce Motion and Reduce Transparency only with SIP off (host/share.c, lighten_script).
     BOOL access = [self serviceAllowed];
-    NSString *text = on ? (access ? @"Window and Dock animations, desktop widgets and the screen saver come back, and Reduce Motion and Reduce "
-                                    @"Transparency go off if Lighter macOS turned them on. Log out and back in for all of it to take effect."
-                                  : @"Window and Dock animations, desktop widgets and the screen saver come back. Log out and back in for all of it "
-                                    @"to take effect. Reduce Motion and Reduce Transparency stay as they are in System Settings, Accessibility.")
-                 : access ? @"Less drawing for the emulated CPUs: window and Dock animations, desktop widgets, the screen saver and a moving wallpaper "
-                            @"go, and Reduce Motion and Reduce Transparency go on. Log out and back in for all of it to take effect."
-                          : @"Less drawing for the emulated CPUs: window and Dock animations, desktop widgets, the screen saver and a moving wallpaper "
-                            @"go. Log out and back in for all of it to take effect. Also turn on Reduce Motion and Reduce Transparency in System "
-                            @"Settings, Accessibility: Henge Helper can set them only with Henge's System Integrity Protection setting off.";
+    NSString *effects = on ? @"Window animations, desktop widgets and the screen saver come back. Henge restores the minimize, Launchpad and "
+                             @"Quick Look effects unless you changed them again. The wallpaper stays as it is."
+                           : @"Henge switches Genie to Scale and shortens the default animations for closing Quick Look and using Launchpad "
+                             @"where available. It reduces other window animations, hides desktop widgets, turns off the screen saver "
+                             @"and sets a still wallpaper.";
+    NSString *motion;
+    if (on) {
+        motion = access ? @"Reduce Motion and Reduce Transparency turn off if Henge turned them on."
+                        : @"Reduce Motion and Reduce Transparency stay as they are.";
+    } else {
+        motion = access ? @"Henge also turns on Reduce Motion and Reduce Transparency."
+                        : @"You can turn on Reduce Motion and Reduce Transparency in System Settings under Accessibility. "
+                          @"System Integrity Protection prevents Henge from setting them here.";
+    }
+    NSString *text = [NSString stringWithFormat:@"%@\n\n%@ Log out and back in for all changes to take effect.", effects, motion];
     if ([self alert:on ? @"Turn off Lighter macOS?" : @"Turn on Lighter macOS?" text:text buttons:@[ on ? @"Turn Off" : @"Turn On", @"Cancel" ]] !=
         NSAlertFirstButtonReturn)
         return;
