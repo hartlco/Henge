@@ -6,6 +6,7 @@
 #include "translate.h"
 
 DECLARE_PROGRAM(single);
+DECLARE_PROGRAM(load_forward);
 DECLARE_PROGRAM(stolen_mem);
 DECLARE_PROGRAM(pairs);
 DECLARE_PROGRAM(simd_mem);
@@ -23,7 +24,7 @@ extern const char mem_programs_begin[], mem_programs_finish[];
 static const TestProgram programs[] = {
     TEST_PROGRAM(single), TEST_PROGRAM(stolen_mem), TEST_PROGRAM(pairs),   TEST_PROGRAM(simd_mem),
     TEST_PROGRAM(exclusive), TEST_PROGRAM(atomics),  TEST_PROGRAM(literal), TEST_PROGRAM(loops), TEST_PROGRAM(epilogue),
-    TEST_PROGRAM(dczva), TEST_PROGRAM(pageend), TEST_PROGRAM(groups),
+    TEST_PROGRAM(dczva), TEST_PROGRAM(pageend), TEST_PROGRAM(groups), TEST_PROGRAM(load_forward),
 };
 
 #define DATA_SIZE 65536
@@ -177,12 +178,14 @@ int main(void) {
     build_page_tables();
     m.trace = getenv("HV_TRACE") != NULL;
 
-    static const char *mode_names[] = {"C slow path", "fast path", "fast path, MMU on", "fast path, EL0"};
+    static const char *mode_names[] = {"C slow path", "fast path", "fast path, MMU on", "fast path, EL0", "EL0 + forwarding"};
     size_t count = sizeof programs / sizeof programs[0];
     int failed = 0;
     static uint8_t native_data[DATA_SIZE];
-    for (int mode = 0; mode < 4; mode++) {
+    uint64_t original_words = 0;
+    for (int mode = 0; mode < 5; mode++) {
         m.slow_mem = mode == 0;
+        if (mode >= 3) hv_knob[HV_K_LOAD_FORWARD] = mode == 4;
         hv_flush_blocks(&m);
         for (size_t i = 0; i < count; i++) {
             const TestProgram *p = &programs[i];
@@ -197,9 +200,20 @@ int main(void) {
             m.stats_interval = 1000000; /* counts helper calls; never long enough to print */
             HvStats before, after;
             hv_stats_total(&m, &before);
-            int bad = run_jit(&m, p, &init, &jit, mode == 2 ? mmu_on : mode == 3 ? mmu_on_el0 : NULL);
+            int bad = run_jit(&m, p, &init, &jit, mode == 2 ? mmu_on : mode >= 3 ? mmu_on_el0 : NULL);
             hv_stats_total(&m, &after);
             m.stats_interval = 0;
+            /* Both EL0 modes must agree with hardware, including a load split
+               across pages. Also make sure the hot path actually shortened. */
+            if (p->start == (const void *)load_forward && mode >= 3 && !m.trace &&
+                !hv_knob[HV_K_TEST3] && !hv_knob[HV_K_PREDSTAT]) {
+                uint64_t words = after.words_inline - before.words_inline;
+                if (mode == 3) original_words = words;
+                else if (words >= original_words || after.helper[HV_OP_MEM] == before.helper[HV_OP_MEM]) {
+                    printf("  expected fewer inline words (%llu -> %llu) and a split load\n", original_words, words);
+                    bad = 1;
+                }
+            }
             if (!bad) bad = compare_cpus(p->name, &native, &jit);
             for (size_t off = 0; off < DATA_SIZE && !bad; off += 8)
                 if (memcmp(native_data + off, data + off, 8) != 0) {
@@ -218,7 +232,7 @@ int main(void) {
     hv_machine_add_mmio(&m, 0x20000000, 0x1000, NULL, dev_read, dev_write, "test device");
     m.slow_mem = 0;
     failed += test_mmio(&m);
-    printf("%zu programs x 4 modes + mmio, %d failures, %llu chained exits\n", count, failed,
+    printf("%zu programs x 5 modes + mmio, %d failures, %llu chained exits\n", count, failed,
            (unsigned long long)m.stats.chained);
     return failed != 0;
 }

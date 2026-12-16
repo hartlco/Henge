@@ -60,6 +60,7 @@ typedef struct {
     uint64_t site;      /* guest PC of the instruction that branches out of line */
     uint32_t retry;     /* loads and stores: where their translation starts, to run again after a refill */
     uint32_t rflags;    /* hv_tlb_refill's flags for it (0: no refill, straight to the helper) */
+    uint8_t result;     /* forwarded guest load result to reload after a full helper return */
     uint8_t plain;      /* exits: an ordinary branch (see put_branch_exit); 2: one whose exit_req check is done already */
     uint8_t reload;     /* loads and stores: register + 1 whose load from the HvCpu the hot part left out (0: none) */
     uint32_t reload_slot; /* its HvCpu offset: the refill's way back loads it before running the access again */
@@ -118,8 +119,9 @@ typedef struct {
     int32_t goff[HV_MAX_BLOCK_INSNS];   /* the access's address minus the base at the group's first */
     uint32_t after[HV_MAX_BLOCK_INSNS]; /* where each instruction's translation ends */
     const uint32_t *code;               /* guest instructions from the block start */
+    uint32_t code_count;
     uint32_t cur_i;
-    uint32_t copy_live;                 /* guest x6, x7 or x15 still in its own host register after copied instructions */
+    uint32_t copy_live;                 /* guest x6, x7 or x15 still in its own host register after a copy or load */
     uint32_t mem_live;                  /* copy_live as the load or store being translated found it */
     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
     int u_live, u_prev;                 /* slot + 1 when x15 holds that group's addend after the last instruction */
@@ -624,6 +626,18 @@ static uint32_t slot_of(int reg) {
 }
 
 /* ---- instruction groups ---- */
+
+/* Field zero is Rd. Looking only for explicit sources can miss a read
+   of the old destination, which just leaves the ordinary reload in place. */
+static int next_copy_reads(const Emit *e, uint32_t reg) {
+    if (e->cur_i + 1 >= e->code_count) return 0;
+    uint32_t next = e->code[e->cur_i + 1];
+    if (hv_classify(next) != HV_INSN_COPY) return 0;
+    uint32_t fields = hv_gpr_fields(next);
+    for (int f = 1; f < 4; f++)
+        if ((fields & (1u << f)) && hv_field_reg(next, f) == reg) return 1;
+    return 0;
+}
 
 static void translate_copy(Emit *e, uint32_t insn) {
     uint32_t fields = hv_gpr_fields(insn);
@@ -1135,7 +1149,7 @@ static void put_stream_loop(Emit *e, const uint32_t *code, uint32_t n, uint32_t 
 /* Ends the block (returns 1), or 0 for a conditional branch the block goes on past. */
 static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     if ((insn & 0x7c000000) == 0x14000000) { /* B, BL */
-        uint64_t target = pc + (sext(insn & 0x3ffffff, 26) << 2);
+        uint64_t target = pc + sext(insn & 0x3ffffff, 26) * 4;
         if (insn >> 31) {
             if (use_ras(e)) put_call(e, pc + 4);
             else put_const_to(e, 30, pc + 4);
@@ -1163,7 +1177,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     }
     /* CBZ/CBNZ (imm19) and TBZ/TBNZ (imm14) */
     int tb = (insn & 0x7e000000) == 0x36000000;
-    uint64_t target = pc + (tb ? sext((insn >> 5) & 0x3fff, 14) << 2 : sext((insn >> 5) & 0x7ffff, 19) << 2);
+    uint64_t target = pc + (tb ? sext((insn >> 5) & 0x3fff, 14) : sext((insn >> 5) & 0x7ffff, 19)) * 4;
     uint32_t bare = tb ? insn & ~(0x3fffu << 5) : insn & ~(0x7ffffu << 5);
     int rt = insn & 0x1f;
     if (!is_stolen(rt)) {
@@ -1484,6 +1498,17 @@ static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
     if (rs_stolen) put(e, LDR_X(rs, 28, slot_of(op.rs)));
     /* Only RMW forms have an Rs; elsewhere bits 20..16 are immediate bits. */
     int plain_load = op.load && !rmw && !hv_knob[HV_K_TEST3]; /* it only overwrites them */
+    /* A byte comparison in a deflate match search often consumes the result
+       immediately. Keep x6/x7/x15 in their own registers for the copy, still
+       writing the canonical guest slot. A helper may clobber all three. */
+    if (hv_knob[HV_K_LOAD_FORWARD] == 1 && plain_load && !op.vec && !role &&
+        op.kind == HV_MEM_SINGLE && is_free(op.rt) && !e->flags &&
+        (op.mode == HV_ADDR_OFFSET || op.mode == HV_ADDR_REG) &&
+        slow != ~0u && e->ool[slow].rflags && next_copy_reads(e, op.rt)) {
+        rt = op.rt;
+        e->copy_live = 1u << rt;
+        e->ool[slow].result = (uint8_t)rt;
+    }
     if (rt_stolen && !plain_load && !(rmw && rs_stolen && rt == rs)) put(e, LDR_X(rt, 28, slot_of(op.rt)));
     if (rt2_stolen && rt2 != rt && !plain_load) put(e, LDR_X(rt2, 28, slot_of(op.rt2)));
 
@@ -2351,6 +2376,7 @@ static void emit_ool(Emit *e) {
             put(e, MOV_X(7, o->addr));
             unspill(e, o->restore, o->nrestore);
             put_helper_refill(e, o->pc, o->insn, o->rflags, retry);
+            if (o->result) put(e, LDR_X(o->result, 28, slot_of(o->result)));
             put(e, B_OP);
             plink(e, e->n - 1, 1, o->join, 0);
             continue;
@@ -2605,6 +2631,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     /* No prologue: hv_enter, chained exits and the indirect-branch cache all
        enter with guest x0 and x1 live. */
     uint32_t max = avail < HV_MAX_BLOCK_INSNS ? avail : HV_MAX_BLOCK_INSNS;
+    e->code_count = max;
     /* A rejected call resumes at the first ordinary instruction, including
        on chained entries. No extra guest instructions or permanent patch. */
     if ((hv_knob[HV_K_NATIVE_CALLS] == 1 || hv_knob[HV_K_PROFILE_VIMAGE] == 1) &&

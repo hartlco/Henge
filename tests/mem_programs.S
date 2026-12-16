@@ -52,6 +52,26 @@ PROGRAM single
     ldp x5, x6, [x3]
 END single
 
+// Scratch registers double as the guest's load results. Exercise immediate
+// consumers, a load that overwrites its own base, and the full helper path.
+PROGRAM load_forward
+    add x6, x0, #400
+    ldrb w7, [x6]
+    cmp w7, w4
+    cset w10, lo
+    ldurb w6, [x6, #-1]
+    eor w11, w6, w7
+    mov x12, #16381
+    ldr x15, [x0, x12]
+    add x13, x15, x11
+    mov x15, #31
+    ldrsb x15, [x0, x15]
+    madd x14, x13, x11, x15
+    ldrh w6, [x0, #24]
+    add x7, x6, x18
+    str x7, [x0, #64]
+END load_forward
+
 PROGRAM stolen_mem
     add x28, x0, #512
     str x18, [x28]

@@ -54,7 +54,8 @@ The [vImage workload study](vimage-convert.md) measures where real Mac
 frameworks use a converter and how calls differ from one task to another.
 The [framework survey](frameworks.md) isolates a JPEG pixel mismatch
 and checks Image I/O, Core ML, Vision, Accelerate and compression calls
-in everyday tasks.
+in everyday tasks. The [streaming study](streaming-compression.md)
+checks where ZIP spends time and tests a translator change for deflate.
 
 ## Reproduce the comparison
 

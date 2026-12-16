@@ -17,8 +17,11 @@ indexed read normally translates its guest address separately.
 With `HV_GROUPS=1 HV_JIT_GATHER=1`, the [translator](../core/translate.c)
 can check a 512-byte range once and use the resulting host base for
 multiple 16-bit reads. No guest library addresses or symbols are needed.
-`HV_JIT_GATHER` defaults to zero. The normal iPad configuration already
-enables memory groups. The Mac command-line host needs `HV_GROUPS=1`.
+Starting with iPad build 238, both are on by default. To compare, shut
+down the virtual Mac, put `HV_JIT_GATHER=0` on its own line in
+**Files → On My iPad → Henge → henge-env.txt**, and start the Mac.
+Remove that line and restart the Mac to restore the default. The Mac
+command-line host still requires both settings to opt in.
 
 * Each unsigned halfword load has an X-register index. The last writer
   must prove a value from 0 to 255 via a mask or a non-wrapping extract
@@ -71,11 +74,68 @@ median of the four adjacent percentage changes was only −0.5% on Mac
 and −0.6% on iPad. Packing won four of eight Mac pairs and five of eight
 iPad pairs. Neither result supports a general browsing or packing claim.
 
-Keep the option off by default while testing more programs and guest
-versions. The timed workloads use generated content. They do not measure
+These initial workloads used generated content. They did not measure
 Capture One, subjective scrolling smoothness, battery life or sustained
-performance. A useful next test is a document and image export session
-that also tracks translation cache pressure and frame times.
+performance.
+
+## Retest with the build 237 defaults
+
+The M5 ran the published 237 app and its macOS 15.8.3 guest. Both
+indexed SIMD and JPEG byte reads stayed on. Only `HV_JIT_GATHER` varied.
+We used the paired order below and its reverse in one boot, with a
+five-second pause after each acknowledged change. Each trial primed
+PDFKit, timed three batches and ran the AppKit text client once.
+The [timings](color-daily.csv) include all trials, including slow
+exports and a 2.74 s text run with the option enabled.
+
+| Guest task | Off (ms) | On (ms) | Faster pairs |
+| --- | ---: | ---: | ---: |
+| Search, zoom and render the illustrated PDF | 336.20 | 311.90 | 8/8 |
+| Extract text and render six pages of the Mac's license PDF | 125.68 | 124.85 | 5/8 |
+| Quick Look thumbnails of 12 JPEGs | 242.50 | 236.50 | 5/8 |
+| Resize and convert 12 JPEGs to sRGB with sips | 297.50 | 289.50 | 7/8 |
+| Edit and scroll text | 1,194.28 | 1,190.57 | 3/8 |
+
+These are medians of the trial medians. The illustrated PDF took 7.2%
+less time. The smaller changes are less conclusive. After each trial,
+all 48 normalized pixel hashes matched the first trial in that pass
+(18 illustrated PDF renders, six license pages, 12 exports and 12
+thumbnails). Quick Look and sips measurements include process launch.
+The commands exercise system services and libraries without timing the
+Finder or Preview user interfaces.
+
+Thermal status stayed normal. The highest sampled translation cache
+occupancy was 282 MiB off and 338 MiB on, within the 512 MiB limit.
+The eviction counter stayed at 60 and there were no full cache flushes.
+Each switch clears translations, so these short tests cannot predict
+cache pressure during a long uninterrupted session.
+
+### Does editing get slower?
+
+One text run took twice as long as usual. We repeated the test with
+[per-edit timing](color-edits.csv) in four passes. Each trial primed the
+client, then ran four batches of 20 edits in a fresh process. Times cover
+the search, insertion, scroll and synchronous AppKit display. They exclude
+the 40 ms wait between edits and do not measure display scanout.
+
+| Input during the trial | Off, median / p95 (ms) | On, median / p95 (ms) |
+| --- | ---: | ---: |
+| No keyboard events | 23.53 / 33.02 | 24.22 / 34.72 |
+| Regular keyboard events | 6.82 / 9.38 | 6.78 / 9.27 |
+
+Each cell summarizes 640 edits, including the first layout in each window.
+Both conditions used the paired order and its reverse. Without keyboard
+events, Henge switched CPU scheduling classes at different times in
+different trials. Median total process time, including pacing, was 5.19 s
+off and 6.98 s on. This remains a concern for automated workloads.
+
+To keep Henge in the interactive scheduling class, the controller pressed
+and released Control at the start of the warm-up and four more times at
+1.5 s intervals. Median total time was 4.11 s off and 4.10 s on. Each
+setting had eight edits over 25 ms. In a separate instrumented Mac guest,
+two text runs each accounted for 3,072 fast reads across the VM. The
+illustrated PDF interval accounted for 84,934,596. These counts do not
+isolate scheduling from translation costs.
 
 ## Where the code runs
 
@@ -159,4 +219,25 @@ from the two guest logs, run the following on the host. Repeat
 
 ```sh
 python3 tests/report_jit.py --guest Mac first.log reverse.log > trials.csv
+```
+
+To repeat the build 237 comparison, use the same controller in `jit`
+mode with `HV_JIT_REFILL=1` and `HV_INDEXED_STREAMS=1`. Copy
+`bench_color_daily.sh` and `bench_text_steps.sh` alongside the daily
+client. Use a fresh session for each invocation. The licensed document
+stays on the guest. If the English license is absent, set
+`HENGE_DAILY_PDF` to a local PDF with six or more pages of text.
+
+```sh
+bash bench_color_daily.sh ./bench_daily > first-color.log
+HENGE_DAILY_REVERSE=1 bash bench_color_daily.sh ./bench_daily > reverse-color.log
+bash bench_text_steps.sh ./bench_daily > edits.log
+HENGE_DAILY_REVERSE=1 bash bench_text_steps.sh ./bench_daily > edits-reverse.log
+```
+
+On the host, run the following command to verify the two passes and
+write the individual timings.
+
+```sh
+python3 tests/report_color.py first-color.log reverse-color.log > color-daily.csv
 ```

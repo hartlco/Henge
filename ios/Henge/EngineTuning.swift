@@ -57,6 +57,10 @@ enum EngineTuning {
         "HV_FS_CACHE": "0",
         // An iPad measured 11% more frames with grouped accesses (one TLB check for several on one register, issue #164).
         "HV_GROUPS": "1",
+        // Share page checks for bounded color table reads (docs/jit-gather.md).
+        "HV_JIT_GATHER": "1",
+        // Keep a load result for the next instruction in loops such as deflate (docs/streaming-compression.md).
+        "HV_LOAD_FORWARD": "1",
         // Image loops measured on the M5 iPad (docs/image-paths.md). Each can be disabled in henge-env.txt.
         "HV_INDEXED_STREAMS": "1", // indexed SIMD loops used by vImage channel shuffles
         "HV_JIT_REFILL": "1",      // grouped byte reads used by the JPEG decoder

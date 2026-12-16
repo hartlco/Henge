@@ -166,6 +166,40 @@ static void verifyExports(void) {
     }
 }
 
+// Exercise the guest's own typeset PDF as a control alongside our color-heavy fixture.
+// Keep rendering times separate from checksumming and from launching the client.
+static void document(BOOL verify) {
+    NSString *path = NSProcessInfo.processInfo.environment[@"HENGE_DAILY_PDF"] ?:
+        @"/Library/Documentation/License.lpdf/Contents/Resources/English.lproj/License.pdf";
+    PDFDocument *doc = [[PDFDocument alloc] initWithURL:[NSURL fileURLWithPath:path]];
+    CHECK(doc.pageCount >= 6);
+    for (NSUInteger i = 0; i < 6; i++) @autoreleasepool {
+        PDFPage *p = [doc pageAtIndex:i];
+        CHECK(p.string.length);
+        uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+        NSImage *zoom = [p thumbnailOfSize:NSMakeSize(1224, 1584) forBox:kPDFDisplayBoxMediaBox];
+        CGImageRef image = [zoom CGImageForProposedRect:NULL context:nil hints:nil];
+        CHECK(image && CGImageGetWidth(image) && CGImageGetHeight(image));
+        if (verify) fingerprint(image);
+        else printf("page %lu %.3f ms\n", (unsigned long)i,
+                    (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start) / 1e6);
+    }
+}
+
+static void verifyThumbnails(void) {
+    for (int i = 0; i < Count; i++) @autoreleasepool {
+        NSString *file = [@"quick" stringByAppendingPathComponent:[photo(i).lastPathComponent
+                                                                    stringByAppendingPathExtension:@"png"]];
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:file], NULL);
+        CHECK(src);
+        CGImageRef image = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+        CHECK(image && CGImageGetWidth(image) == 256 && CGImageGetHeight(image));
+        fingerprint(image);
+        CGImageRelease(image);
+        CFRelease(src);
+    }
+}
+
 static void pump(double duration) {
     [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:duration]];
 }
@@ -180,7 +214,7 @@ static NSWindow *show(NSView *view) {
     return w;
 }
 
-static void editText(void) {
+static void editText(BOOL measureEdits) {
     NSString *s = [NSString stringWithContentsOfFile:@"assets/trip.txt" encoding:NSUTF8StringEncoding error:NULL];
     CHECK(s.length > 8000);
     NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 760, 540)];
@@ -192,17 +226,22 @@ static void editText(void) {
     NSWindow *w = show(scroll);
     v.string = s;
     v.font = [NSFont systemFontOfSize:15];
+    uint64_t elapsed[20];
     for (int i = 0; i < 20; i++) {
+        uint64_t start = measureEdits ? clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) : 0;
         NSRange found = [v.string rangeOfString:@"Friday"];
         CHECK(found.location != NSNotFound);
         [v insertText:@"Saturday" replacementRange:found];
         [v scrollRangeToVisible:found];
         [w displayIfNeeded];
+        if (measureEdits) elapsed[i] = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start;
         pump(.04);
     }
     CHECK([v.string componentsSeparatedByString:@"Saturday"].count == 21);
     CHECK([v.layoutManager usedRectForTextContainer:v.textContainer].size.height > scroll.bounds.size.height);
     [w close];
+    if (measureEdits)
+        for (int i = 0; i < 20; i++) printf("edit %d %.3f ms\n", i, elapsed[i] / 1e6);
 }
 
 /* Exercise WebKit rendering and its content process without using a browser
@@ -285,8 +324,14 @@ int main(int argc, char **argv) {
             else if (snapshots || [mode isEqual:@"web"]) browse(snapshots);
             else if ([mode isEqual:@"pdf"]) readPDF(NO);
             else if ([mode isEqual:@"pdf-check"]) readPDF(YES);
+            else if ([mode isEqual:@"document"]) document(NO);
+            else if ([mode isEqual:@"document-check"]) document(YES);
+            else if ([mode isEqual:@"thumbnails-check"]) verifyThumbnails();
             else if ([mode isEqual:@"verify"]) { readPDF(YES); verifyExports(); }
-            else if ([mode isEqual:@"text"]) editText();
+            else if ([mode isEqual:@"text"]) editText(NO);
+            else if ([mode isEqual:@"text-steps"]) {
+                for (int i = 0; i < 4; i++) @autoreleasepool { editText(YES); }
+            }
             else return 2;
         }
         printf("%s ok %.3f ms\n", argv[1], (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - start) / 1e6);
