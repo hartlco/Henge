@@ -1092,8 +1092,13 @@ static NSString *toolOutput(NSString *tool, NSString *action) {
     (void)sender;
     if (self.busy) return;
     self.checkingServices = self.busy = YES;
+    // Use the same live reading as the menu. Here csrutil can say enabled even with a custom configuration.
+    [self refreshSIP];
+    NSString *sip = self.sipKnown ? [NSString stringWithFormat:@"%@ (active configuration 0x%x)", self.sipLabel, self.sipConfig]
+                                  : @"System Integrity Protection: active configuration unavailable";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSString *report = toolOutput([NSBundle.mainBundle pathForResource:@"check-services" ofType:@"sh"], nil);
+        if (report.length) report = [NSString stringWithFormat:@"Henge Helper at report start — %@\n%@", sip, report];
         NSString *folder = self.fastFolder ? FastFolder : (self.mounted ? self.mountPoint : nil);
         NSDateFormatter *stamp = [NSDateFormatter new];
         stamp.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];

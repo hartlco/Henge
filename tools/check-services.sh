@@ -12,7 +12,6 @@ info="$(dirname "$0")/../Info.plist"
 if [ -f "$info" ]; then
     printf 'Helper on disk %s\n' "$(plutil -extract CFBundleVersion raw -o - "$info" 2>/dev/null || echo unknown)"
 fi
-csrutil status 2>/dev/null || printf 'SIP status unavailable.\n'
 gui="gui/$(id -u)"
 get_override() {
     [ -n "$1" ] || { printf 'unavailable'; return; }
