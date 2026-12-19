@@ -1240,6 +1240,14 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
     uint32_t size = insn >> 30;
     int rn = (insn >> 5) & 0x1f, rt = insn & 0x1f, rs = (insn >> 16) & 0x1f;
     int load = (insn >> 22) & 1;
+    /* With WZR/XZR the load discards its result, but STXR still has
+       to compare with the actual old value. The helper records that
+       value before discarding it. Saving rt here would record zero
+       and make an exchange on nonzero memory retry forever. */
+    if (load && rt == 31) {
+        put_helper(e, pc, insn, HV_OP_MEM);
+        return;
+    }
     if (!load && (rs == 31 || rs == rt || rs == rn)) { /* the status register is the CAS's compare value: keep these in C */
         put_helper(e, pc, insn, HV_OP_MEM);
         return;

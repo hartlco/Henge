@@ -10,6 +10,7 @@
 #include <pthread/qos.h>
 #include <signal.h>
 #include <limits.h>
+#include <math.h>
 #include <sys/ucontext.h>
 #include <stdio.h>
 #include <sys/mman.h>
@@ -52,6 +53,7 @@ static os_unfair_lock display_lock = OS_UNFAIR_LOCK_INIT;
 static CFTypeRef display_layer;
 static int display_layer_set;
 static _Atomic(HvPvgLite *) display_pvg; /* published only when the board is ready */
+static HvWayland *display_wayland; /* guarded by display_lock */
 static HvDisk disk = {.fd = -1, .wfd = -1, .rfd = -1}, aux = {.fd = -1, .wfd = -1, .rfd = -1};
 static int machine_created, signals_installed;
 static uint64_t boot_args_offset = UINT64_MAX;
@@ -244,6 +246,13 @@ static int find_boot_frame(HvBootDisplay *d) {
 }
 
 int hv_vm_boot_display(HvBootDisplay *d) {
+    if (board.linux_guest) {
+        d->pixels = board.ram + HV_LINUX_FB_OFFSET;
+        d->width = HV_LINUX_WIDTH;
+        d->height = HV_LINUX_HEIGHT;
+        d->stride = HV_LINUX_WIDTH * 4;
+        return 0;
+    }
     HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
     if (!pvg) return -1;
     const uint8_t *frame;
@@ -264,7 +273,7 @@ void hv_vm_set_poll(void (*poll)(void)) { extra_poll = poll; }
 
 const char *hv_vm_reason_name(int r) {
     switch (r) {
-    case HV_VM_EXIT_DISK: return "Henge couldn’t finish writing the Mac’s disks. Check available storage before starting it again";
+    case HV_VM_EXIT_DISK: return "Henge couldn’t finish writing the guest disk. Check available storage before starting it again";
     case HV_EXIT_HALT: return "halt";
     case HV_EXIT_WFI: return "wfi with nothing to wake it";
     case HV_EXIT_UNSUPPORTED: return "unsupported";
@@ -405,6 +414,19 @@ void hv_vm_set_display_layer(void *layer) {
     if (previous) CFRelease(previous);
 }
 
+void hv_vm_set_arch_layer(void *layer) {
+    os_unfair_lock_lock(&display_lock);
+    hv_wayland_set_layer(display_wayland, layer);
+    os_unfair_lock_unlock(&display_lock);
+}
+
+int hv_vm_arch_metal(void) {
+    os_unfair_lock_lock(&display_lock);
+    int active = hv_wayland_active(display_wayland);
+    os_unfair_lock_unlock(&display_lock);
+    return active;
+}
+
 uint64_t hv_vm_gpu_frames(void) {
     HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
     return pvg ? hv_pvg_lite_gpu_frames(pvg) : 0;
@@ -414,46 +436,7 @@ int hv_vm_display_off(void) {
     return hv_pvg_lite_display_off(atomic_load_explicit(&display_pvg, memory_order_acquire));
 }
 
-int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
-    if (machine_created) return fail(err, errlen, "The previous machine has not been released.");
-    if (primary_started) {
-        pthread_join(primary_thread, NULL);
-        primary_started = 0;
-    }
-    if (!c->rom || !c->disk || !c->aux) return fail(err, errlen, "The ROM, disk and auxiliary storage are all needed.");
-    atomic_store(&host_stop, 0);
-    atomic_store(&sleep_save_enabled, 0);
-    atomic_store(&sleep_save_status, 0);
-    atomic_store(&sleeping, AWAKE);
-    atomic_store(&wake_allowed, 1);
-    pending_wake = NULL;
-    atomic_store(&last_wake, NULL);
-    atomic_store(&wake_requested, 0);
-    atomic_store(&nudge_after_start, 0);
-    wake_display_on_start = 0;
-    hv_psci_take_held_jump(); /* no pending clock adjustment can cross machines */
-    machine_created = 1;
-    struct sigaction ill = {.sa_flags = SA_SIGINFO | SA_ONSTACK};
-    ill.sa_sigaction = on_ill;
-    if (!signals_installed) {
-        sigaction(SIGILL, &ill, &prior_ill);
-        sigaction(SIGBUS, &ill, &prior_bus);
-        sigaction(SIGSEGV, &ill, &prior_segv);
-        signals_installed = 1;
-    }
-    signal(SIGPIPE, SIG_IGN); /* a guest connection closing at the far end must not end the machine */
-    if (hv_disk_open(&disk, c->disk, 0, 0) != 0) return fail(err, errlen, "Cannot open the disk image.");
-    if (hv_disk_open(&aux, c->aux, c->aux_offset ? c->aux_offset : 16384, 0) != 0)
-        return fail(err, errlen, "Cannot open the auxiliary storage.");
-    size_t jit = c->jit_bytes ? c->jit_bytes : (size_t)768 << 20;
-    int r = c->jit_rx ? hv_machine_init_jit(&m, c->jit_rx, c->jit_rw, jit) : hv_machine_init(&m, jit);
-    if (r != 0) return fail(err, errlen, "Cannot set up the JIT region.");
-    m.log = c->log;
-    hv_scroll_trace_setup(&m);
-    m.gen_checks = getenv("HV_JIT_POISON") != NULL;
-    if (getenv("HV_SLOW_MEM")) m.slow_mem = 1; /* debugging: every load and store through the helper */
-    ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
-    m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK"); /* debugging: one CPU in guest code at a time */
+static int create_mac(const HvVmConfig *c, char *err, size_t errlen) {
     /* Every Mac reports a real Mac's identity (devices/platform.c, upstream's iDream port): a serial, board serial,
        model number and en0 address derived from the ECID (or chosen in the app), and one of Apple's models. */
     uint8_t mac[6];
@@ -510,8 +493,71 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     csr_va = csr_pa = csr_pa_vbar = 0;
     csr_scan_vbar = csr_scan_off = 0;
     csr_scan_done = csr_scan_logged = csr_dbg = 0;
+    return 0;
+}
+
+int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
+    if (machine_created) return fail(err, errlen, "The previous machine has not been released.");
+    if (primary_started) {
+        pthread_join(primary_thread, NULL);
+        primary_started = 0;
+    }
+    int is_linux = c->linux_image || c->linux_dtb;
+    if (is_linux && (!c->linux_image || !c->linux_dtb || !c->disk || c->rom || c->aux || c->installer))
+        return fail(err, errlen, "Arch Linux needs its own disk, kernel and device tree.");
+    if (!is_linux && (!c->rom || !c->disk || !c->aux)) return fail(err, errlen, "The ROM, disk and auxiliary storage are all needed.");
+    atomic_store(&host_stop, 0);
+    atomic_store(&sleep_save_enabled, 0);
+    atomic_store(&sleep_save_status, 0);
+    atomic_store(&sleeping, AWAKE);
+    atomic_store(&wake_allowed, 1);
+    pending_wake = NULL;
+    atomic_store(&last_wake, NULL);
+    atomic_store(&wake_requested, 0);
+    atomic_store(&nudge_after_start, 0);
+    wake_display_on_start = 0;
+    hv_psci_take_held_jump(); /* no pending clock adjustment can cross machines */
+    machine_created = 1;
+    struct sigaction ill = {.sa_flags = SA_SIGINFO | SA_ONSTACK};
+    ill.sa_sigaction = on_ill;
+    if (!signals_installed) {
+        sigaction(SIGILL, &ill, &prior_ill);
+        sigaction(SIGBUS, &ill, &prior_bus);
+        sigaction(SIGSEGV, &ill, &prior_segv);
+        signals_installed = 1;
+    }
+    signal(SIGPIPE, SIG_IGN); /* a guest connection closing at the far end must not end the machine */
+    if (hv_disk_open(&disk, c->disk, 0, 0) != 0) return fail(err, errlen, "Cannot open the disk image.");
+    if (is_linux) {
+        uint16_t magic = 0;
+        if (disk.size != (8ull << 30) || hv_disk_read(&disk, 1024 + 56, &magic, sizeof magic) || magic != 0xef53)
+            return fail(err, errlen, "The Arch disk has no recognizable ext4 filesystem. The disk was left unchanged.");
+    }
+    if (!is_linux && hv_disk_open(&aux, c->aux, c->aux_offset ? c->aux_offset : 16384, 0) != 0)
+        return fail(err, errlen, "Cannot open the auxiliary storage.");
+    size_t jit = c->jit_bytes ? c->jit_bytes : (size_t)768 << 20;
+    int r = c->jit_rx ? hv_machine_init_jit(&m, c->jit_rx, c->jit_rw, jit) : hv_machine_init(&m, jit);
+    if (r != 0) return fail(err, errlen, "Cannot set up the JIT region.");
+    m.log = c->log;
+    hv_scroll_trace_setup(&m);
+    m.gen_checks = getenv("HV_JIT_POISON") != NULL;
+    if (getenv("HV_SLOW_MEM")) m.slow_mem = 1; /* debugging: every load and store through the helper */
+    ncpus = is_linux ? HV_LINUX_CPUS : c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
+    m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK"); /* debugging: one CPU in guest code at a time */
+    if (is_linux) {
+        HvCfgParams cfg = {.nr_cpus = HV_LINUX_CPUS, .linux_guest = 1, .linux_share = c->linux_share,
+                           .omit_sound_device = c->omit_sound_device};
+        const uint8_t mac[6] = {0x02, 0x48, 0x45, 0x4e, 0x47, 0x45};
+        if (hv_vmapple_create(&board, &m, cpus, (uint64_t)HV_LINUX_RAM_MB << 20, &disk, NULL, &cfg, mac) != 0)
+            return fail(err, errlen, "Cannot allocate the Arch Linux machine.");
+        prefault_pending = dt_fixup_on = dt_fixup_pending = csr_want = 0;
+        if (hv_vmapple_boot_linux(&board, c->linux_image, c->linux_dtb, c->linux_initrd) != 0)
+            return fail(err, errlen, "Cannot load the Arch Linux kernel or device tree.");
+    } else if (create_mac(c, err, errlen) != 0) {
+        return -1;
+    }
     if (board.net && !c->no_net) {
-        if (hv_net_attach(&m, board.net) != 0) fprintf(stderr, "hengevm: user-mode network unavailable\n");
+        if (hv_net_attach(&m, board.net, !is_linux) != 0) fprintf(stderr, "hengevm: user-mode network unavailable\n");
         else net_on = 1;
     }
     sound_on = board.snd && !c->no_sound;
@@ -524,6 +570,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     os_unfair_lock_lock(&display_lock);
     if (display_layer_set && board.pvg) hv_pvg_lite_set_layer(board.pvg, (void *)display_layer);
     atomic_store_explicit(&display_pvg, board.pvg, memory_order_release);
+    display_wayland = board.wayland;
     os_unfair_lock_unlock(&display_lock);
     atomic_store(&input_stopping, 0);
     return 0;
@@ -539,6 +586,7 @@ void hv_vm_destroy(void) {
        queued GPU work; completion callbacks still need the GIC and RAM. */
     os_unfair_lock_lock(&display_lock);
     atomic_store_explicit(&display_pvg, NULL, memory_order_release);
+    display_wayland = NULL;
     os_unfair_lock_unlock(&display_lock);
     stop_input(0);
     hv_net_detach();
@@ -742,7 +790,7 @@ int hv_vm_disk_identity(char *out, size_t n) {
 int hv_vm_flush_disks(void) {
     int root = hv_disk_flush(&disk);
     if (root) perror("hengevm: flushing the Mac's disk");
-    int nvram = hv_disk_flush(&aux);
+    int nvram = aux.fd < 0 ? 0 : hv_disk_flush(&aux);
     if (nvram) perror("hengevm: flushing auxiliary storage");
     return root || nvram ? -1 : 0;
 }
@@ -988,6 +1036,10 @@ int hv_vm_finish_pause(void) {
     hv_virtio_fs_stop(board.fs);
     if (sound_on) hv_audio_detach(); /* the host's player stops; the stream's state stays in the device */
     int gpu = hv_pvg_lite_quiesce(board.pvg);
+    hv_wayland_drain(board.wayland);
+#ifdef HENGE_VULKAN
+    hv_arch_vulkan_drain(board.arch_vulkan);
+#endif
     hv_virtio_vt_quiesce(board.vt);
     hv_dev_lock(&m);
     int idle = hv_virtio_blk_idle(board.root_blk) && hv_virtio_blk_idle(board.aux_blk) && hv_virtio_fs_idle(board.fs);
@@ -1274,8 +1326,22 @@ static int begin_input(int wake) {
 
 static void end_input(void) { pthread_rwlock_unlock(&input_lock); }
 
+static void linux_key(uint16_t code, int down) {
+    if (!code || code > 255) return;
+    const HvInputEvent report[] = {{HV_EV_KEY, code, !!down}, {HV_EV_SYN, 0, 0}};
+    hv_virtio_input_send_events(board.keyboard, report, 2);
+}
+
 void hv_vm_power_button(int ms) {
-    if (!board.gpio || !begin_input(1)) return;
+    if (!begin_input(1)) return;
+    if (board.linux_guest) {
+        linux_key(116, 1); /* KEY_POWER, handled by systemd-logind */
+        usleep((useconds_t)ms * 1000);
+        linux_key(116, 0);
+        end_input();
+        return;
+    }
+    if (!board.gpio) { end_input(); return; }
     char how[160];
     hv_pl061_describe(board.gpio, how, sizeof how);
     fprintf(stderr, "hengevm: the power button, pressed for %d ms (the Mac's GPIO: %s)\n", ms, how);
@@ -1296,6 +1362,7 @@ void hv_vm_power_button(int ms) {
 static os_unfair_lock rctrl_lock = OS_UNFAIR_LOCK_INIT;
 static int rctrl_user, rctrl_click;
 static int left_user, left_click, left_sent, middle_sent; /* only the pointer queue touches these */
+static uint64_t linux_last_point;
 
 /* The Mac turns its display off after some idle minutes (2 on battery, devices/virtio_power.c). macOS takes a click
    or a key as activity that turns it on again, but not the virtio mouse's moves nor the trackpad's scrolling, which
@@ -1331,6 +1398,7 @@ static void stop_input(int release) {
             hv_xhci_release_all(board.usb);
         }
         left_user = left_click = left_sent = middle_sent = 0;
+        linux_last_point = 0;
         os_unfair_lock_lock(&rctrl_lock);
         rctrl_user = rctrl_click = 0;
         os_unfair_lock_unlock(&rctrl_lock);
@@ -1347,7 +1415,8 @@ static void rctrl_hold(int *owner, int down) {
 void hv_vm_key(uint16_t code, int down) {
     if (!begin_input(down)) return;
     hv_qos_input(&m);
-    if (code == LINUX_KEY_RIGHTCTRL) rctrl_hold(&rctrl_user, down);
+    if (board.linux_guest) linux_key(code, down);
+    else if (code == LINUX_KEY_RIGHTCTRL) rctrl_hold(&rctrl_user, down);
     else hv_xhci_key_linux(board.usb, code, down);
     end_input();
 }
@@ -1355,7 +1424,8 @@ void hv_vm_key(uint16_t code, int down) {
 void hv_vm_key_hid(uint8_t usage, int down) {
     if (!begin_input(down)) return;
     hv_qos_input(&m);
-    if (usage == HID_RIGHT_CONTROL) rctrl_hold(&rctrl_user, down);
+    if (board.linux_guest) linux_key(hv_linux_key_from_hid(usage), down);
+    else if (usage == HID_RIGHT_CONTROL) rctrl_hold(&rctrl_user, down);
     else hv_xhci_key(board.usb, usage, down);
     end_input();
 }
@@ -1425,6 +1495,8 @@ static void button_now(void *ctx) {
     if (button == 0) {
         left_user = down;
         left_update();
+    } else if (button == 1 && board.linux_guest) {
+        mouse_action(HV_EV_KEY, HV_BTN_RIGHT, down);
     } else if (button == 1 && down != left_click) {
         if (down) {
             rctrl_hold(&rctrl_click, 1);
@@ -1530,11 +1602,39 @@ void hv_vm_touch_button(int down) {
     end_input();
 }
 
+/* libinput maps [0,max+1) onto the full output. */
+static uint32_t linux_axis(double value) {
+    if (value <= 0) return 0;
+    if (value >= 1) return HV_ABS_MAX;
+    return (uint32_t)(value * (HV_ABS_MAX + 1));
+}
+
+static void linux_point(void *ctx) {
+    if (atomic_load(&input_stopping)) return;
+    uint64_t packed = (uint64_t)(uintptr_t)ctx;
+    uint32_t x = packed >> 32, y = (uint32_t)packed;
+    /* Linux filters unchanged axes even after relative movement or a
+       resize. On a repeat, change X by one unit and restore the exact
+       value in the same report. libinput sees a single final position. */
+    unsigned skip = packed != linux_last_point;
+    linux_last_point = packed;
+    const HvInputEvent report[] = {
+        {HV_EV_ABS, HV_ABS_X, x ^ 1},
+        {HV_EV_ABS, HV_ABS_X, x}, {HV_EV_ABS, HV_ABS_Y, y}, {HV_EV_SYN, 0, 0}
+    };
+    hv_virtio_input_send_events(board.mouse, report + skip, 4 - skip);
+}
+
 void hv_vm_pointer_at(double x, double y) {
-    if (!begin_input(1)) return;
+    if (!isfinite(x) || !isfinite(y) || !begin_input(1)) return;
     hv_qos_pointer(&m);
     wake_display();
-    hv_xhci_pointer(board.usb, (int)(x * HV_PTR_MAX + 0.5), (int)(y * HV_PTR_MAX + 0.5));
+    if (board.linux_guest) {
+        uint64_t packed = (uint64_t)linux_axis(x) << 32 | linux_axis(y);
+        dispatch_async_f(pointer_queue(), (void *)(uintptr_t)packed, linux_point);
+    } else {
+        hv_xhci_pointer(board.usb, (int)(x * HV_PTR_MAX + 0.5), (int)(y * HV_PTR_MAX + 0.5));
+    }
     end_input();
 }
 

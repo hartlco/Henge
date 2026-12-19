@@ -2,12 +2,17 @@
    and as plain text (the first helper), the status the menu bar helper shows, its pause request, and its download. */
 #include "../host/share.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/attr.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -22,6 +27,20 @@ static void check(const char *what, int ok) {
 }
 
 static char sock_path[200];
+static int card;
+static atomic_int attached;
+
+static int extra(const char *name) {
+    if (!atomic_load(&attached) || strcmp(name, "Field & SD")) return -ENOENT;
+    int fd = dup(card);
+    return fd < 0 ? -errno : fd;
+}
+
+static char *names(void) {
+    char *result = calloc(1, sizeof "Field & SD" + 1);
+    if (atomic_load(&attached)) strcpy(result, "Field & SD");
+    return result;
+}
 
 /* One request; the response's status, headers and body (malloc'd). */
 static int http(const char *method, const char *path, const char *headers, const void *body, size_t len, char *head_out,
@@ -60,6 +79,123 @@ static int http(const char *method, const char *path, const char *headers, const
     }
     free(all);
     return status;
+}
+
+/* Decode the response in place. A large listing must span chunks without dropping or repeating files. */
+static int complete_listing(char *body, size_t n, unsigned count) {
+    char *p = body, *out = body, *end = body + n;
+    unsigned chunks = 0;
+    while (p < end) {
+        char *next;
+        size_t length = strtoul(p, &next, 16);
+        if (next == p || end - next < 4 || memcmp(next, "\r\n", 2)) return 0;
+        p = next + 2;
+        if (length > (size_t)(end - p - 2) || memcmp(p + length, "\r\n", 2)) return 0;
+        if (!length) {
+            if (p + 2 != end || chunks < 2) return 0;
+            *out = 0;
+            if (!strstr(body, "</D:multistatus>")) return 0;
+            for (unsigned i = 0; i < count; i++) {
+                char tag[64];
+                snprintf(tag, sizeof tag, "<D:displayname>IMG_%04u.CR3</D:displayname>", i);
+                char *match = strstr(body, tag);
+                if (!match || strstr(match + 1, tag)) return 0;
+            }
+            return 1;
+        }
+        memmove(out, p, length);
+        out += length;
+        p += length + 2;
+        chunks++;
+    }
+    return 0;
+}
+
+/* A camera card and the same-named ordinary folder. Expose both through the actual DAV request parser. */
+static void check_photos(const char *folder) {
+    const char *top = HV_PHOTO_PATH "/";
+    const char *sd = HV_PHOTO_PATH "/Field%20%26%20SD/";
+    const char *photo = HV_PHOTO_PATH "/Field%20%26%20SD/A%20%231.DNG";
+    char head[1024], *body = NULL;
+    size_t n;
+    int parent = open(folder, O_RDONLY | O_DIRECTORY);
+    int fd = openat(card, "A #1.DNG", O_WRONLY | O_CREAT | O_EXCL, 0600);
+    struct attrlist birth = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_CRTIME};
+    struct timespec created = {.tv_sec = 1609459200};
+    struct timeval times[2] = {{1700000000, 0}, {1700000000, 0}};
+    check("different creation and modification dates", fd >= 0 && write(fd, "raw\0data", 8) == 8 &&
+          !futimes(fd, times) && !fsetattrlist(fd, &birth, &created, sizeof created, 0));
+    close(fd);
+    check("camera metadata fixtures", !mkdirat(parent, "Field & SD", 0700) && !mkdirat(card, "DCIM", 0700) &&
+          !symlinkat(folder, card, "redirect") && !symlinkat("A #1.DNG", card, "link") &&
+          !mkdirat(card, "._A #1.DNG", 0700));
+    atomic_store(&attached, 1);
+    int s = http("OPTIONS", top, NULL, NULL, 0, head, sizeof head, NULL, NULL);
+    check("import volume only advertises reads", s == 200 && strstr(head, "DAV: 1\r\n") && strstr(head, "PROPFIND") &&
+          !strstr(head, "PUT") && !strstr(head, "LOCK"));
+    s = http("PROPFIND", top, NULL, NULL, 0, NULL, 0, &body, &n);
+    char *first = s == 207 ? strstr(body, sd) : NULL;
+    check("root escapes names and lists added folder once", first && !strstr(first + 1, sd) && strstr(body, "Field &amp; SD"));
+    free(body);
+    for (int i = 0; i < 2; i++) {
+        s = http("PROPFIND", sd, "Depth: 1\r\n", NULL, 0, NULL, 0, &body, &n);
+        check("repeat card listing, no links or hidden companions", s == 207 && strstr(body, photo) && strstr(body, "DCIM/") &&
+              !strstr(body, "._") && !strstr(body, "redirect") && !strstr(body, ">link<") && !strstr(body, "supportedlock"));
+        free(body);
+    }
+    s = http("PROPFIND", sd, "Depth: 0\r\n", NULL, 0, NULL, 0, &body, &n);
+    check("depth zero omits children", s == 207 && !strstr(body, photo));
+    free(body);
+    s = http("PROPFIND", photo, "Depth: 0\r\n", NULL, 0, NULL, 0, &body, &n);
+    check("card file gets its true birth and modification times", s == 207 &&
+          strstr(body, "<D:creationdate>2021-01-01T00:00:00Z</D:creationdate>") &&
+          strstr(body, "<D:getlastmodified>Tue, 14 Nov 2023 22:13:20 GMT</D:getlastmodified>"));
+    free(body);
+    s = http("GET", photo, "Range: bytes=2-5\r\n", NULL, 0, head, sizeof head, &body, &n);
+    check("range read from card", s == 206 && strstr(head, "bytes 2-5/8") && n == 4 && !memcmp(body, "w\0da", n));
+    free(body);
+    check("hidden companions excluded", http("GET", HV_PHOTO_PATH "/Field%20%26%20SD/._A%20%231.DNG", NULL, NULL, 0, NULL, 0, NULL, NULL) == 404);
+    check("link not followed", http("GET", HV_PHOTO_PATH "/Field%20%26%20SD/link", NULL, NULL, 0, NULL, 0, NULL, NULL) == 404);
+    check("linked folder not followed", http("PROPFIND", HV_PHOTO_PATH "/Field%20%26%20SD/redirect/Field%20%26%20SD", NULL, NULL, 0, NULL, 0, NULL, NULL) == 404);
+    const char *writes[] = {"PUT", "DELETE", "MKCOL", "MOVE", "COPY", "LOCK", "UNLOCK", "PROPPATCH"};
+    for (size_t i = 0; i < sizeof writes / sizeof *writes; i++)
+        check("no writes through photo disk", http(writes[i], photo, NULL, "test", 4, NULL, 0, NULL, NULL) == 405);
+    s = http("GET", photo, NULL, NULL, 0, NULL, 0, &body, &n);
+    check("original bytes unchanged", s == 200 && n == 8 && !memcmp(body, "raw\0data", n));
+    free(body);
+    check("ordinary share is still writable", http("PUT", "/local.JPG", NULL, "jpg", 3, NULL, 0, NULL, NULL) == 201);
+    check("photo view refuses MOVE destination", http("MOVE", "/local.JPG", "Destination: " HV_PHOTO_PATH "/changed\r\n",
+                                                       NULL, 0, NULL, 0, NULL, NULL) == 405);
+    s = http("GET", HV_PHOTO_PATH "/local.JPG", NULL, NULL, 0, NULL, 0, &body, &n);
+    check("ordinary shared photo remains available", s == 200 && n == 3 && !memcmp(body, "jpg", n));
+    free(body);
+    enum { photos = 256 };
+    for (unsigned i = 0; i < photos; i++) {
+        char path[64];
+        snprintf(path, sizeof path, "DCIM/IMG_%04u.CR3", i);
+        int f = openat(card, path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (f < 0) break;
+        close(f);
+    }
+    s = http("PROPFIND", HV_PHOTO_PATH "/Field%20%26%20SD/DCIM/", NULL, NULL, 0, head, sizeof head, &body, &n);
+    check("large directory arrives in complete chunks", s == 207 && strstr(head, "Transfer-Encoding: chunked") &&
+          complete_listing(body, n, photos));
+    free(body);
+    for (unsigned i = 0; i < photos; i++) {
+        char path[64];
+        snprintf(path, sizeof path, "DCIM/IMG_%04u.CR3", i);
+        unlinkat(card, path, 0);
+    }
+    atomic_store(&attached, 0);
+    check("removing a card withdraws its photos", http("GET", photo, NULL, NULL, 0, NULL, 0, NULL, NULL) == 404);
+    unlinkat(parent, "local.JPG", 0);
+    unlinkat(parent, "Field & SD", AT_REMOVEDIR);
+    unlinkat(card, "A #1.DNG", 0);
+    unlinkat(card, "._A #1.DNG", AT_REMOVEDIR);
+    unlinkat(card, "link", 0);
+    unlinkat(card, "redirect", 0);
+    unlinkat(card, "DCIM", AT_REMOVEDIR);
+    close(parent);
 }
 
 static int sleep_reply(const char *query) {
@@ -130,8 +266,14 @@ int main(void) {
     FILE *f = fopen(helper, "wb");
     fwrite("not really a tarball", 1, 20, f);
     fclose(f);
-    check("server starts", hv_share_start(folder, sock_path, NULL, NULL, NULL) == 0);
+    char card_path[256];
+    snprintf(card_path, sizeof card_path, "%s/Card", dir);
+    if (mkdir(card_path, 0700) || (card = open(card_path, O_DIRECTORY | O_RDONLY)) < 0) return 1;
+    check("server starts", hv_share_start(folder, sock_path, NULL, NULL, extra, names) == 0);
     hv_share_set_helper(helper, "1.test");
+    check_photos(folder);
+    close(card);
+    rmdir(card_path);
     check_lighter();
 
     const char *tag = "X-Henge-Helper: 1.test\r\n";

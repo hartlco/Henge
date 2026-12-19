@@ -6,11 +6,33 @@ B = build
 CORE = $(B)/classify.o $(B)/operands.o $(B)/translate.o $(B)/dispatch.o $(B)/mmu.o $(B)/memop.o \
        $(B)/exception.o $(B)/sysreg.o $(B)/machine.o $(B)/scroll_trace.o $(B)/native_calls.o
 HOST = $(B)/jit_region.o $(B)/enter.o $(B)/disk.o $(B)/csr.o $(B)/legacy_vmm.o $(B)/legacy_vmm_policy.o
-DEV = $(B)/pvg_lite.o $(B)/pvg_metal.o $(B)/pvg_hash.o $(B)/platform.o $(B)/serial.o $(B)/gicv3.o $(B)/timer.o $(B)/pl011.o $(B)/pl031.o $(B)/cfg.o $(B)/bdif.o $(B)/pcie.o \
+DEV = $(B)/pvg_lite.o $(B)/pvg_metal.o $(B)/wayland_metal.o $(B)/arch_video.o $(B)/pvg_hash.o $(B)/platform.o $(B)/serial.o $(B)/gicv3.o $(B)/timer.o $(B)/pl011.o $(B)/pl031.o $(B)/cfg.o $(B)/bdif.o $(B)/pcie.o \
       $(B)/virtio.o $(B)/virtio_blk.o $(B)/virtio_net.o $(B)/virtio_input.o $(B)/virtio_snd.o $(B)/virtio_usb.o $(B)/virtio_balloon.o $(B)/virtio_vt.o $(B)/vt_bench.o $(B)/vt_api.o $(B)/vt_host.o $(B)/vt_encoder.o $(B)/vt_direct.o $(B)/virtio_fs.o $(B)/virtio_power.o $(B)/xhci.o $(B)/vmapple.o $(B)/aes.o $(B)/pl061.o $(B)/metallib.o
+DEV += $(B)/arch_link.o
 ENGINE = $(CORE) $(HOST)
 VIDEO_LIBS = -framework VideoToolbox -framework CoreVideo -framework CoreMedia
 METAL_LIBS = $(VIDEO_LIBS) -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework ImageIO -framework Vision -framework UniformTypeIdentifiers
+
+# No downloads or extra linked frameworks for a Mac-only build. The guest
+# builder installs the marker alongside a Vulkan-capable installer manifest.
+HENGE_VULKAN ?= $(if $(wildcard build/arch-wayland/payload/graphics-v1),1,0)
+VK_SRC = tools/arch/vulkan
+VK_BUILD = build/arch-gpu
+MVK_MAC = $(VK_BUILD)/native-macos/MoltenVK/MoltenVK
+MVK_IOS = $(VK_BUILD)/native-ios/MoltenVK/MoltenVK
+MVK_SIM = $(VK_BUILD)/native-simulator/MoltenVK/MoltenVK
+MVK_MAC_LIB = $(MVK_MAC)/static/MoltenVK.xcframework/macos-arm64_x86_64/libMoltenVK.a
+MVK_IOS_LIB = $(MVK_IOS)/static/MoltenVK.xcframework/ios-arm64/libMoltenVK.a
+MVK_SIM_LIB = $(MVK_SIM)/static/MoltenVK.xcframework/ios-arm64_x86_64-simulator/libMoltenVK.a
+VK_HEADERS = $(VK_SRC)/codec.h $(VK_SRC)/protocol.h devices/arch_vulkan.h devices/wayland_metal.h tools/arch/metal-wire.h
+VK_GENERATED = $(VK_BUILD)/generated/.registry
+VK_FLAGS = -I$(VK_BUILD)/generated -I$(VK_SRC)
+ifeq ($(HENGE_VULKAN),1)
+CFLAGS += -DHENGE_VULKAN
+DEV += $(B)/arch_vulkan.o
+VK_LIBS = $(MVK_MAC_LIB) -framework AppKit -framework IOKit -lc++
+METAL_LIBS += $(VK_LIBS)
+endif
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem $(B)/test_stream $(B)/test_native_calls \
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_csr $(B)/test_shutdown $(B)/test_net_wait $(B)/test_share $(B)/test_preview \
@@ -19,6 +41,43 @@ TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit
         $(B)/test_hvsparse $(B)/test_machine_files $(B)/test_photo_export $(B)/test_session_memory
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
+
+$(VK_GENERATED): $(VK_SRC)/generate.py $(VK_SRC)/protocol.h $(VK_SRC)/codec.h $(VK_SRC)/deps.sh
+	bash $(VK_SRC)/deps.sh registry
+	touch $@
+$(MVK_MAC_LIB): $(VK_SRC)/deps.sh
+	bash $(VK_SRC)/deps.sh macos
+	touch $@
+$(MVK_IOS_LIB): $(VK_SRC)/deps.sh
+	bash $(VK_SRC)/deps.sh ios
+	touch $@
+$(MVK_SIM_LIB): $(VK_SRC)/deps.sh
+	bash $(VK_SRC)/deps.sh simulator
+	touch $@
+$(B)/arch_vulkan.o: devices/arch_vulkan.m $(VK_HEADERS) $(VK_GENERATED) $(MVK_MAC_LIB) | $(B)
+	$(CC) $(CFLAGS) $(VK_FLAGS) -I$(MVK_MAC)/include -fobjc-arc -c $< -o $@
+
+# Explicit hardware test. Requires an Apple Silicon Mac with Metal.
+$(B)/test_arch_vulkan: tests/test_arch_vulkan.c $(B)/arch_vulkan.o $(B)/wayland_metal.o
+	$(CC) $(CFLAGS) $(VK_FLAGS) -I$(MVK_MAC)/include $^ $(MVK_MAC_LIB) -lc++ \
+	    -framework Metal -framework IOSurface -framework IOKit -framework CoreGraphics \
+	    -framework AppKit -framework QuartzCore -framework Foundation -o $@
+test-arch-vulkan: $(B)/test_arch_vulkan
+	$(B)/test_arch_vulkan
+.PHONY: test-arch-vulkan
+
+# Test the iOS Metal implementation separately, including the simulator's
+# restrictions on linear textures. This target never builds a guest image.
+SIMULATOR_UDID ?= booted
+$(VK_BUILD)/test_arch_vulkan_sim: tests/test_arch_vulkan.c devices/arch_vulkan.m devices/wayland_metal.m $(VK_HEADERS) $(VK_GENERATED) $(MVK_SIM_LIB)
+	xcrun --sdk iphonesimulator clang -target arm64-apple-ios17.0-simulator -Icore -Idevices -Ihost \
+	    -O2 -Wall -Wextra -fobjc-arc $(VK_FLAGS) -I$(MVK_SIM)/include $(filter %.c %.m,$^) \
+	    $(MVK_SIM_LIB) -lc++ -framework Metal -framework IOSurface -framework UIKit \
+	    -framework CoreGraphics -framework QuartzCore -framework Foundation -o $@
+	codesign --force -s - $@
+test-arch-vulkan-simulator: $(VK_BUILD)/test_arch_vulkan_sim
+	xcrun simctl spawn "$(SIMULATOR_UDID)" "$(abspath $<)"
+.PHONY: test-arch-vulkan-simulator
 
 # Mac-only test tool: the same machine with the CPU on Hypervisor.framework, for comparing runs.
 $(B)/hengevm-ref: host/hvf_ref.c host/hvf_ref.entitlements $(ENGINE) $(DEV)
@@ -31,6 +90,15 @@ $(B)/hengevm-ref: host/hvf_ref.c host/hvf_ref.entitlements $(ENGINE) $(DEV)
 $(B)/pvg_hash.o: devices/pvg_hash.c devices/pvg_hash.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(B)/vt_direct.o: devices/vt_direct.m devices/*.h | $(B)
+	$(CC) $(CFLAGS) -fobjc-arc -c $< -o $@
+$(B)/arch_link.o: tools/arch/helper-wire.h
+$(B)/test_wayland_metal: tests/test_wayland_metal.c $(B)/wayland_metal.o
+	$(CC) $(CFLAGS) $^ -framework Foundation -framework QuartzCore -framework Metal -o $@
+$(B)/test_arch_video: tests/test_arch_video.c $(B)/arch_video.o
+	$(CC) $(CFLAGS) $^ -framework Foundation -framework Metal -framework IOSurface $(VIDEO_LIBS) -o $@
+$(B)/wayland_metal.o: devices/wayland_metal.m devices/wayland_metal.h tools/arch/metal-wire.h | $(B)
+	$(CC) $(CFLAGS) -fobjc-arc -c $< -o $@
+$(B)/arch_video.o: devices/arch_video.m devices/arch_video.h devices/vt_hardware.h tools/arch/video-wire.h | $(B)
 	$(CC) $(CFLAGS) -fobjc-arc -c $< -o $@
 $(B)/pvg_metal.o: devices/pvg_metal.m devices/*.h core/*.h host/*.h | $(B)
 	$(CC) $(CFLAGS) -fobjc-arc -Wno-unused-parameter -Wno-deprecated-declarations -c $< -o $@
@@ -68,7 +136,7 @@ $(B)/henge-agent.gz: $(B)/henge-agent
 # Henge Helper, the menu bar app inside macOS (tools/henge-helper.m), as share.c serves it: Henge Helper.app in a
 # .tar.gz, ad hoc signed. Its version is a hash of its sources, so any change reaches each Mac (it updates itself).
 PREVIEW_LIBS = -framework Foundation -framework ImageIO -framework Vision -framework CoreGraphics -framework UniformTypeIdentifiers
-HELPER_SRC = tools/henge-helper.m tools/guest-preview.m tools/guest-preview.h tools/guest-request.h host/preview.m host/preview.h tools/guest-sleep.h tools/henge-helper-Info.plist tools/guest-quiet-mac.sh tools/check-services.sh
+HELPER_SRC = tools/henge-helper.m tools/guest-preview.m tools/guest-preview.h tools/guest-request.h host/preview.m host/preview.h host/share.h tools/guest-photo-disk.h tools/guest-sleep.h tools/henge-helper-Info.plist tools/guest-quiet-mac.sh tools/check-services.sh
 HELPER_VERSION = 1.$(shell cat $(HELPER_SRC) | shasum | cut -c1-8)
 $(B)/henge-helper.tar.gz: $(HELPER_SRC)
 	@rm -rf $(B)/helper && mkdir -p "$(B)/helper/Henge Helper.app/Contents/MacOS" "$(B)/helper/Henge Helper.app/Contents/Resources"
@@ -93,7 +161,7 @@ $(B)/share.o: host/share.c host/share.h host/preview.h | $(B)
 $(B)/hengevm: host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_wait.o $(B)/dns_proxy.o $(B)/share.o $(B)/preview.o $(B)/kwindow_probe.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a
 	$(CC) $(CFLAGS) host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_wait.o $(B)/dns_proxy.o $(B)/share.o $(B)/preview.o $(B)/kwindow_probe.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a -lz -lcompression -framework Foundation -framework CFNetwork -framework Security -framework SystemConfiguration -framework IOKit $(SLIRP_LIBS) -framework AudioToolbox -framework ParavirtualizedGraphics -framework Metal -framework IOSurface \
 	    -framework Foundation -framework CoreGraphics -framework ImageIO -framework Vision -framework UniformTypeIdentifiers -framework CoreFoundation \
-	    -framework AppKit -framework QuartzCore $(VIDEO_LIBS) -o $@
+	    -framework AppKit -framework QuartzCore $(VIDEO_LIBS) $(VK_LIBS) -o $@
 
 # mmu.c: no SIMD (hv_tlb_refill runs with the guest's SIMD registers live).
 $(B)/mmu.o: core/mmu.c core/*.h host/*.h | $(B)
@@ -194,10 +262,10 @@ $(B)/test_pvg_archive: tests/test_pvg_archive.m $(ENGINE) $(DEV)
 
 $(B)/test_hvsparse: tests/test_hvsparse.c host/hvsparse.c host/hvsparse.h | $(B)
 	$(CC) $(CFLAGS) -Dlseek=test_sparse_seek -c host/hvsparse.c -o $(B)/sparse_test.o
-	$(CC) $(CFLAGS) $< $(B)/sparse_test.o -lz -o $@
+	$(CC) $(CFLAGS) $< $(B)/sparse_test.o -lz -lcompression -o $@
 
 $(B)/hvsparse: tools/hvsparse_main.c host/hvsparse.c host/hvsparse.h | $(B)
-	$(CC) $(CFLAGS) tools/hvsparse_main.c host/hvsparse.c -lz -o $@
+	$(CC) $(CFLAGS) tools/hvsparse_main.c host/hvsparse.c -lz -lcompression -o $@
 
 # Block-level tests: test_X.c plus X_programs.S, run natively and through the JIT.
 $(B)/test_devices: tests/test_devices.c tests/devices_programs.S tests/harness.S tests/harness.h $(ENGINE) $(DEV)
@@ -270,9 +338,26 @@ IOS_CC = xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -isy
 IOS_DEPS ?= $(if $(wildcard ios/deps/include/slirp/libslirp.h),$(CURDIR)/ios/deps,$(HOME)/Documents/Coding/Husk/build/ios-arm64/sysroot)
 IOS_CFLAGS = -std=c11 -Wall -Wextra -O3 -g -Icore -Ihost -Idevices -I$(IOS_DEPS)/include/slirp
 IB = build/ios
+$(IB)/devices/arch_link.o: tools/arch/helper-wire.h
 IOS_SRC = $(wildcard core/*.c) host/prof_ios.c host/jit_region.c host/disk.c host/vm.c host/snapshot.c host/dt_fixup.c host/csr.c host/legacy_vmm.c host/legacy_vmm_policy.c host/net_slirp.c host/net_wait.c host/dns_proxy.c host/share.c host/audio_mac.c host/hvsparse.c host/usb_host.c \
           $(filter-out devices/pvg_mac.m,$(wildcard devices/*.c))
-IOS_OBJ = $(patsubst %.c,$(IB)/%.o,$(IOS_SRC)) $(IB)/host/enter.o $(IB)/host/preview.o $(IB)/devices/pvg_metal.o $(IB)/devices/vt_direct.o
+IOS_OBJ = $(patsubst %.c,$(IB)/%.o,$(IOS_SRC)) $(IB)/host/enter.o $(IB)/host/preview.o $(IB)/devices/pvg_metal.o $(IB)/devices/wayland_metal.o $(IB)/devices/arch_video.o $(IB)/devices/vt_direct.o
+ifeq ($(HENGE_VULKAN),1)
+IOS_CFLAGS += -DHENGE_VULKAN
+IOS_OBJ += $(IB)/devices/arch_vulkan.o
+IOS_VK_LIB = $(MVK_IOS_LIB)
+endif
+
+# Switching the Arch payload must recompile both users of the feature flag.
+$(B)/.arch-vulkan-$(HENGE_VULKAN) $(IB)/.arch-vulkan-$(HENGE_VULKAN):
+	@mkdir -p $(dir $@)
+	@rm -f $(dir $@).arch-vulkan-0 $(dir $@).arch-vulkan-1
+	@touch $@
+$(B)/vm.o $(B)/vmapple.o: $(B)/.arch-vulkan-$(HENGE_VULKAN) $(VK_SRC)/protocol.h
+$(IB)/host/vm.o $(IB)/devices/vmapple.o: $(IB)/.arch-vulkan-$(HENGE_VULKAN) $(VK_SRC)/protocol.h
+$(IB)/devices/arch_vulkan.o: devices/arch_vulkan.m $(VK_HEADERS) $(VK_GENERATED) $(MVK_IOS_LIB)
+	@mkdir -p $(dir $@)
+	$(IOS_CC) $(IOS_CFLAGS) $(VK_FLAGS) -I$(MVK_IOS)/include -fobjc-arc -c $< -o $@
 
 $(IB)/core/mmu.o: core/mmu.c core/*.h host/*.h devices/*.h
 	@mkdir -p $(dir $@)
@@ -286,15 +371,21 @@ $(IB)/host/preview.o: host/preview.m host/preview.h
 $(IB)/devices/vt_direct.o: devices/vt_direct.m devices/*.h
 	@mkdir -p $(dir $@)
 	$(IOS_CC) $(IOS_CFLAGS) -fobjc-arc -c $< -o $@
+$(IB)/devices/wayland_metal.o: devices/wayland_metal.m devices/wayland_metal.h tools/arch/metal-wire.h
+	@mkdir -p $(dir $@)
+	$(IOS_CC) $(IOS_CFLAGS) -fobjc-arc -c $< -o $@
+$(IB)/devices/arch_video.o: devices/arch_video.m devices/arch_video.h devices/vt_hardware.h tools/arch/video-wire.h
+	@mkdir -p $(dir $@)
+	$(IOS_CC) $(IOS_CFLAGS) -fobjc-arc -c $< -o $@
 $(IB)/devices/pvg_metal.o: devices/pvg_metal.m devices/*.h core/*.h host/*.h
 	@mkdir -p $(dir $@)
 	$(IOS_CC) $(IOS_CFLAGS) -fobjc-arc -Wno-unused-parameter -Wno-deprecated-declarations -c $< -o $@
 $(IB)/host/enter.o: host/enter.S core/chain_layout.h
 	@mkdir -p $(dir $@)
 	$(IOS_CC) -c $< -o $@
-$(IB)/libhengevm.a: $(IOS_OBJ)
+$(IB)/libhengevm.a: $(IOS_OBJ) $(IOS_VK_LIB)
 	rm -f $@
-	xcrun --sdk iphoneos libtool -static -o $@ $(IOS_OBJ)
+	xcrun --sdk iphoneos libtool -static -o $@ $(IOS_OBJ) $(IOS_VK_LIB)
 # The translation layer (tl/) for the app's experimental Mac apps: its loader and disk-image reader, not the toy AppKit.
 TL_SRC = tl/loader/tl_loader.c tl/loader/tl_bundle.m tl/loader/tl_stubs.m tl/loader/tl_tlv.S tl/dmg/udif.c tl/dmg/volume.c tl/dmg/hfsplus.c tl/dmg/apfs.c tl/dmg/appinfo.c
 TL_IOS_OBJ = $(patsubst %,$(IB)/%.o,$(TL_SRC))
@@ -349,8 +440,20 @@ test-tl-glue: $(B)/test_tl_glue $(B)/tl-exit3
 .PHONY: test-tl-glue
 
 # The restore stack, built from the same sources and with the same stand-ins as iOS.
-$(B)/mac-restore/libhengerestore.a: tools/build_ios_restore.sh host/libusb_shim.c host/install.c host/curl_shim.m $(wildcard third_party/*/src/*.c) $(wildcard third_party/libirecovery/src/*.c)
+$(B)/mac-restore/libhengerestore.a: tools/build_ios_restore.sh host/libusb_shim.c host/install.c host/arch_archive.c host/arch_archive.h host/curl_shim.m $(wildcard third_party/*/src/*.c) $(wildcard third_party/libirecovery/src/*.c)
 	nice -n 10 tools/build_ios_restore.sh mac
+
+# Test the iOS setup code with the same libzip and XZ decoder as the app.
+$(B)/test_arch_installer: ios/Henge/ArchInstaller.swift ios/Henge/RangedDownload.swift tests/test_arch_installer.swift \
+                         host/hvsparse.c host/hvsparse.h host/arch_archive.h $(B)/mac-restore/libhengerestore.a
+	$(CC) $(CFLAGS) -c host/hvsparse.c -o $(B)/arch_sparse_test.o
+	printf '#include "hvsparse.h"\n#include "arch_archive.h"\n' >$(B)/arch_installer_bridge.h
+	xcrun --sdk macosx swiftc -O -Ihost -import-objc-header $(B)/arch_installer_bridge.h $(filter %.swift,$^) \
+	    $(B)/arch_sparse_test.o $(B)/mac-restore/libhengerestore.a -lz -lcompression -o $@
+
+test-arch-installer: $(B)/test_arch_installer
+	python3 -B tests/test_arch_installer.py $(B)/test_arch_installer
+.PHONY: test-arch-installer
 
 # The installer: libirecovery, usbmuxd and idevicerestore (third_party, vendored
 # sources) linked against host/libusb_shim.c, so they restore the virtual Mac
@@ -379,6 +482,17 @@ $(B)/test_scroll_fingers: ios/Henge/ScrollFingers.swift ios/Henge/ScrollWheel.sw
 test-scroll: $(B)/test_scroll_fingers
 	$(B)/test_scroll_fingers
 .PHONY: test-scroll
+
+$(B)/test_arch_pointer: ios/Henge/ArchPointer.swift ios/Henge/PhysicalMouseMotion.swift tests/test_arch_pointer.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
+
+$(B)/test_physical_mouse_buttons: ios/Henge/PhysicalMouseButtons.swift tests/test_physical_mouse_buttons.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
+
+test-arch-pointer: $(B)/test_arch_pointer $(B)/test_physical_mouse_buttons
+	$(B)/test_arch_pointer
+	$(B)/test_physical_mouse_buttons
+.PHONY: test-arch-pointer
 
 # Session-owned display routing, independent of JIT, Metal and a connected monitor.
 $(B)/test_display_targets: ios/Henge/DisplayTargetSelection.swift tests/test_display_targets.swift | $(B)

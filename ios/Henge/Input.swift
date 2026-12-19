@@ -6,8 +6,14 @@ import UIKit
 /// hardware keyboard works whether or not that is open.
 struct KeyboardCatcher: UIViewRepresentable {
     @Binding var active: Bool
+    var forLinux = false
 
-    func makeUIView(context: Context) -> Holder { Holder() }
+    func makeUIView(context: Context) -> Holder {
+        let view = Holder()
+        view.listener.forLinux = forLinux
+        view.typer.forLinux = forLinux
+        return view
+    }
 
     func updateUIView(_ view: Holder, context: Context) {
         view.typer.onHide = { active = false }
@@ -20,6 +26,7 @@ struct KeyboardCatcher: UIViewRepresentable {
         let typer = CatcherView()
         var typing = false
         private var hiding: NSObjectProtocol?
+        private var keyboardWasWide: Bool?
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -42,6 +49,24 @@ struct KeyboardCatcher: UIViewRepresentable {
         /// A sheet taking the keyboard isn't that: it is handed back when the sheet closes.
         private func keyboardHid() {
             guard typing, let window, window.rootViewController?.presentedViewController == nil else { return }
+            if typer.forLinux {
+                // iPadOS briefly hides and re-presents the keyboard while
+                // rotating. Don't resign the editing responder in between.
+                let wasWide = keyboardWasWide
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                    guard let self, self.typing, let window = self.window,
+                          window.rootViewController?.presentedViewController == nil
+                    else { return }
+                    let wide = window.bounds.width > window.bounds.height
+                    if let wasWide, wide != wasWide {
+                        self.keyboardWasWide = wide
+                        self.takeKeyboard()
+                        return
+                    }
+                    self.typer.onHide()
+                }
+                return
+            }
             typer.onHide()
         }
 
@@ -53,6 +78,10 @@ struct KeyboardCatcher: UIViewRepresentable {
         /// Called often, which also takes the keyboard back after a sheet has had it.
         func takeKeyboard() {
             guard let window, window.rootViewController?.presentedViewController == nil else { return }
+            if !typing { keyboardWasWide = nil }
+            if typer.forLinux && typing && keyboardWasWide == nil {
+                keyboardWasWide = window.bounds.width > window.bounds.height
+            }
             let holder: UIView = typing ? typer : listener
             if !holder.isFirstResponder { holder.becomeFirstResponder() }
         }
@@ -60,22 +89,23 @@ struct KeyboardCatcher: UIViewRepresentable {
 
     /// Whichever view holds the keyboard hears a hardware keyboard's keys here.
     class KeyListener: UIView {
+        var forLinux = false
         override var canBecomeFirstResponder: Bool { true }
         /// Fingers belong to the session (they drive the Mac's trackpad), not to iPadOS's undo/copy/paste bar.
         override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }
 
         override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-            let rest = HardwareKeys.send(presses, down: true)
+            let rest = HardwareKeys.send(presses, down: true, macShortcuts: !forLinux)
             if !rest.isEmpty { super.pressesBegan(rest, with: event) }
         }
 
         override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-            let rest = HardwareKeys.send(presses, down: false)
+            let rest = HardwareKeys.send(presses, down: false, macShortcuts: !forLinux)
             if !rest.isEmpty { super.pressesEnded(rest, with: event) }
         }
 
         override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-            let rest = HardwareKeys.send(presses, down: false)
+            let rest = HardwareKeys.send(presses, down: false, macShortcuts: !forLinux)
             if !rest.isEmpty { super.pressesCancelled(rest, with: event) }
         }
     }
@@ -83,7 +113,7 @@ struct KeyboardCatcher: UIViewRepresentable {
     final class CatcherView: KeyListener, UIKeyInput {
         var onHide: () -> Void = {}
         private lazy var row: UIHostingController<ModifierRow> = {
-            let host = UIHostingController(rootView: ModifierRow(hide: { [weak self] in self?.onHide() }))
+            let host = UIHostingController(rootView: ModifierRow(hide: { [weak self] in self?.onHide() }, forLinux: forLinux))
             host.sizingOptions = []
             host.view.backgroundColor = .clear
             host.view.frame = CGRect(x: 0, y: 0, width: UIScreen.main.bounds.width, height: 56)
@@ -216,15 +246,16 @@ final class StickyKeys: ObservableObject {
 /// The keys an on-screen keyboard doesn't have, in the slot above it.
 struct ModifierRow: View {
     let hide: () -> Void
+    var forLinux = false
     @ObservedObject private var sticky = StickyKeys.shared
 
     var body: some View {
         HStack(spacing: 5) {
             HeldKey(label: "esc", code: Keys.escape)
             HeldKey(label: "tab", code: Keys.tab)
-            modifier("⌃", Keys.control, "Control")
-            modifier("⌥", Keys.option, "Option")
-            modifier("⌘", Keys.command, "Command")
+            modifier(forLinux ? "Ctrl" : "⌃", Keys.control, "Control")
+            modifier(forLinux ? "Alt" : "⌥", Keys.option, forLinux ? "Alt" : "Option")
+            modifier(forLinux ? "Super" : "⌘", Keys.command, forLinux ? "Super" : "Command")
             HeldKey(label: "←", code: Keys.left)
             HeldKey(label: "↑", code: Keys.up)
             HeldKey(label: "↓", code: Keys.down)
@@ -251,6 +282,8 @@ struct ModifierRow: View {
         } label: {
             Text(symbol)
                 .font(.system(size: 15, weight: .semibold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.65)
                 .foregroundStyle(on ? Color.white : Desk.text)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(on ? Desk.accent : Desk.raised, in: RoundedRectangle(cornerRadius: 9, style: .continuous))

@@ -3,6 +3,7 @@
 #include "net_slirp.h"
 #include <sys/mman.h>
 #include "henge-vm.h"
+#include "../../../tools/arch/metal-wire.h"
 
 #include <os/proc.h>
 #include <TargetConditionals.h>
@@ -124,7 +125,7 @@ static int begin_start(char *err, size_t errlen) {
     if ((state != 0 && state != 2) || installer_session) {
         snprintf(err, errlen, "%s", installer_session
                  ? "The installer is still attached. Quit Henge and open it again before starting a Mac."
-                 : "The previous Mac is still running or finishing its shutdown.");
+                 : "The previous system is still running or finishing its shutdown.");
         pthread_rwlock_unlock(&api_lock);
         return -1;
     }
@@ -148,7 +149,7 @@ static int started(const char *resume, char *err, size_t errlen) {
     int rc = hv_vm_start(1, on_exit, resume);
     if (rc != 0) {
         snprintf(err, errlen, "%s", rc == -2 ? "Henge could not remove the save safely. Check access to the Mac’s folder."
-                                             : "There are not enough resources to start the Mac's CPU threads.");
+                                             : "There are not enough resources to start the CPU threads.");
         return failed_start();
     }
     atomic_fetch_add(&generation, 1);
@@ -182,11 +183,38 @@ int henge_vm_prepare_start(const char *rom, const char *disk, const char *aux, u
     return boot_or_resume(rom, disk, aux, ecid, seed, ram_mb, cpus, path, ident, progress, ticket, err, errlen);
 }
 
+int henge_vm_prepare_arch(const char *image, const char *dtb, const char *initrd, const char *disk, const char *shared, int audio,
+                          uint64_t *ticket, char *err, size_t errlen) {
+    if (!ticket) return -1;
+    *ticket = 0;
+    if (begin_start(err, errlen)) return -1;
+    HengeDualMapping *jit = henge_ios_jit_get_mapping();
+    if (!jit || !jit->rw_addr) {
+        snprintf(err, errlen, "Turn on JIT before starting Arch Linux.");
+        return failed_start();
+    }
+    /* Reuse the one existing mapping. The block and branch tables scale
+       with the portion we use. 384 MiB kept Firefox and the Wayland
+       desktop responsive without wiring the full Mac cache on iPad. */
+    const size_t limit = (size_t)384 << 20;
+    const size_t bytes = jit->size < limit ? jit->size : limit;
+    HvVmConfig config = {.disk = disk, .linux_image = image, .linux_dtb = dtb, .linux_initrd = initrd, .linux_share = shared,
+                         .omit_sound_device = !audio,
+                         .jit_rx = jit->rx_addr, .jit_rw = jit->rw_addr, .jit_bytes = bytes};
+    fprintf(stderr, "henge: preparing Arch Linux with %d CPUs, %d MiB RAM, %zu MiB JIT and audio %s\n",
+            HV_LINUX_CPUS, HV_LINUX_RAM_MB, bytes >> 20, audio && !getenv("HV_NO_SOUND") ? "on" : "off");
+    if (hv_vm_create(&config, err, errlen)) return failed_start();
+    prepared_path[0] = 0;
+    prepared_ticket = *ticket = ++next_ticket;
+    pthread_rwlock_unlock(&api_lock);
+    return 0;
+}
+
 int henge_vm_finish_start(uint64_t ticket, int run, char *err, size_t errlen) {
     pthread_rwlock_wrlock(&api_lock);
     if (!ticket || ticket != prepared_ticket || state != 3) {
         pthread_rwlock_unlock(&api_lock);
-        snprintf(err, errlen, "This Mac session is no longer waiting to start.");
+        snprintf(err, errlen, "This session is no longer waiting to start.");
         return -1;
     }
     prepared_ticket = 0;
@@ -227,7 +255,7 @@ int henge_vm_pause(char *err, size_t errlen) {
     }
     state = 4;
     pthread_rwlock_unlock(&api_lock);
-    fprintf(stderr, "henge: the Mac is paused\n");
+    fprintf(stderr, "henge: the guest is paused\n");
     return 0;
 }
 
@@ -239,9 +267,9 @@ static int save_paused(const char *path, const char *ident, uint64_t expected, H
         pthread_rwlock_unlock(&api_lock);
         return 1;
     }
-    if (state != 4) {
+    if (state != 4 || hv_vm_board()->linux_guest) {
         pthread_rwlock_unlock(&api_lock);
-        snprintf(err, errlen, "The Mac is not paused.");
+        snprintf(err, errlen, "There is no paused Mac to save.");
         return -1;
     }
     if (hv_vm_sleeping()) {
@@ -301,7 +329,7 @@ int henge_vm_continue(void) {
     }
     paused_save[0] = 0;
     pthread_rwlock_unlock(&api_lock);
-    fprintf(stderr, "henge: %s\n", r ? "the Mac could not resume" : "the Mac runs on");
+    fprintf(stderr, "henge: %s\n", r ? "the guest could not resume" : "the guest resumed");
     return r;
 }
 
@@ -444,6 +472,69 @@ static int lock_running(void) {
     pthread_rwlock_unlock(&api_lock);
     return 0;
 }
+
+/* The API lock pins the board. The device lock serializes with guest
+   MMIO. Never hold either while waiting for an application or UIKit. */
+static HvArchLink *lock_arch_link(void) {
+    if (!lock_running()) return NULL;
+    HvArchLink *link = hv_vm_board()->arch_link;
+    if (!link) { pthread_rwlock_unlock(&api_lock); return NULL; }
+    hv_dev_lock(hv_vm_machine());
+    return link;
+}
+
+static void unlock_arch_link(void) {
+    hv_dev_unlock(hv_vm_machine());
+    pthread_rwlock_unlock(&api_lock);
+}
+
+void henge_vm_arch_resize(uint32_t width, uint32_t height) {
+    if (!lock_arch_link()) return;
+    hv_wayland_resize(hv_vm_board()->wayland, width, height);
+    unlock_arch_link();
+}
+
+int henge_vm_arch_controls(int hidden) {
+    HvArchLink *d = lock_arch_link();
+    if (!d) return 0;
+    int request = hv_arch_link_controls(d, hidden);
+    unlock_arch_link();
+    return request;
+}
+
+void henge_vm_arch_status(const char *zone, int percent, int plugged, int thermal, int cpu) {
+    HvArchLink *d = lock_arch_link();
+    if (!d) return;
+    hv_arch_link_status(d, zone, percent, plugged, thermal, cpu);
+    unlock_arch_link();
+}
+
+uint64_t henge_vm_arch_clipboard_begin(const char *text) {
+    HvArchLink *d = lock_arch_link();
+    if (!d) return 0;
+    uint32_t seq = hv_arch_link_begin(d, text);
+    uint64_t ticket = seq ? generation << 32 | seq : 0;
+    unlock_arch_link();
+    return ticket;
+}
+
+int henge_vm_arch_clipboard_result(uint64_t ticket, char **text) {
+    if (!text) return -1;
+    *text = NULL;
+    HvArchLink *d = lock_arch_link();
+    if (!d) return -1;
+    int result = ticket >> 32 == (uint32_t)generation ? hv_arch_link_result(d, (uint32_t)ticket, text) : -1;
+    unlock_arch_link();
+    return result;
+}
+
+void henge_vm_arch_clipboard_cancel(uint64_t ticket) {
+    HvArchLink *d = lock_arch_link();
+    if (!d) return;
+    if (ticket >> 32 == (uint32_t)generation) hv_arch_link_cancel(d, (uint32_t)ticket);
+    unlock_arch_link();
+}
+
 void henge_vm_stop(void) {
     if (state == 4) { /* paused: its CPU threads have ended already, so nothing calls on_exit */
         pthread_rwlock_wrlock(&api_lock);
@@ -452,7 +543,7 @@ void henge_vm_stop(void) {
             exit_reason = HV_EXIT_HALT;
             exit_outcome = HENGE_VM_OUTCOME_HOST_STOP;
             state = 2;
-            fprintf(stderr, "henge: the paused Mac was stopped and released\n");
+            fprintf(stderr, "henge: the paused guest was stopped and released\n");
         }
         pthread_rwlock_unlock(&api_lock);
         return;
@@ -604,7 +695,8 @@ int henge_vm_guest_el0(void) {
 
 void henge_vm_share(const char *folder, const char *socket_path, const char *agent, const char *audio_tool) {
     hv_share_reset_session();
-    if (hv_share_start(folder, socket_path, agent, audio_tool, hv_virtio_fs_dup_folder) == 0) hv_net_set_share_socket(socket_path);
+    if (hv_share_start(folder, socket_path, agent, audio_tool, hv_virtio_fs_dup_folder, hv_virtio_fs_folder_names) == 0)
+        hv_net_set_share_socket(socket_path);
     hv_virtio_fs_set_folder(folder); /* the Mac also gets the folder as a disk of its own (devices/virtio_fs.c) */
 }
 void henge_vm_share_helper(const char *path, const char *version) { hv_share_set_helper(path, version); }
@@ -736,6 +828,8 @@ void henge_vm_set_display_layer(void *layer) {
        Main-thread layer detachment need not wait for disk/GPU teardown. */
     hv_vm_set_display_layer(layer);
 }
+void henge_vm_set_arch_layer(void *layer) { hv_vm_set_arch_layer(layer); }
+int henge_vm_arch_metal(void) { return hv_vm_arch_metal(); }
 uint32_t henge_vm_display_hz(void) {
     if (!lock_running()) return 0;
     uint32_t hz = hv_pvg_lite_display_hz(hv_vm_board()->pvg);
@@ -764,15 +858,39 @@ uint64_t henge_vm_gpu_frames(void) {
     pthread_rwlock_unlock(&api_lock);
     return result;
 }
-int henge_vm_boot_display(const uint8_t **pixels, int *width, int *height, int *stride) {
+/* Keep the starting indicator visible until the boot console has
+   actually drawn. Linux can clear XRGB with either value of X. */
+static int blank_console(const uint8_t *pixels, size_t bytes) {
+    const uint32_t *p = (const uint32_t *)pixels;
+    for (size_t i = 0; i < bytes / 4; ++i)
+        if (p[i] & 0x00ffffff) return 0;
+    return 1;
+}
+
+static int copy_display(int arch_only, const uint8_t *previous, size_t previous_bytes,
+                        const uint8_t **pixels, int *width, int *height, int *stride) {
     if (!lock_running()) return -1;
     HvBootDisplay d;
     int result = -1;
-    if (hv_vm_boot_display(&d) == 0) {
+    if ((!arch_only || hv_vm_board()->linux_guest) && hv_vm_boot_display(&d) == 0) {
         size_t bytes = (size_t)d.stride * d.height;
+        int metal = hv_wayland_active(hv_vm_board()->wayland);
+        if ((arch_only && (metal || (!previous && blank_console(d.pixels, bytes)))) ||
+            (!metal && previous && previous_bytes == bytes && !memcmp(previous, d.pixels, bytes))) {
+            pthread_rwlock_unlock(&api_lock);
+            return 1;
+        }
+        if (metal) bytes = HM_MAX_PIXELS * 4;
         uint8_t *copy = malloc(bytes);
         if (copy) {
-            memcpy(copy, d.pixels, bytes);
+            if (metal) {
+                if (hv_wayland_snapshot(hv_vm_board()->wayland, copy, bytes, &d.width, &d.height)) {
+                    free(copy);
+                    pthread_rwlock_unlock(&api_lock);
+                    return -1;
+                }
+                d.stride = d.width * 4;
+            } else memcpy(copy, d.pixels, bytes);
             *pixels = copy;
             *width = (int)d.width;
             *height = (int)d.height;
@@ -782,6 +900,12 @@ int henge_vm_boot_display(const uint8_t **pixels, int *width, int *height, int *
     }
     pthread_rwlock_unlock(&api_lock);
     return result;
+}
+int henge_vm_boot_display(const uint8_t **pixels, int *width, int *height, int *stride) {
+    return copy_display(0, NULL, 0, pixels, width, height, stride);
+}
+int henge_vm_arch_frame(const uint8_t *previous, size_t bytes, const uint8_t **pixels, int *width, int *height, int *stride) {
+    return copy_display(1, previous, bytes, pixels, width, height, stride);
 }
 void henge_vm_free_display(const uint8_t *pixels) { free((void *)pixels); }
 

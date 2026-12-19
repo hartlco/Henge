@@ -37,6 +37,8 @@ typedef struct HvVmConfig {
     /* JIT memory the host already has (iOS: granted by a debugger), or NULL to map it here. */
     void *jit_rx, *jit_rw;
     size_t jit_bytes;         /* 0: 768 MB */
+    /* Together select the fixed Arch board. Only disk is opened, never a Mac ROM or NVRAM. */
+    const char *linux_image, *linux_dtb, *linux_initrd, *linux_share;
 } HvVmConfig;
 
 /* Returns 0, or -1 with a reason in err. */
@@ -50,6 +52,8 @@ HvCpu *hv_vm_cpu(int index);
 extern void (*hv_prof_register)(void); /* debugging: each thread that will run guest code calls this */
 /* Frames go to this CAMetalLayer, drawn by the GPU, instead of hv_vm_boot_display. */
 void hv_vm_set_display_layer(void *layer);
+void hv_vm_set_arch_layer(void *layer);
+int hv_vm_arch_metal(void);
 uint64_t hv_vm_gpu_frames(void);
 /* Whether the Mac has turned its display off (after some idle minutes; input from here turns it on again). */
 int hv_vm_display_off(void);
@@ -152,7 +156,7 @@ void hv_vm_touch_frame(uint32_t ts_ms); /* commit one frame with every finger th
 void hv_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms);
 
 void hv_vm_touch_button(int down); /* the pad's full press (a click) */
-/* The absolute pointer on the USB bus: put the guest's pointer at x, y, each 0..1 across its screen. */
+/* Put the guest pointer at x, y, each 0..1 across its screen (Mac USB tablet or Linux virtio mouse). */
 void hv_vm_pointer_at(double x, double y);
 /* For the log: the relative mouse's events queued, delivered to the guest, dropped, still waiting, and the event
    buffers the guest has posted (hv_virtio_input_counts). */

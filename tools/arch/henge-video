@@ -1,0 +1,77 @@
+#!/bin/bash
+# A convenience command for the stock FFmpeg package. Keep the hardware
+# frames on one VA display and never replace an existing destination.
+set -euo pipefail
+
+usage() {
+    echo 'henge-video [--hevc] [--height 720] INPUT OUTPUT.mp4'
+    echo 'Convert an 8-bit H.264 or HEVC movie with VideoToolbox. The default output is H.264.'
+    echo 'Use --height to resize on Metal. Use --check to list the available hardware codecs.'
+}
+fail() { echo "$*" >&2; exit 1; }
+device=/dev/dri/card0
+export LIBVA_DRIVER_NAME=henge
+unset DISPLAY
+codec=h264
+height=
+while (( $# )); do
+    case "$1" in
+        --help|-h) usage; exit 0 ;;
+        --check) exec vainfo --display drm --device "$device" ;;
+        --hevc) codec=hevc; shift ;;
+        --height)
+            [[ ${2:-} =~ ^[1-9][0-9]{1,3}$ ]] && (( $2 >= 16 && $2 <= 2304 && $2 % 2 == 0 )) ||
+                fail 'Choose an even height from 16 to 2304.'
+            height=$2; shift 2 ;;
+        --) shift; break ;;
+        *) break ;;
+    esac
+done
+if (( $# != 2 )); then usage >&2; exit 2; fi
+[[ -f $1 && -r $1 ]] || fail 'Choose a readable video file.'
+[[ ${2,,} == *.mp4 ]] || fail 'Choose an output name ending in .mp4.'
+[[ ! -e $2 && ! -L $2 ]] || fail 'That output file already exists. Choose a new name.'
+input=$(realpath -- "$1")
+out=$(realpath -m -- "$2")
+[[ -r /dev/henge-video && -r $device ]] || fail 'The Henge video device is unavailable.'
+
+probe=$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,pix_fmt -of csv=p=0 "$input")
+IFS=, read -r source w h pixel _ <<< "$probe"
+[[ $source == h264 || $source == hevc ]] && [[ $pixel == yuv420p ]] ||
+    fail 'Choose an 8-bit H.264 or HEVC movie. Other formats can use regular FFmpeg.'
+[[ $w =~ ^[0-9]+$ && $h =~ ^[0-9]+$ ]] && (( w > 0 && h > 0 && w <= 4096 && h <= 2304 )) ||
+    fail 'The input resolution is outside the hardware range.'
+filters=()
+if [[ -n $height ]] && (( height != h )); then
+    w=$(( (w * height + h) / (2 * h) * 2 ))
+    h=$height
+    (( w >= 16 && w <= 4096 )) || fail 'Choose a smaller output size.'
+    filters=(-vf "scale_vaapi=w=$w:h=$h:format=nv12")
+fi
+tag=avc1
+if [[ $codec == hevc ]]; then
+    (( w % 8 == 0 && h % 8 == 0 )) || fail 'This HEVC encoder needs dimensions divisible by 8. Choose H.264 or resize the movie.'
+    tag=hvc1
+fi
+kbps=$((w * h * 4 / 1000 + 500))
+if [[ $codec == hevc ]]; then kbps=$((kbps * 2 / 3)); fi
+audio=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$input")
+sound=(-c:a copy)
+if [[ -n $audio && $audio != aac ]]; then sound=(-c:a aac -b:a 160k); fi
+
+tmp=$(mktemp --tmpdir="$(dirname -- "$out")" .henge-video-XXXXXXXX.mp4)
+child=
+trap 'rm -f -- "$tmp"' EXIT
+trap 'if [[ -n $child ]]; then kill -TERM "$child" 2>/dev/null || true; wait "$child" || true; fi; exit 130' INT TERM
+ffmpeg -v error -nostdin -xerror -y -init_hw_device "vaapi=henge:$device" \
+    -hwaccel vaapi -hwaccel_device henge -hwaccel_output_format vaapi -noautorotate -i "$input" \
+    -map 0:v:0 -map '0:a:0?' "${filters[@]}" -c:v "${codec}_vaapi" -tag:v "$tag" -b:v "${kbps}k" \
+    "${sound[@]}" "$tmp" &
+child=$!
+wait "$child"
+child=
+[[ -s $tmp ]] || fail 'FFmpeg returned an empty file.'
+mv -nT -- "$tmp" "$out"
+[[ ! -e $tmp ]] || fail 'The destination already exists. Choose a new name.'
+trap - EXIT
+echo "Saved $out"

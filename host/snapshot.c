@@ -132,7 +132,9 @@ static uint64_t fingerprint(void) {
     MIX(sizeof(HvXhci)), MIX(offsetof(HvXhci, usbcmd)), MIX(offsetof(HvXhci, mu)), MIX(offsetof(HvXhci, reports));
     MIX(sizeof(HvVirtio)), MIX(sizeof(HvVirtq)), MIX(sizeof(HvVirtioSnd)), MIX(sizeof(HvVirtioInput));
     MIX(sizeof(HvVirtioBalloon)), MIX(sizeof(HvVirtioVt)), MIX(sizeof(HvVirtioFs)), MIX(sizeof(HvVirtioPower)), MIX(sizeof(HvPciDev)), MIX(sizeof(HvPcie)), MIX(sizeof(HvAes)), MIX(sizeof(HvBdif));
-    MIX(sizeof(HvPl011)), MIX(sizeof(HvPl031)), MIX(sizeof(HvPl061)), MIX(sizeof(HvVmapple));
+    /* The Mac portion ends where the Linux-only devices begin. Its
+       original size remains part of the fingerprint of existing saves. */
+    MIX(sizeof(HvPl011)), MIX(sizeof(HvPl031)), MIX(sizeof(HvPl061)), MIX(offsetof(HvVmapple, linux_guest));
     MIX(hv_pvg_lite_state(NULL, NULL, 0)), MIX(CHUNK_PAGES), MIX(PAGE);
 #undef MIX
     return f;

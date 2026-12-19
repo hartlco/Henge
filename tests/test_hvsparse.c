@@ -1,6 +1,7 @@
 #include "hvsparse.h"
 
 #include <assert.h>
+#include <compression.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -39,6 +40,39 @@ static void change_disk(uint64_t at, uint64_t size, void *ctx) {
     int fd = open(ctx, O_WRONLY);
     assert(fd >= 0 && ftruncate(fd, (off_t)size + 512) == 0);
     close(fd);
+}
+
+static void check_seed(int fd, off_t length, off_t size) {
+    uint8_t *input = malloc(length), *xz = malloc(length + 1024);
+    assert(input && xz && pread(fd, input, length, 0) == length);
+    size_t n = compression_encode_buffer(xz, length + 1024, input, length, NULL, COMPRESSION_LZMA);
+    assert(n > 32);
+    int archive = file("seed.xz");
+    assert(write(archive, xz, n) == (ssize_t)n);
+    assert(hv_sparse_install_xz("seed.xz", "copy", size, NULL) != 0);
+    unchanged("copy");
+    assert(hv_sparse_install_xz("seed.xz", "new", size + 1, NULL) != 0);
+    assert(hv_sparse_install_xz("seed.xz", "new", size, ^int(uint64_t done, uint64_t total) {
+        assert(done <= total && total == n);
+        return 1;
+    }) != 0);
+    assert(access("new", F_OK) != 0);
+    assert(!hv_sparse_install_xz("seed.xz", "new", size, NULL));
+    int result = open("new", O_RDONLY);
+    char bytes[4];
+    assert(result >= 0 && lseek(result, 0, SEEK_END) == size);
+    assert(pread(result, bytes, 4, size - 4) == 4 && !memcmp(bytes, "data", 4));
+    close(result);
+    assert(!unlink("new"));
+    assert(write(archive, "x", 1) == 1);
+    assert(hv_sparse_install_xz("seed.xz", "new", size, NULL) != 0);
+    assert(!ftruncate(archive, n - 6));
+    assert(hv_sparse_install_xz("seed.xz", "new", size, NULL) != 0);
+    assert(access("new", F_OK) != 0);
+    close(archive);
+    unlink("seed.xz");
+    free(xz);
+    free(input);
 }
 
 int main(void) {
@@ -82,6 +116,7 @@ int main(void) {
     assert(fd >= 0);
     off_t end = lseek(fd, 0, SEEK_END);
     assert(end > 64);
+    check_seed(fd, end, size);
     off_t flips[] = {8, 16, 32 + 17, end - 17, end - 16, end - 9};
     for (size_t i = 0; i < sizeof flips / sizeof *flips; i++) {
         uint8_t byte;

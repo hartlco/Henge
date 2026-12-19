@@ -27,7 +27,8 @@
 static uint8_t *ram;
 static uint64_t ram_size, ram_base;
 static char want_name[32], want_model[32];
-static int hide_vmm, vmm_now; /* /defaults/vmm-present 1 -> 0, hide_vmm seconds after the watch starts; see vmm() */
+static int hide_vmm, vmm_now; /* minimum delay and whether the deferred Core ML change ran */
+static _Atomic int gpu_drew; /* only a real guest GPU frame qualifies this boot */
 static _Atomic int active; /* the scan thread reads it; stop() clears it from the guest thread */
 static int total_changed, diag;
 static double started, last_pass, paused_at;
@@ -141,10 +142,10 @@ static int is_dtb(const uint8_t *b, uint64_t avail) { return hv_dtb_header(b, av
    path"), although the paravirtual GPU runs the same convolutions about 7x faster than the emulated CPU. Clearing it
    lets Core ML pick the GPU. Not at boot: with it 0 from the start watchdogd crashes and the guest panics (24G90). The
    kernel answers the sysctl from this blob on every call (PE_get_default), so clearing it once launchd's boot-time
-   decisions are made (watchdogd is simply not started in a VM) reaches every app started later. On by default, 60 s
-   after the watch starts (an iPad cold boot draws its first screen by 21 s, a lab boot is settled by 30 s; launchd
-   decides about watchdogd long before either); HV_HIDE_VMM=0 leaves the flag alone, HV_HIDE_VMM=N waits N seconds
-   (at least 30). A 4-byte 1 becomes 0; nothing else changes. */
+   decisions are made (watchdogd is simply not started in a VM) reaches every app started later. A slow disk can
+   leave launchd in early startup even after 60 seconds. Require the guest's first GPU frame as well as the delay.
+   If the scan times out or ends in sleep before a frame, keep the boot value. HV_HIDE_VMM=0 leaves it alone.
+   HV_HIDE_VMM=N sets the minimum delay in seconds (at least 30, default 60). */
 static int vmm(uint8_t *data, uint32_t len) {
     if (!vmm_now || len != 4 || le32(data) != 1) return 0;
     memset(data, 0, 4);
@@ -876,6 +877,7 @@ int hv_dt_fixup_start(uint8_t *r, uint64_t size, uint64_t base, const char *prod
     const char *hv = getenv("HV_HIDE_VMM");
     hide_vmm = !hv ? 60 : atoi(hv) <= 0 ? 0 : atoi(hv) < 30 ? 60 : atoi(hv);
     vmm_now = 0;
+    gpu_drew = 0;
     const char *sv = getenv("HV_SIP");
     /* The live variable (host/vm.c) is what the app uses. The device-tree write is a lab-only attempt at a
        boot-time route: HV_SIP_DT makes it run too, because taking over lp-stng is not something to do on a
@@ -1504,9 +1506,12 @@ void hv_dt_fixup_sip_dump(void) {
     if (!hits) fprintf(stderr, "  no lp-sip0 in RAM\n");
 }
 
-/* HV_HIDE_VMM: once boot is far enough along (the GPU drew, or the watch gave up), clear vmm-present. */
+static int vmm_pending(void) {
+    return gpu_drew && hide_vmm && !vmm_now;
+}
+
 void hv_dt_fixup_clear_vmm(void) {
-    if (!hide_vmm || vmm_now) return;
+    if (!vmm_pending()) return;
     vmm_now = 1;
     int n = have_final ? patch_final() : 0;
     if (n) fprintf(stderr, "hengevm: device tree: vmm-present cleared after %.0f s (kern.hv_vmm_present 0: Core ML may use the GPU)\n", now() - started);
@@ -1595,9 +1600,9 @@ static void nap(unsigned us) {
 
 static void *scan_thread(void *arg) {
     (void)arg;
-    while (!quit && (active || (hide_vmm && !vmm_now))) {
+    while (!quit && (active || vmm_pending())) {
         if (active) hv_dt_fixup_poll();
-        if (!quit && hide_vmm && !vmm_now && now() - started >= hide_vmm) hv_dt_fixup_clear_vmm();
+        else if (!quit && now() - started >= hide_vmm) hv_dt_fixup_clear_vmm();
         nap(active ? 1000 : 250000);
     }
     return NULL;
@@ -1619,6 +1624,7 @@ void hv_dt_fixup_stop(void) {
             (unsigned long long)passes, (unsigned long long)magic_seen, (unsigned long long)magic_valid,
             (unsigned long long)string_hits, total_changed, total_changed == 1 ? "" : "s",
             total_changed ? "" : ", the guest keeps its own name");
+    gpu_drew = 1;
     active = 0;
 }
 
@@ -1637,7 +1643,7 @@ int hv_dt_fixup_pause(void) {
     hv_dt_fixup_join();
     active = scanning;
     paused_at = now();
-    return scanning || (hide_vmm && !vmm_now);
+    return scanning || vmm_pending();
 }
 
 void hv_dt_fixup_join(void) {

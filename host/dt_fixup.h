@@ -71,8 +71,8 @@ void hv_dt_fixup_stop_asleep(void);
    and a Mac stopped before its GPU drew (or within the vmm-present wait) still has it running. hv_dt_fixup_start
    calls it too, so a new machine never shares state with an old scan. Safe to call any number of times. */
 void hv_dt_fixup_join(void);
-/* Clears /defaults/vmm-present (kern.hv_vmm_present) in the held boot tree now, if HV_HIDE_VMM allows it (on by
-   default). The scan thread calls this on its own once the guest has booted; tests call it directly. */
+/* Apply the deferred Core ML change only after a guest GPU frame. The scan
+   thread calls this after the minimum delay. Tests simulate timer expiry. */
 void hv_dt_fixup_clear_vmm(void);
 /* HV_SIP lab: log the held tree's /chosen/asmb properties, the lp-sip0 slot's raw bytes, and where boot_args
    points now (the input file's "sipdump"). */

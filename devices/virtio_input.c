@@ -14,6 +14,7 @@
 #define CFG_ID_DEVIDS 0x03
 #define CFG_PROP_BITS 0x10
 #define CFG_EV_BITS 0x11
+#define CFG_ABS_INFO 0x12
 
 static void set_bit(uint8_t *bits, unsigned n) {
     bits[n / 8] |= (uint8_t)(1u << (n % 8));
@@ -68,6 +69,17 @@ static void answer(HvVirtioInput *d) {
             set_bit(data, HV_REL_HWHEEL);
             set_bit(data, HV_REL_WHEEL);
             size = 2;
+        } else if (d->kind == HV_VINPUT_LINUX_MOUSE && subsel == HV_EV_ABS) {
+            set_bit(data, HV_ABS_X);
+            set_bit(data, HV_ABS_Y);
+            size = 1;
+        }
+        break;
+    case CFG_ABS_INFO:
+        if (d->kind == HV_VINPUT_LINUX_MOUSE && (subsel == HV_ABS_X || subsel == HV_ABS_Y)) {
+            const uint32_t axis[] = {0, HV_ABS_MAX, 0, 0, 0}; /* min, max, fuzz, flat, res */
+            memcpy(data, axis, sizeof axis);
+            size = sizeof axis;
         }
         break;
     default:

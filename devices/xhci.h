@@ -97,6 +97,8 @@ HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus);
 void hv_xhci_key(HvXhci *x, uint8_t usage, int down);
 /* The same, by Linux input key code (what the host UI produces). */
 void hv_xhci_key_linux(HvXhci *x, uint16_t code, int down);
+/* The same key table in reverse for a guest using an evdev keyboard. */
+uint16_t hv_linux_key_from_hid(uint8_t usage);
 /* With CPUs stopped, end any held keys, touches and trackpad press. */
 void hv_xhci_release_all(HvXhci *x);
 /* Keyboard reports the guest has taken so far (a controller reset does not clear it). */

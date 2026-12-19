@@ -681,6 +681,8 @@ int hv_mem_emulate(HvCpu *cpu, uint32_t insn, uint64_t pc) {
     switch (op.kind) {
     case HV_MEM_EXCL:
         rc = do_exclusive(cpu, &op, va, el, pc);
+        if (!rc && op.load && (insn & (1u << 15)))
+            __atomic_thread_fence(__ATOMIC_ACQUIRE); /* LDAXR / LDAXP */
         break;
     case HV_MEM_CAS:
     case HV_MEM_ATOMIC:

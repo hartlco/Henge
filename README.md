@@ -23,13 +23,18 @@
 
 Download macOS, install it on the device, and use it.
 
+Builds with the experimental [Arch Linux ARM desktop](docs/arch-wayland.md) also let you choose **Machines → Arch Linux**.
+It boots straight into Wayland and has its own disk. You can try it without installing macOS.
+The optional Arch installer includes experimental Vulkan, OpenGL and OpenGL ES drivers
+that render through Metal. Open **Henge → Check GPU Acceleration** inside Arch to test them.
+
 - **Own emulator** — iOS gives apps no hypervisor, so Henge runs the Mac's arm64 code through its own JIT, with its own MMU and devices. It doesn't use QEMU or Virtualization.framework.
 - **Installs on the device** — Henge downloads Apple's restore image and restores it the way a Mac does. No Mac needed, and nothing is decrypted or patched.
 - **Graphics** — macOS draws through a virtual GPU, and Henge replays its commands with Metal. Safari and Electron apps like Discord draw on it.
 - **Touch** — The screen is a Magic Trackpad 2: two fingers to scroll, and the Mac's own gestures work on it — three-finger swipes for Spaces and Mission Control and more. The volume buttons are its buttons: up clicks, down right-clicks, hold to drag. Esc, Tab, Control, Option and Command sit above the keyboard.
 - **Keyboard and mouse** — On iPad, a Magic Keyboard or a Bluetooth keyboard and mouse drive the Mac directly. In Settings → Keyboard, opt in to Control-Tab for the Mac app switcher, Control-Q to quit the current Mac app, or Control-Space for Spotlight.
 - **External display** — During a Mac session, connect a display with a video-capable USB-C cable or a USB-C/HDMI dock. The mode activates automatically: the monitor shows the Mac, while the iPhone or iPad keeps its trackpad and keyboard controls. Disconnect to return the image to the device. The existing guest resolution is preserved. On iOS 17–26 the same happens through an older iOS route, not yet tried on hardware; outside a Mac session the display mirrors the device. USB-C video is user-confirmed on an iPhone 17 Pro running iOS 27 (development build 0.1/2).
-- **Sharing** — Copy and paste between macOS and the device, and a shared folder that shows up in Files and on the Mac. Henge Helper can [make previews of shared photos on the iPad](docs/shared-image-previews.md).
+- **Sharing** — Copy and paste between macOS and the device, and a shared folder that shows up in Files and on the Mac. Henge Helper can [open a read-only photo import disk with file dates](docs/photo-import.md) or [make previews of shared photos on the iPad](docs/shared-image-previews.md).
 - **Fits the screen** — On iPad, a new Mac gets a screen the shape of the iPad's, so there are no black bars.
 
 On an iPhone 17 Pro, macOS reaches the lock screen in about 15 seconds. Discord installs, opens in about 15 seconds, logs in and sends messages.

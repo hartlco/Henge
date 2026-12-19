@@ -1,0 +1,270 @@
+--- a/src/gallium/auxiliary/draw/draw_private.h
++++ b/src/gallium/auxiliary/draw/draw_private.h
+@@ -348,6 +348,8 @@
+    /** Stream output (vertex feedback) state */
+    struct {
+       struct draw_so_target *targets[PIPE_MAX_SO_BUFFERS];
++      bool capture_only;
++      uint64_t written, generated;
+       unsigned num_targets;
+    } so;
+ 
+--- a/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline.c
++++ b/src/gallium/auxiliary/draw/draw_pt_fetch_shade_pipeline.c
+@@ -344,7 +344,7 @@
+     * if there's no position, need to stop now, or the latter stages
+     * will try to access non-existent position output.
+     */
+-   if (draw_current_shader_position_output(draw) != -1) {
++   if (!draw->so.capture_only && draw_current_shader_position_output(draw) != -1) {
+       if (draw_pt_post_vs_run(fpme->post_vs, vert_info, prim_info)) {
+          opt |= PT_PIPELINE;
+       }
+--- a/src/gallium/auxiliary/draw/draw_pt_so_emit.c
++++ b/src/gallium/auxiliary/draw/draw_pt_so_emit.c
+@@ -285,7 +285,10 @@
+                u_decomposed_prims_for_vertices(input_prims->prim,
+                                                input_prims->primitive_lengths[i]);
+          }
+-         render->set_stream_output_info(render, 0, 0, total);
++         if (draw->so.capture_only)
++            draw->so.generated += total;
++         else
++            render->set_stream_output_info(render, 0, 0, total);
+       }
+       return;
+    }
+@@ -319,6 +322,11 @@
+                         start, count);
+          }
+       }
++      if (draw->so.capture_only) {
++         draw->so.written += emit->has_so ? emit->emitted_primitives : 0;
++         draw->so.generated += emit->generated_primitives;
++         continue;
++      }
+       render->set_stream_output_info(render,
+                                      stream,
+                                      emit->has_so ? emit->emitted_primitives : 0,
+--- a/src/gallium/drivers/zink/zink_compiler.c
++++ b/src/gallium/drivers/zink/zink_compiler.c
+@@ -6371,6 +6371,10 @@
+    if (!nir->info.internal)
+       nir_foreach_shader_out_variable(var, nir)
+          var->data.explicit_xfb_buffer = 0;
++   if (!screen->info.have_EXT_transform_feedback) {
++      nir->xfb_info = NULL;
++      nir->info.has_transform_feedback_varyings = false;
++   }
+    if (nir->xfb_info && nir->xfb_info->output_count && nir->info.outputs_written)
+       update_so_info(zs, nir, nir->info.outputs_written, have_psiz);
+    zink_shader_serialize_blob(nir, &zs->blob);
+--- a/src/mesa/main/draw.c
++++ b/src/mesa/main/draw.c
+@@ -1625,6 +1625,7 @@
+     */
+    struct st_context *st = st_context(ctx);
+    if (index_bo && ctx->Driver.DrawGallium == st_draw_gallium &&
++       !_mesa_is_xfb_active_and_unpaused(ctx) && !ctx->Query.PrimitivesGenerated[0] &&
+        st->cso_context->draw_vbo == tc_draw_vbo && ctx->DrawID == 0) {
+       assert(!st->draw_needs_minmax_index);
+       struct pipe_resource *index_buffer =
+--- a/src/mesa/main/mtypes.h
++++ b/src/mesa/main/mtypes.h
+@@ -1877,6 +1877,8 @@
+     * Not tracked for desktop GL since it's unnecessary.
+     */
+    unsigned GlesRemainingPrims;
++   /* Offsets in bytes for the draw-module stream output fallback. */
++   unsigned CapturedBytes[PIPE_MAX_SO_BUFFERS];
+ 
+    /**
+     * The program active when BeginTransformFeedback() was called.
+--- a/src/mesa/main/queryobj.c
++++ b/src/mesa/main/queryobj.c
+@@ -129,6 +129,10 @@
+ {
+    struct st_context *st = st_context(ctx);
+    switch (type) {
++   case PIPE_QUERY_PRIMITIVES_GENERATED:
++   case PIPE_QUERY_PRIMITIVES_EMITTED:
++      /* Accumulated by the state tracker's stream output fallback. */
++      return !st->screen->caps.max_stream_output_buffers;
+    case PIPE_QUERY_OCCLUSION_COUNTER:
+    case PIPE_QUERY_OCCLUSION_PREDICATE:
+    case PIPE_QUERY_OCCLUSION_PREDICATE_CONSERVATIVE:
+--- a/src/mesa/main/transformfeedback.c
++++ b/src/mesa/main/transformfeedback.c
+@@ -428,6 +428,12 @@
+    max_num_targets = MIN2(ARRAY_SIZE(obj->Buffers),
+                           ARRAY_SIZE(obj->targets));
+ 
++   if (!pipe->screen->caps.max_stream_output_buffers) {
++      memset(obj->CapturedBytes, 0, sizeof(obj->CapturedBytes));
++      _mesa_update_valid_to_render_state(ctx);
++      return;
++   }
++
+    /* Convert the transform feedback state into the gallium representation. */
+    for (i = 0; i < max_num_targets; i++) {
+       struct gl_buffer_object *bo = obj->Buffers[i];
+--- a/src/mesa/main/version.c
++++ b/src/mesa/main/version.c
+@@ -298,6 +298,7 @@
+                          extensions->NV_texture_rectangle &&
+                          consts->Program[MESA_SHADER_VERTEX].MaxTextureImageUnits >= 16);
+    const bool ver_3_2 = (ver_3_1 &&
++                         consts->MaxGeometryOutputVertices >= 256 &&
+                          consts->GLSLVersion >= 150 &&
+                          extensions->ARB_depth_clamp &&
+                          extensions->ARB_draw_elements_base_vertex &&
+--- a/src/mesa/state_tracker/st_draw.c
++++ b/src/mesa/state_tracker/st_draw.c
+@@ -42,6 +42,7 @@
+ #include "main/bufferobj.h"
+ #include "main/macros.h"
+ #include "main/varray.h"
++#include "main/transformfeedback.h"
+ 
+ #include "vbo/vbo.h"
+ 
+@@ -122,6 +123,10 @@
+ 
+    struct st_context *st = st_context(ctx);
+ 
++   if (!st->screen->caps.max_stream_output_buffers &&
++       (_mesa_is_xfb_active_and_unpaused(ctx) || ctx->Query.PrimitivesGenerated[0]))
++      st_feedback_draw_vbo(ctx, info, drawid_offset, indirect, draws, num_draws);
++
+    cso_draw_vbo(st->cso_context, info, drawid_offset, indirect, draws, num_draws);
+ }
+ 
+@@ -132,16 +137,12 @@
+                           const unsigned char *mode,
+                           unsigned num_draws)
+ {
+-   struct st_context *st = st_context(ctx);
+-
+    unsigned i, first;
+-   struct cso_context *cso = st->cso_context;
+-
+    /* Find consecutive draws where mode doesn't vary. */
+    for (i = 0, first = 0; i <= num_draws; i++) {
+       if (i == num_draws || mode[i] != mode[first]) {
+          info->mode = mode[first];
+-         cso_draw_vbo(cso, info, 0, NULL, &draws[first], i - first);
++         st_draw_gallium(ctx, info, 0, NULL, &draws[first], i - first);
+          first = i;
+ 
+          /* We can pass the reference only once. st_buffer_object keeps
+--- a/src/mesa/state_tracker/st_draw_feedback.c
++++ b/src/mesa/state_tracker/st_draw_feedback.c
+@@ -30,6 +30,7 @@
+ #include "main/image.h"
+ #include "main/macros.h"
+ #include "main/varray.h"
++#include "main/transformfeedback.h"
+ 
+ #include "vbo/vbo.h"
+ 
+@@ -386,11 +387,65 @@
+    }
+    draw_set_images(draw, PIPE_SHADER_VERTEX, images, prog->info.num_images);
+ 
++   /* Run the existing Gallium vertex interpreter only for actual
++    * transform feedback or primitive queries. The normal Zink draw still
++    * performs rasterization and shading on Metal. */
++   struct gl_transform_feedback_object *xfb = ctx->TransformFeedback.CurrentObject;
++   struct pipe_transfer *captures[PIPE_MAX_SO_BUFFERS] = {0};
++   struct draw_so_target targets[PIPE_MAX_SO_BUFFERS] = {0};
++   struct draw_so_target *streams[PIPE_MAX_SO_BUFFERS] = {0};
++   bool capture = ctx->RenderMode == GL_RENDER && !st->screen->caps.max_stream_output_buffers &&
++                  (_mesa_is_xfb_active_and_unpaused(ctx) || ctx->Query.PrimitivesGenerated[0]);
++   if (capture) {
++      if (_mesa_is_xfb_active_and_unpaused(ctx)) {
++         unsigned active = xfb->program->sh.LinkedTransformFeedback->ActiveBuffers;
++         for (unsigned j = 0; j < PIPE_MAX_SO_BUFFERS; ++j) {
++            if (!(active & (1u << j)))
++               continue;
++            struct pipe_resource *res = xfb->Buffers[j]->buffer;
++            if (!res || xfb->Size[j] <= 0)
++               goto unmap_captures;
++            targets[j].target.buffer_size = MIN2(xfb->Size[j], INT_MAX);
++            targets[j].internal_offset = xfb->CapturedBytes[j];
++            targets[j].mapping = pipe_buffer_map_range(pipe, res, xfb->Offset[j],
++                                                       targets[j].target.buffer_size,
++                                                       PIPE_MAP_READ | PIPE_MAP_WRITE, &captures[j]);
++            if (!targets[j].mapping) {
++               _mesa_error(ctx, GL_OUT_OF_MEMORY, "transform feedback buffer");
++               goto unmap_captures;
++            }
++            streams[j] = &targets[j];
++         }
++      }
++      draw->so.capture_only = true;
++      draw->so.written = draw->so.generated = 0;
++      draw_collect_primitives_generated(draw, ctx->Query.PrimitivesGenerated[0] != NULL);
++      draw_set_mapped_so_targets(draw, PIPE_MAX_SO_BUFFERS, streams);
++   }
++
+    /* draw here */
+    for (i = 0; i < num_draws; i++) {
+       draw_vbo(draw, info, info->increment_draw_id ? i : 0, indirect,
+                &draws[i], 1, ctx->TessCtrlProgram.patch_vertices);
+    }
++
++   if (capture) {
++      draw_flush(draw);
++      draw_set_mapped_so_targets(draw, 0, NULL);
++      draw_collect_primitives_generated(draw, false);
++      draw->so.capture_only = false;
++      if (ctx->Query.PrimitivesWritten[0])
++         ctx->Query.PrimitivesWritten[0]->Result += draw->so.written;
++      if (ctx->Query.PrimitivesGenerated[0])
++         ctx->Query.PrimitivesGenerated[0]->Result += draw->so.generated;
++      for (unsigned j = 0; j < PIPE_MAX_SO_BUFFERS; ++j)
++         if (streams[j])
++            xfb->CapturedBytes[j] = streams[j]->internal_offset;
++   }
++unmap_captures:
++   for (unsigned j = 0; j < PIPE_MAX_SO_BUFFERS; ++j)
++      if (captures[j])
++         pipe_buffer_unmap(pipe, captures[j]);
+ 
+    /* unmap images */
+    for (unsigned i = 0; i < prog->info.num_images; i++) {
+--- a/src/mesa/state_tracker/st_extensions.c
++++ b/src/mesa/state_tracker/st_extensions.c
+@@ -434,6 +434,11 @@
+       screen->caps.max_stream_output_separate_components;
+    c->MaxTransformFeedbackInterleavedComponents =
+       screen->caps.max_stream_output_interleaved_components;
++   if (!screen->caps.max_stream_output_buffers) {
++      c->MaxTransformFeedbackBuffers = PIPE_MAX_SO_BUFFERS;
++      c->MaxTransformFeedbackInterleavedComponents = 64;
++      c->MaxTransformFeedbackSeparateComponents = 4;
++   }
+    c->MaxVertexStreams =
+       MAX2(1, screen->caps.max_vertex_streams);
+ 
+@@ -1059,7 +1064,8 @@
+    EXT_CAP(ARB_timer_query,                  query_timestamp);
+    EXT_CAP(ARB_transform_feedback2,          stream_output_pause_resume);
+    EXT_CAP(ARB_transform_feedback3,          stream_output_interleave_buffers);
+-   EXT_CAP(ARB_transform_feedback_overflow_query, query_so_overflow);
++   if (screen->caps.max_stream_output_buffers)
++      EXT_CAP(ARB_transform_feedback_overflow_query, query_so_overflow);
+    EXT_CAP(ARB_fragment_shader_interlock,    fragment_shader_interlock);
+ 
+    EXT_CAP(EXT_blend_equation_separate,      blend_equation_separate);
+@@ -1088,7 +1094,9 @@
+    EXT_CAP(EXT_texture_mirror_clamp,         texture_mirror_clamp);
+    EXT_CAP(EXT_texture_shadow_lod,           texture_shadow_lod);
+    EXT_CAP(EXT_texture_swizzle,              texture_swizzle);
+-   EXT_CAP(EXT_transform_feedback,           max_stream_output_buffers);
++   /* The private Henge build implements vertex capture in Gallium draw
++    * when Metal has no native transform feedback. */
++   extensions->EXT_transform_feedback = consts->MaxTransformFeedbackBuffers > 0;
+    EXT_CAP(EXT_window_rectangles,            max_window_rectangles);
+ 
+    EXT_CAP(KHR_shader_subgroup,              shader_subgroup_size);

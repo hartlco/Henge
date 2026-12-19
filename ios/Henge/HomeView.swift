@@ -1,16 +1,18 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Your Mac as you left it, and one big button.
+/// Choosing a guest doesn't touch either disk or consume a paused Mac.
 struct HomeView: View {
+    private enum System { case macOS, arch }
     @ObservedObject private var machines = Machines.shared
     @ObservedObject private var jit = JITCoordinator.shared
     @ObservedObject private var installer = Installer.shared
-    @Binding var running: VirtualMac?
+    @Binding var running: RunningGuest?
     @Binding var tab: RootView.Tab
     @State private var picking = false
     @State private var jitReady = JITBootstrap.ready
     @State private var chosen: UUID?
+    @State private var system = System.macOS
 
     /// The Mac on show: the one picked, or the one used last.
     private var mac: VirtualMac? {
@@ -22,9 +24,22 @@ struct HomeView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 14) {
+                    if ArchLinux.installer != nil {
+                        Picker("Operating system", selection: $system) {
+                            Text("macOS").tag(System.macOS)
+                            Text("Arch Linux").tag(System.arch)
+                        }
+                        .pickerStyle(.segmented)
+                    }
                     notices
-                    if let mac {
-                        MacHero(mac: mac, jitReady: jitReady, start: { running = mac }, turnOnJIT: { jit.enable() },
+                    if system == .arch, let archInstaller = ArchLinux.installer {
+                        ArchCard(installer: archInstaller, jitReady: jitReady,
+                                 jitNote: JITBootstrap.lastFailure ?? jit.automaticDescription,
+                                 start: { running = .arch($0) }, turnOnJIT: { jit.enable() })
+                            .id(running == nil)
+                            .disabled(machines.exporting != nil || installer.busy)
+                    } else if let mac {
+                        MacHero(mac: mac, jitReady: jitReady, start: { running = .mac(mac) }, turnOnJIT: { jit.enable() },
                                 jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription))
                             .disabled(machines.exporting != nil || installer.busy)
                         HStack(spacing: 10) {
@@ -57,7 +72,7 @@ struct HomeView: View {
             .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
                 if case let .success(url) = result { machines.importFolder(url) }
             }
-            .task(id: running?.id) {
+            .task(id: running == nil) {
                 guard running == nil else { return }
                 while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug
                     jitReady = JITBootstrap.ready

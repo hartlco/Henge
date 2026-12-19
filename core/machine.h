@@ -476,6 +476,7 @@ typedef struct HvMachine {
     uint64_t vimage_epoch;
     HvQos qos;           /* efficiency cores: see HvQos */
     int kernel_named; /* the guest kernel's version string has been looked for (print_stats) */
+    uint8_t idle_poll_ms; /* fallback for WFI with no imminent timer. Zero keeps the 10 ms default. */
 } HvMachine;
 
 /* Where a CPU's own thread counts for --stats: its HvPerCpu copy (CPUs made without one, in some tests: the machine's). */

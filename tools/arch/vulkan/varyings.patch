@@ -1,0 +1,105 @@
+--- a/src/gallium/drivers/zink/zink_compiler.c
++++ b/src/gallium/drivers/zink/zink_compiler.c
+@@ -3877,8 +3877,18 @@
+ static bool
+ add_derefs(nir_shader *nir)
+ {
+-   return nir_shader_intrinsics_pass(nir, add_derefs_instr,
+-                                     nir_metadata_dominance, NULL);
++   bool progress = nir_shader_intrinsics_pass(nir, add_derefs_instr,
++                                              nir_metadata_dominance, NULL);
++   /* The per-block IO pass can pack the vertex stores while leaving
++    * fragment loads split across branches. Metal requires the same
++    * varying on both sides. Merge compatible variables after rebuilding
++    * derefs, when interpolation and component qualifiers are available.
++    */
++   if (nir->info.stage == MESA_SHADER_VERTEX)
++      NIR_PASS(progress, nir, nir_lower_io_to_vector, nir_var_shader_out);
++   if (nir->info.stage == MESA_SHADER_FRAGMENT)
++      NIR_PASS(progress, nir, nir_lower_io_to_vector, nir_var_shader_in);
++   return progress;
+ }
+ 
+ static struct zink_shader_object
+@@ -6231,7 +6241,9 @@
+       NIR_PASS_V(nir, fixup_io_locations);
+ 
+    NIR_PASS_V(nir, lower_basevertex);
+-   NIR_PASS_V(nir, lower_baseinstance);
++   /* With zero-based draws, InstanceIndex already is the GL instance ID. */
++   if (screen->base.caps.start_instance)
++      NIR_PASS_V(nir, lower_baseinstance);
+    NIR_PASS_V(nir, split_bitfields);
+    if (!screen->info.feats.features.shaderStorageImageMultisample)
+       NIR_PASS_V(nir, strip_tex_ms);
+--- a/src/gallium/drivers/zink/zink_draw.cpp
++++ b/src/gallium/drivers/zink/zink_draw.cpp
+@@ -253,7 +253,7 @@
+ 
+ template <zink_dynamic_state DYNAMIC_STATE, bool BATCH_CHANGED>
+ static bool
+-update_gfx_pipeline(struct zink_context *ctx, struct zink_batch_state *bs, enum mesa_prim mode)
++update_gfx_pipeline(struct zink_context *ctx, struct zink_batch_state *bs, enum mesa_prim mode, bool &pipeline_changed)
+ {
+    VkPipeline prev_pipeline = ctx->gfx_pipeline_state.pipeline;
+    const struct zink_screen *screen = zink_screen(ctx->base.screen);
+@@ -262,15 +262,20 @@
+       zink_gfx_program_update_optimal(ctx);
+    else
+       zink_gfx_program_update(ctx);
+-   bool pipeline_changed = false;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    if (!ctx->curr_program->base.uses_shobj) {
+       if (screen->info.have_EXT_graphics_pipeline_library)
+          pipeline = zink_get_gfx_pipeline<DYNAMIC_STATE, true>(ctx, ctx->curr_program, &ctx->gfx_pipeline_state, mode);
+       else
+          pipeline = zink_get_gfx_pipeline<DYNAMIC_STATE, false>(ctx, ctx->curr_program, &ctx->gfx_pipeline_state, mode);
+-   }
+-   if (pipeline) {
++      /* A failed pipeline does not turn a pipeline program into a
++       * shader-object program. Skip this draw, never bind a stale
++       * pipeline or call an unavailable CmdBindShadersEXT.
++       */
++      if (unlikely(!pipeline)) {
++         ctx->gfx_pipeline_state.pipeline = VK_NULL_HANDLE;
++         return false;
++      }
+       pipeline_changed = prev_pipeline != pipeline;
+       if (BATCH_CHANGED || pipeline_changed || ctx->shobj_draw)
+          VKCTX(CmdBindPipeline)(bs->cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+@@ -293,7 +298,7 @@
+       }
+       ctx->shobj_draw = true;
+    }
+-   return pipeline_changed;
++   return true;
+ }
+ 
+ static enum mesa_prim
+@@ -519,7 +524,9 @@
+    if (have_streamout && ctx->dirty_so_targets)
+       zink_emit_stream_output_targets(pctx);
+ 
+-   bool pipeline_changed = update_gfx_pipeline<DYNAMIC_STATE, BATCH_CHANGED>(ctx, bs, mode);
++   bool pipeline_changed = false;
++   if (!update_gfx_pipeline<DYNAMIC_STATE, BATCH_CHANGED>(ctx, bs, mode, pipeline_changed))
++      return;
+ 
+    if (BATCH_CHANGED || ctx->vp_state_changed || (DYNAMIC_STATE == ZINK_NO_DYNAMIC_STATE && pipeline_changed)) {
+       VkViewport viewports[PIPE_MAX_VIEWPORTS];
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -821,6 +821,13 @@
+    caps->draw_parameters =
+       (screen->info.have_vulkan12 && screen->info.feats11.shaderDrawParameters) ||
+       screen->info.have_KHR_shader_draw_parameters;
++   /* MoltenVK 1.4.2 reports shaderDrawParameters even when Metal can't
++    * pass a base instance (notably iOS Simulator). Its indirect feature
++    * also requires baseVertexInstanceDrawing. Keep ordinary instancing.
++    */
++   if (screen->info.driver_props.driverID == VK_DRIVER_ID_MOLTENVK &&
++       !screen->info.feats.features.drawIndirectFirstInstance)
++      caps->start_instance = caps->draw_parameters = false;
+ 
+    caps->vertex_element_instance_divisor =
+       screen->info.have_EXT_vertex_attribute_divisor;

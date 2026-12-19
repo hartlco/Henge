@@ -7,7 +7,8 @@
    /.henge/ is not part of the folder. It has the clipboard, where the helper inside macOS (tools/henge-helper.m, the
    menu bar app; tools/henge-agent.m before it) waits for the device's clipboard and sends the guest's; the device's
    status (battery, heat, the emulation) for the helper's menu; requests from the helper (pause the Mac); and what it
-   takes to install and update the helper.
+   takes to install and update the helper. The read-only Henge Photos disk uses /.henge/photos/ so macOS can read
+   creation dates, which the fast disk's AppleVirtIOFS driver doesn't request.
 
    Locks are accepted but not enforced: macOS only writes to a server that offers them, and there is one client. */
 #include "share.h"
@@ -38,7 +39,8 @@
 #define TEMP_PREFIX ".henge-put-"
 
 static char root[PATH_MAX];
-static HvPreviewFolder preview_folder;
+static HvPreviewFolder extra_folder;
+static HvShareFolderNames folder_names;
 static char agent_path[PATH_MAX];
 static char audio_tool_path[PATH_MAX];
 static char helper_path[PATH_MAX];
@@ -558,15 +560,55 @@ static int local_path(const char *path, char *out, size_t cap) {
     return 0;
 }
 
+static int photo_path(const char *path) {
+    size_t n = sizeof HV_PHOTO_PATH - 1;
+    return !strncmp(path, HV_PHOTO_PATH, n) && (!path[n] || path[n] == '/');
+}
+
+/* The photo disk mirrors the fast disk's top level, including folders selected in Files. Stay relative to
+   the shared directory or an independent descriptor for the selected folder. Never follow links, open
+   hidden metadata (including AppleDouble companions), or keep a card open between requests. */
+static int photo_open(const char *path) {
+    const char *part = path + sizeof HV_PHOTO_PATH - 1;
+    if (*part == '/') part++;
+    for (const char *p = part; *p;) {
+        if (*p == '.' || *p == '/') return -1;
+        const char *slash = strchr(p, '/');
+        if (!slash) break;
+        p = slash + 1;
+    }
+    int base = -ENOENT;
+    if (*part && extra_folder) {
+        char name[NAME_MAX + 1];
+        size_t len = strcspn(part, "/");
+        if (len >= sizeof name) return -1;
+        memcpy(name, part, len);
+        name[len] = 0;
+        base = extra_folder(name);
+        if (base >= 0) part += len + (part[len] == '/');
+    }
+    if (base == -ENOENT) base = open(root, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY);
+    if (base < 0) return -1;
+    /* Open "." again for a listing. A dup would share its directory position with later requests. */
+    int fd = openat(base, *part ? part : ".", O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY);
+    close(base);
+    return fd;
+}
+
 /* ---- the folder ---- */
 
 static void add_entry(Text *t, const char *url_path, const char *name, const struct stat *st, int is_root) {
     int dir = S_ISDIR(st->st_mode);
+    int photo = photo_path(url_path);
     char modified[64], created[64];
     struct tm tm;
     gmtime_r(&st->st_mtimespec.tv_sec, &tm);
     strftime(modified, sizeof modified, "%a, %d %b %Y %H:%M:%S GMT", &tm);
-    gmtime_r(&st->st_birthtimespec.tv_sec, &tm);
+    /* Some file providers only know the modification time. This fallback affects the read-only view's
+       filesystem date only. No image, EXIF field or original file date is changed. */
+    time_t birth = st->st_birthtimespec.tv_sec;
+    if (photo && birth <= 0) birth = st->st_mtimespec.tv_sec;
+    gmtime_r(&birth, &tm);
     strftime(created, sizeof created, "%Y-%m-%dT%H:%M:%SZ", &tm);
     adds(t, "<D:response><D:href>");
     add_url(t, url_path);
@@ -581,9 +623,10 @@ static void add_entry(Text *t, const char *url_path, const char *name, const str
                 "<D:getetag>\"%llx-%llx\"</D:getetag>",
              (long long)st->st_size, (unsigned long long)st->st_size, (unsigned long long)st->st_mtimespec.tv_sec);
     }
-    adds(t, "<D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock>"
-            "<D:lockdiscovery/>");
-    if (is_root) {
+    if (!photo)
+        adds(t, "<D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock>"
+                "<D:lockdiscovery/>");
+    if (is_root && !photo) {
         struct statfs fs;
         if (statfs(root, &fs) == 0) {
             addf(t, "<D:quota-available-bytes>%llu</D:quota-available-bytes><D:quota-used-bytes>%llu</D:quota-used-bytes>",
@@ -593,8 +636,88 @@ static void add_entry(Text *t, const char *url_path, const char *name, const str
     adds(t, "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>");
 }
 
+static void add_child(Text *t, const char *path, const char *name, const struct stat *st) {
+    char url[PATH_MAX];
+    if (snprintf(url, sizeof url, "%s%s%s", path, path[strlen(path) - 1] == '/' ? "" : "/", name) < (int)sizeof url)
+        add_entry(t, url, name, st, 0);
+}
+
+/* Keep a large card's directory listing bounded. Small listings keep the ordinary Content-Length reply. */
+static int photo_chunk(Conn *c, Text *t, int *started) {
+    if (!*started) {
+        const char header[] = "HTTP/1.1 207 Multi-Status\r\nServer: Henge\r\nContent-Type: application/xml; charset=utf-8\r\n"
+                              "Transfer-Encoding: chunked\r\n\r\n";
+        if (send_all(c->fd, header, sizeof header - 1)) return -1;
+        *started = 1;
+    }
+    char size[32];
+    int len = snprintf(size, sizeof size, "%zx\r\n", t->len);
+    if (send_all(c->fd, size, (size_t)len) || send_all(c->fd, t->s, t->len) || send_all(c->fd, "\r\n", 2)) return -1;
+    t->len = 0;
+    return 0;
+}
+
+static int photo_listing(Conn *c, Request *r) {
+    int fd = photo_open(r->path);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
+        if (fd >= 0) close(fd);
+        return respond_empty(c, r, 404, "Not Found");
+    }
+    const char *relative = r->path + sizeof HV_PHOTO_PATH - 1;
+    int top = !*relative || !strcmp(relative, "/");
+    DIR *dir = NULL;
+    if (S_ISDIR(st.st_mode) && r->depth) {
+        dir = fdopendir(fd);
+        if (!dir) {
+            close(fd);
+            return respond_empty(c, r, 403, "Forbidden");
+        }
+    } else close(fd);
+
+    char path[PATH_MAX];
+    snprintf(path, sizeof path, "%s", r->path);
+    size_t len = strlen(path);
+    if (path[len - 1] == '/') path[len - 1] = 0;
+    Text t = {0};
+    adds(&t, "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
+    add_entry(&t, path, top ? HV_PHOTO_DISK : strrchr(path, '/') + 1, &st, top);
+    int streamed = 0, rc = 0;
+    if (dir) {
+        char *names = top && folder_names && extra_folder ? folder_names() : NULL;
+        for (const char *p = names; p && *p; p += strlen(p) + 1) {
+            if (*p == '.') continue;
+            int card = extra_folder(p);
+            if (card < 0) continue;
+            if (!fstat(card, &st) && S_ISDIR(st.st_mode)) add_child(&t, path, p, &st);
+            close(card);
+        }
+        struct dirent *e;
+        while ((e = readdir(dir))) {
+            const char *name = e->d_name;
+            if (*name == '.') continue;
+            const char *p = names;
+            while (p && *p && strcmp(p, name)) p += strlen(p) + 1;
+            if (p && *p) continue; /* an added folder takes precedence over a local name */
+            if (fstatat(dirfd(dir), name, &st, AT_SYMLINK_NOFOLLOW) || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) continue;
+            add_child(&t, path, name, &st);
+            if (t.len >= 64 * 1024 && (rc = photo_chunk(c, &t, &streamed)) != 0) break;
+        }
+        free(names);
+        closedir(dir);
+    }
+    adds(&t, "</D:multistatus>");
+    if (!rc && streamed) {
+        rc = photo_chunk(c, &t, &streamed);
+        if (!rc) rc = send_all(c->fd, "0\r\n\r\n", 5);
+    } else if (!rc) rc = respond(c, r, 207, "Multi-Status", "Content-Type: application/xml; charset=utf-8\r\n", t.s, t.len);
+    free(t.s);
+    return rc;
+}
+
 static int do_propfind(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
+    if (photo_path(r->path)) return photo_listing(c, r);
     char local[PATH_MAX];
     struct stat st;
     if (local_path(r->path, local, sizeof local) != 0 || stat(local, &st) != 0) return respond_empty(c, r, 404, "Not Found");
@@ -608,12 +731,11 @@ static int do_propfind(Conn *c, Request *r) {
         struct dirent *e;
         while (d && (e = readdir(d))) {
             if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !strncmp(e->d_name, TEMP_PREFIX, strlen(TEMP_PREFIX))) continue;
-            char child[PATH_MAX], url[PATH_MAX];
+            char child[PATH_MAX];
             struct stat cs;
             if (snprintf(child, sizeof child, "%s/%s", local, e->d_name) >= (int)sizeof child) continue;
-            if (snprintf(url, sizeof url, "%s%s%s", r->path, r->path[strlen(r->path) - 1] == '/' ? "" : "/", e->d_name) >= (int)sizeof url) continue;
             if (lstat(child, &cs) != 0 || !(S_ISREG(cs.st_mode) || S_ISDIR(cs.st_mode))) continue; /* no links out of the folder */
-            add_entry(&t, url, e->d_name, &cs, 0);
+            add_child(&t, r->path, e->d_name, &cs);
         }
         if (d) closedir(d);
     }
@@ -638,9 +760,13 @@ static int do_get(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
     char local[PATH_MAX];
     struct stat st;
-    if (local_path(r->path, local, sizeof local) != 0) return respond_empty(c, r, 404, "Not Found");
-    int fd = open(local, O_RDONLY | O_NOFOLLOW);
-    if (fd < 0 || fstat(fd, &st) != 0) {
+    int fd;
+    if (photo_path(r->path)) fd = photo_open(r->path);
+    else {
+        if (local_path(r->path, local, sizeof local) != 0) return respond_empty(c, r, 404, "Not Found");
+        fd = open(local, O_RDONLY | O_NOFOLLOW);
+    }
+    if (fd < 0 || fstat(fd, &st) != 0 || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
         if (fd >= 0) close(fd);
         return respond_empty(c, r, 404, "Not Found");
     }
@@ -1207,7 +1333,7 @@ static int serve_henge(Conn *c, Request *r) {
         char *body = body_small(c, r, &length);
         if (!body) return -1;
         char *reply = malloc(HV_PREVIEW_REPLY);
-        int status = reply ? hv_preview_handle(root, preview_folder, body, length, reply, HV_PREVIEW_REPLY) : 503;
+        int status = reply ? hv_preview_handle(root, extra_folder, body, length, reply, HV_PREVIEW_REPLY) : 503;
         free(body);
         if (status == 200) {
             int rc = respond(c, r, 200, "OK", "Content-Type: application/json\r\n", reply, strlen(reply));
@@ -1318,8 +1444,18 @@ static int read_request(Conn *c, Request *r) {
 }
 
 static int handle(Conn *c, Request *r) {
-    if (!strncmp(r->path, "/.henge/", 8)) return serve_henge(c, r);
     const char *m = r->method;
+    if (photo_path(r->path) || photo_path(r->destination)) {
+        if (photo_path(r->path)) {
+            if (!strcmp(m, "PROPFIND")) return do_propfind(c, r);
+            if (!strcmp(m, "GET") || !strcmp(m, "HEAD")) return do_get(c, r);
+        }
+        if (body_discard(c, r) != 0) return -1;
+        int options = !strcmp(m, "OPTIONS");
+        return respond(c, r, options ? 200 : 405, options ? "OK" : "Method Not Allowed",
+                       "DAV: 1\r\nMS-Author-Via: DAV\r\nAllow: OPTIONS, GET, HEAD, PROPFIND\r\n", NULL, 0);
+    }
+    if (!strncmp(r->path, "/.henge/", 8)) return serve_henge(c, r);
     if (!strcmp(m, "OPTIONS")) {
         if (body_discard(c, r) != 0) return -1;
         return respond(c, r, 200, "OK",
@@ -1398,11 +1534,13 @@ static void *listener(void *arg) {
     return NULL;
 }
 
-int hv_share_start(const char *folder, const char *socket_path, const char *agent, const char *audio_tool, HvPreviewFolder extra) {
+int hv_share_start(const char *folder, const char *socket_path, const char *agent, const char *audio_tool,
+                   HvPreviewFolder extra, HvShareFolderNames names) {
     static int started;
     if (started) return 0;
     if (!realpath(folder, root)) return -1;
-    preview_folder = extra;
+    extra_folder = extra;
+    folder_names = names;
     hv_preview_monitor();
     snprintf(agent_path, sizeof agent_path, "%s", agent ? agent : "");
     snprintf(audio_tool_path, sizeof audio_tool_path, "%s", audio_tool ? audio_tool : "");

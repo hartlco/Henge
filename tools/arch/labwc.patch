@@ -1,0 +1,32 @@
+--- a/src/view.c
++++ b/src/view.c
+@@ -3,4 +3,5 @@
+ #include <assert.h>
+ #include <strings.h>
++#include <stdlib.h>
+ #include <wlr/types/wlr_cursor.h>
+ #include <wlr/types/wlr_keyboard_group.h>
+@@ -1794,4 +1795,23 @@
+ 		adjust_floating_geometry(view, &new_geo,
+ 			/* midpoint_visibility */ true);
++		/* Henge, 2026-12-19. iPad rotation and the keyboard can each
++		 * shrink the single output in either direction. Keep the whole
++		 * window accessible while preserving its last user placement. */
++		if (getenv("HENGE_METAL") && output_is_usable(view->output)
++				&& window_rules_get_property(view, "fixedPosition") != LAB_PROP_TRUE
++				&& !view_has_strut_partial(view)) {
++			struct wlr_box area = output_usable_area_in_layout_coords(view->output);
++			struct border margin = ssd_get_margin(view->ssd);
++			int x = area.x + margin.left;
++			int y = area.y + margin.top;
++			int w = area.width - margin.left - margin.right;
++			int h = area.height - margin.top - margin.bottom;
++			if (w > 0 && h > 0) {
++				new_geo.width = MIN(new_geo.width, w);
++				new_geo.height = MIN(new_geo.height, h);
++				new_geo.x = MAX(x, MIN(new_geo.x, x + w - new_geo.width));
++				new_geo.y = MAX(y, MIN(new_geo.y, y + h - new_geo.height));
++			}
++		}
+ 		view_move_resize(view, new_geo);
+ 	}

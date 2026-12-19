@@ -56,10 +56,12 @@ const char *hv_virtio_fs_folder(void);
 int hv_virtio_fs_add_folder(const char *name, const char *path);
 /* An independent descriptor for a shared folder, or -errno (including -ENOENT). */
 int hv_virtio_fs_dup_folder(const char *name);
+/* Snapshot of the added names, NUL-separated with an empty name at the end. Caller frees it. */
+char *hv_virtio_fs_folder_names(void);
 void hv_virtio_fs_remove_folder(const char *name);
 
 /* NULL if the folder can't be opened. tag: what the guest knows it by (HV_VFS_TAG: macOS mounts it by itself). */
-HvVirtioFs *hv_virtio_fs_create(HvMachine *m, struct HvPcie *bus, const char *folder, const char *tag);
+HvVirtioFs *hv_virtio_fs_create(HvMachine *m, struct HvPcie *bus, const char *folder, const char *tag, int linux_guest);
 /* CPU 0 with the device lock: publish finished requests and raise the interrupt. */
 void hv_virtio_fs_poll(HvVirtioFs *f);
 /* After the CPUs stop: let requests in flight finish and join the workers; start them again after. */

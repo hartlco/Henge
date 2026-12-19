@@ -1,0 +1,155 @@
+--- a/backend/backend.c
++++ b/backend/backend.c
+@@ -227,5 +227,5 @@
+ 	size_t outputs = parse_outputs_env("WLR_HEADLESS_OUTPUTS");
+ 	for (size_t i = 0; i < outputs; ++i) {
+-		wlr_headless_add_output(backend, 1280, 720);
++		wlr_headless_add_output(backend, 1280, 864);
+ 	}
+ 
+--- a/backend/headless/output.c
++++ b/backend/headless/output.c
+@@ -7,4 +7,5 @@
+ #include "backend/headless.h"
+ #include "types/wlr_output.h"
++#include "henge-output.h"
+ 
+ static const uint32_t SUPPORTED_OUTPUT_STATE =
+@@ -43,4 +44,5 @@
+ 	if (state->committed & WLR_OUTPUT_STATE_MODE) {
+ 		assert(state->mode_type == WLR_OUTPUT_STATE_MODE_CUSTOM);
++		if (!hm_valid_size(state->custom_mode.width, state->custom_mode.height)) return false;
+ 	}
+ 
+@@ -82,5 +84,5 @@
+ static bool output_set_cursor(struct wlr_output *wlr_output,
+ 		struct wlr_buffer *buffer, int hotspot_x, int hotspot_y) {
+-	return true;
++	return false; /* Henge includes the cursor in the render pass. */
+ }
+ 
+@@ -92,4 +94,5 @@
+ 	struct wlr_headless_output *output = headless_output_from_output(wlr_output);
+ 
++	hm_detach(output);
+ 	wlr_output_finish(wlr_output);
+ 
+@@ -131,4 +134,5 @@
+ 
+ 	struct wlr_output_state state;
++	hm_attach(output, &width, &height);
+ 	wlr_output_state_init(&state);
+ 	wlr_output_state_set_custom_mode(&state, width, height, 0);
+--- a/include/backend/headless.h
++++ b/include/backend/headless.h
+@@ -22,4 +22,7 @@
+ 
+ 	struct wl_event_source *frame_timer;
++	struct wl_event_source *resize;
++	volatile uint32_t *viewport;
++	int display_fd;
+ 	int frame_delay; // ms
+ };
+--- a/include/render/pixman.h
++++ b/include/render/pixman.h
+@@ -12,4 +12,6 @@
+ 	pixman_format_code_t pixman_format;
+ };
++
++void henge_begin_output(struct wlr_render_pass *pass, bool capture, uint32_t width, uint32_t height);
+ 
+ struct wlr_pixman_buffer;
+@@ -35,4 +37,5 @@
+ 
+ struct wlr_pixman_texture {
++	uint64_t henge_token;
+ 	struct wlr_texture wlr_texture;
+ 	struct wlr_pixman_renderer *renderer;
+--- a/types/scene/wlr_scene.c
++++ b/types/scene/wlr_scene.c
+@@ -17,4 +17,6 @@
+ #include <wlr/util/transform.h>
+ #include "render/color.h"
++#include "render/pixman.h"
++#include <wlr/backend/headless.h>
+ #include "types/wlr_output.h"
+ #include "types/wlr_scene.h"
+@@ -2530,4 +2532,8 @@
+ 	}
+ 
++	if (wlr_output_is_headless(output) && wlr_renderer_is_pixman(output->renderer)) {
++		henge_begin_output(render_pass, output->attach_render_locks > 0,
++			resolution_width, resolution_height);
++	}
+ 	render_data.render_pass = render_pass;
+ 
+--- a/render/pixman/pass.c
++++ b/render/pixman/pass.c
+@@ -2,4 +2,5 @@
+ #include <stdlib.h>
+ #include "render/pixman.h"
++#include "henge-composite.c"
+ 
+ static const struct wlr_render_pass_impl render_pass_impl;
+@@ -20,4 +21,7 @@
+ 	struct wlr_pixman_render_pass *pass = get_render_pass(wlr_pass);
+ 
++	if (wlr_pass == hm_output) {
++		hm_finish(pass->buffer->image);
++	}
+ 	wlr_buffer_end_data_ptr_access(pass->buffer->buffer);
+ 	wlr_buffer_unlock(pass->buffer->buffer);
+@@ -49,6 +53,4 @@
+ 
+ 	pixman_op_t op = get_pixman_blending(options->blend_mode);
+-	pixman_image_set_clip_region32(buffer->image, options->clip);
+-
+ 	struct wlr_fbox src_fbox;
+ 	wlr_render_texture_options_get_src_box(options, &src_fbox);
+@@ -62,4 +64,23 @@
+ 	struct wlr_box dst_box;
+ 	wlr_render_texture_options_get_dst_box(options, &dst_box);
++
++	pixman_image_t *original = buffer->image;
++	if (wlr_pass == hm_output) {
++		if (hm_texture(options, texture->image, dst_box, src_box)) {
++			if (texture->buffer) wlr_buffer_end_data_ptr_access(texture->buffer);
++			return;
++		}
++		/* Convert this one transformed or unusual surface. Metal will
++		 * blend it over the preceding layers in the correct order. */
++		if (!hm_scratch) {
++			hm_scratch = pixman_image_create_bits(PIXMAN_a8r8g8b8, hm_width, hm_height, NULL, 0);
++			if (!hm_scratch) exit(EXIT_FAILURE);
++		}
++		buffer->image = hm_scratch;
++		op = PIXMAN_OP_SRC;
++	}
++	pixman_image_t *source_image = texture->image;
++	texture->image = hm_materialize(source_image);
++	pixman_image_set_clip_region32(buffer->image, options->clip);
+ 
+ 	pixman_image_t *mask = NULL;
+@@ -190,4 +211,13 @@
+ 
+ 	pixman_image_set_clip_region32(buffer->image, NULL);
++	if (source_image != texture->image) {
++		pixman_image_unref(texture->image);
++		texture->image = source_image;
++	}
++	if (wlr_pass == hm_output) {
++		uint32_t flags = options->blend_mode == WLR_RENDER_BLEND_MODE_NONE ? HM_COPY : 0;
++		hm_draw(dst_box, options->clip, flags, 0, 255, hm_scratch, dst_box.x, dst_box.y);
++		buffer->image = original;
++	}
+ 
+ 	if (texture->buffer != NULL) {
+@@ -207,4 +237,8 @@
+ 	wlr_render_rect_options_get_box(options, pass->buffer->buffer, &box);
+ 
++	if (wlr_pass == hm_output) {
++		hm_solid(options, box);
++		return;
++	}
+ 	pixman_op_t op = get_pixman_blending(options->color.a == 1 ?
+ 		WLR_RENDER_BLEND_MODE_NONE : options->blend_mode);

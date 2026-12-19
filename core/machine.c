@@ -7,6 +7,7 @@
 #include <pthread/qos.h>
 #include <TargetConditionals.h>
 #include <sched.h>
+#include <sys/mman.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -377,6 +378,20 @@ void hv_qos_pointer(HvMachine *m) {
     __atomic_compare_exchange_n(&m->qos.apply, &slow, HV_QOS_POINTER, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 }
 
+/* A second VM in the same process can get reused malloc storage. Clearing
+   every entry of these mostly unused tables up front costs hundreds of MiB
+   per boot. Fresh anonymous mappings stay zero-filled on demand, even on a
+   switch between macOS and Arch. These dimensions never change after init. */
+static void *jit_table(size_t count, size_t width) {
+    if (!count || count > SIZE_MAX / width) return NULL;
+    void *p = mmap(NULL, count * width, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+static void close_jit_table(void *p, size_t count, size_t width) {
+    if (p) munmap(p, count * width);
+}
+
 static int init_rest(HvMachine *m) {
     const char *prefix = getenv("HV_VIMAGE_PROCS");
     for (int i = 0; prefix && *prefix && i < HV_VIMAGE_GROUPS; i++) {
@@ -446,7 +461,7 @@ static int init_rest(HvMachine *m) {
     m->max_slots = m->max_blocks * 2;
     m->block_chunk = m->max_blocks >= (1u << 16) ? 4096u : 32u;
     m->nblock_chunks = m->max_blocks / m->block_chunk;
-    m->blocks = calloc(m->max_blocks, sizeof(HvBlock));
+    m->blocks = jit_table(m->max_blocks, sizeof *m->blocks);
     if (!m->blocks) return -1;
     m->chunk_len = calloc(m->nblock_chunks ? m->nblock_chunks : 1, sizeof *m->chunk_len);
     m->chunk_seg = calloc(m->nblock_chunks ? m->nblock_chunks : 1, sizeof *m->chunk_seg);
@@ -456,18 +471,18 @@ static int init_rest(HvMachine *m) {
     m->stop_pc = ~0ull;
     m->stop_pc2 = ~0ull;
     m->chain = 1;
-    m->slots = calloc(m->max_slots, sizeof *m->slots);
-    m->slot_site = calloc(m->max_slots, sizeof *m->slot_site);
-    m->slot_stub = calloc(m->max_slots, sizeof *m->slot_stub);
-    m->slot_cond = calloc(m->max_slots, sizeof *m->slot_cond);
-    m->slot_xa = calloc(m->max_slots, sizeof *m->slot_xa);
-    m->slot_xpa = calloc(m->max_slots, sizeof *m->slot_xpa);
-    m->slot_xnext = calloc(m->max_slots, sizeof *m->slot_xnext);
-    m->slot_xprev = calloc(m->max_slots, sizeof *m->slot_xprev);
-    m->slot_tseg = calloc(m->max_slots, sizeof *m->slot_tseg);
+    m->slots = jit_table(m->max_slots, sizeof *m->slots);
+    m->slot_site = jit_table(m->max_slots, sizeof *m->slot_site);
+    m->slot_stub = jit_table(m->max_slots, sizeof *m->slot_stub);
+    m->slot_cond = jit_table(m->max_slots, sizeof *m->slot_cond);
+    m->slot_xa = jit_table(m->max_slots, sizeof *m->slot_xa);
+    m->slot_xpa = jit_table(m->max_slots, sizeof *m->slot_xpa);
+    m->slot_xnext = jit_table(m->max_slots, sizeof *m->slot_xnext);
+    m->slot_xprev = jit_table(m->max_slots, sizeof *m->slot_xprev);
+    m->slot_tseg = jit_table(m->max_slots, sizeof *m->slot_tseg);
     m->incoming_stride = (uint32_t)(((size_t)m->max_slots + 63) / 64);
-    m->incoming_bits = calloc((size_t)m->incoming_stride * HV_JIT_MAX_SEGS, sizeof *m->incoming_bits);
-    m->slot_free = calloc(m->max_slots, sizeof *m->slot_free);
+    m->incoming_bits = jit_table((size_t)m->incoming_stride * HV_JIT_MAX_SEGS, sizeof *m->incoming_bits);
+    m->slot_free = jit_table(m->max_slots, sizeof *m->slot_free);
     if (!m->slot_free) return -1;
     /* Reclaim 64 MiB at a time in the app's 1.5 GiB cache. Every guest CPU waits during an eviction. */
     if (!m->jit.owned && bytes == (1536ull << 20) && !getenv("HV_JIT_SEGMENTS"))
@@ -480,9 +495,9 @@ static int init_rest(HvMachine *m) {
         !m->slot_xnext || !m->slot_xprev || !m->slot_tseg || !m->incoming_bits) return -1;
     for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
         HvPerCpu *p = &m->percpu[i];
-        p->ijc = calloc(HV_IJC_TABLES * HV_IJC_TABLE_BYTES / 8, 8);
-        p->ucode = calloc(1u << HV_UCODE_BITS, 8);
-        p->cid_chunks = calloc(65536, sizeof *p->cid_chunks);
+        p->ijc = jit_table(HV_IJC_TABLES, HV_IJC_TABLE_BYTES);
+        p->ucode = jit_table(1u << HV_UCODE_BITS, sizeof *p->ucode);
+        p->cid_chunks = jit_table(65536, sizeof *p->cid_chunks);
         if (!p->ijc || !p->ucode || !p->cid_chunks) return -1;
         for (int k = 0; k < HV_STASHES; k++) {
             p->stash[k].slot = calloc(HV_STASH_CAP, sizeof *p->stash[k].slot);
@@ -793,7 +808,7 @@ void hv_machine_free(HvMachine *m) {
         free(m->ram[i].ijc_va);
         free(m->ram[i].xhead);
     }
-    free(m->blocks);
+    close_jit_table(m->blocks, m->max_blocks, sizeof *m->blocks);
     free(m->chunk_len);
     free(m->chunk_seg);
     free(m->chunk_next);
@@ -801,9 +816,9 @@ void hv_machine_free(HvMachine *m) {
     for (int i = 0; i < HV_MAX_CPUS; i++) {
         /* hv_run keeps a thread send right for statistics; CPU workers have ended. */
         if (m->percpu[i].thread) mach_port_deallocate(mach_task_self(), m->percpu[i].thread);
-        free(m->percpu[i].ijc);
-        free(m->percpu[i].ucode);
-        free(m->percpu[i].cid_chunks);
+        close_jit_table(m->percpu[i].ijc, HV_IJC_TABLES, HV_IJC_TABLE_BYTES);
+        close_jit_table(m->percpu[i].ucode, 1u << HV_UCODE_BITS, sizeof *m->percpu[i].ucode);
+        close_jit_table(m->percpu[i].cid_chunks, 65536, sizeof *m->percpu[i].cid_chunks);
         free(m->percpu[i].reg_hist);
         m->percpu[i].reg_hist = NULL;
         free(m->percpu[i].reg_sites);
@@ -820,17 +835,17 @@ void hv_machine_free(HvMachine *m) {
             pthread_mutex_destroy(&m->percpu[i].req_mu);
         }
     }
-    free(m->slots);
-    free(m->slot_site);
-    free(m->slot_stub);
-    free(m->slot_cond);
-    free(m->slot_xa);
-    free(m->slot_xpa);
-    free(m->slot_xnext);
-    free(m->slot_xprev);
-    free(m->slot_tseg);
-    free(m->incoming_bits);
-    free(m->slot_free);
+    close_jit_table(m->slots, m->max_slots, sizeof *m->slots);
+    close_jit_table(m->slot_site, m->max_slots, sizeof *m->slot_site);
+    close_jit_table(m->slot_stub, m->max_slots, sizeof *m->slot_stub);
+    close_jit_table(m->slot_cond, m->max_slots, sizeof *m->slot_cond);
+    close_jit_table(m->slot_xa, m->max_slots, sizeof *m->slot_xa);
+    close_jit_table(m->slot_xpa, m->max_slots, sizeof *m->slot_xpa);
+    close_jit_table(m->slot_xnext, m->max_slots, sizeof *m->slot_xnext);
+    close_jit_table(m->slot_xprev, m->max_slots, sizeof *m->slot_xprev);
+    close_jit_table(m->slot_tseg, m->max_slots, sizeof *m->slot_tseg);
+    close_jit_table(m->incoming_bits, (size_t)m->incoming_stride * HV_JIT_MAX_SEGS, sizeof *m->incoming_bits);
+    close_jit_table(m->slot_free, m->max_slots, sizeof *m->slot_free);
     if (m->locks_initialized) {
         pthread_mutex_destroy(&m->big_mu);
         pthread_cond_destroy(&m->big_cv);

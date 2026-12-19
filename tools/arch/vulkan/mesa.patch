@@ -1,0 +1,81 @@
+--- a/src/c11/impl/threads_posix.c
++++ b/src/c11/impl/threads_posix.c
+@@ -46,11 +46,13 @@
+ 
+ /*--------------- 7.25.2 Initialization functions ---------------*/
+ // 7.25.2.1
++#ifndef __once_flag_defined
+ void
+ call_once(once_flag *flag, void (*func)(void))
+ {
+     pthread_once(flag, func);
+ }
++#endif
+ 
+ 
+ /*------------- 7.25.3 Condition variable functions -------------*/
+--- a/src/c11/threads.h
++++ b/src/c11/threads.h
+@@ -118,8 +118,11 @@
+ typedef pthread_t       thrd_t;
+ typedef pthread_key_t   tss_t;
+ typedef pthread_mutex_t mtx_t;
++#ifndef __once_flag_defined
++
+ typedef pthread_once_t  once_flag;
+ #  define ONCE_FLAG_INIT PTHREAD_ONCE_INIT
++#endif
+ #  ifdef PTHREAD_DESTRUCTOR_ITERATIONS
+ #    define TSS_DTOR_ITERATIONS PTHREAD_DESTRUCTOR_ITERATIONS
+ #  else
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -2824,6 +2824,7 @@
+ shm_handle_format(void *data, struct wl_shm *shm, uint32_t format)
+ {
+    struct dri2_egl_display *dri2_dpy = data;
++   if (dri2_dpy->kopper_without_modifiers && format != WL_SHM_FORMAT_XRGB8888 && format != WL_SHM_FORMAT_ARGB8888) return;
+    int visual_idx = dri2_wl_visual_idx_from_shm_format(format);
+ 
+    if (visual_idx == -1)
+@@ -3045,7 +3046,7 @@
+                           dri2_dpy->formats.num_formats))
+       goto cleanup;
+ 
+-   if (disp->Options.Zink) {
++   if (disp->Options.Zink && !dri2_dpy->kopper_without_modifiers) {
+       if (!dri2_initialize_wayland_drm_extensions(dri2_dpy) && !disp->Options.ForceSoftware)
+          goto cleanup;
+ 
+@@ -3082,7 +3083,7 @@
+    if (!dri2_create_screen(disp))
+       goto cleanup;
+ 
+-   if (!dri2_setup_device(disp, disp->Options.ForceSoftware)) {
++   if (!dri2_setup_device(disp, disp->Options.ForceSoftware || dri2_dpy->kopper_without_modifiers)) {
+       _eglError(EGL_NOT_INITIALIZED, "DRI2: failed to setup EGLDevice");
+       goto cleanup;
+    }
+--- a/src/gallium/drivers/zink/zink_pipeline.c
++++ b/src/gallium/drivers/zink/zink_pipeline.c
+@@ -175,7 +175,7 @@
+    if (screen->info.have_EXT_depth_clip_enable) {
+       depth_clip_state.pNext = rast_state.pNext;
+       rast_state.pNext = &depth_clip_state;
+-   } else {
++   } else if (hw_rast_state->depth_clip == hw_rast_state->depth_clamp) {
+       static bool warned = false;
+       warn_missing_feature(warned, "VK_EXT_depth_clip_enable");
+    }
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -914,7 +914,8 @@
+ 
+    caps->max_texture_array_layers = screen->info.props.limits.maxImageArrayLayers;
+ 
+-   caps->depth_clip_disable = screen->info.have_EXT_depth_clip_enable;
++   /* The GL state tracker always sets complementary clamp and clip states. */
++   caps->depth_clip_disable = screen->info.have_EXT_depth_clip_enable || screen->info.feats.features.depthClamp;
+ 
+    caps->shader_stencil_export = screen->info.have_EXT_shader_stencil_export;
+ 

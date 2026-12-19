@@ -999,9 +999,8 @@ void hv_debug_el0_in_kernel(HvCpu *cpu, const char *what) {
     }
 }
 
-/* WFI: sleep until an interrupt is pending (masked or not) or the next timer
-   event, at most 10 ms. WFI may complete early, so the guest just runs again
-   if nothing happened. */
+/* WFI: sleep until an interrupt is pending (masked or not), the next
+   timer event, or the board's fallback poll. WFI may complete early. */
 static int wait_for_interrupt(HvCpu *cpu) {
     HvMachine *m = cpu->m;
     uint64_t deadline = cpu->timer_due = m->tick ? m->tick(m, cpu) : 0;
@@ -1018,7 +1017,8 @@ static int wait_for_interrupt(HvCpu *cpu) {
     }
     /* Parking, spinning, and waiting for the wake mutex all consume the
        same budget. Convert to a relative timeout only at the actual wait. */
-    if (!deadline || deadline - t0 > 240000) deadline = t0 + 240000; /* 10 ms at 24 MHz */
+    uint64_t limit = (m->idle_poll_ms ? m->idle_poll_ms : 10) * 24000ull; /* 24 MHz */
+    if (!deadline || deadline - t0 > limit) deadline = t0 + limit;
     /* Sleep until the next timer event or until a device thread has work for us. */
     hv_big_unlock(m); /* let the other CPUs run while this one sleeps */
     park(cpu);

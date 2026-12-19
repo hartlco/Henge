@@ -16,6 +16,16 @@ int henge_vm_boot(const char *rom, const char *disk, const char *aux, uint64_t e
 int henge_vm_prepare_start(const char *rom, const char *disk, const char *aux, uint64_t ecid, uint64_t seed, uint64_t ram_mb,
                            int cpus, const char *path, const char *ident, int (^progress)(uint64_t, uint64_t),
                            uint64_t *ticket, char *err, size_t errlen);
+/* Uses the same exclusive session and finish_start gate as the Mac. */
+int henge_vm_prepare_arch(const char *image, const char *dtb, const char *initrd, const char *disk, const char *shared, int audio,
+                          uint64_t *ticket, char *err, size_t errlen);
+void henge_vm_arch_status(const char *zone, int percent, int plugged, int thermal, int cpu);
+/* Pass NULL to request the guest's text. Poll while the action is visible.
+   0 pending, 1 complete (free any returned text), -2 empty, -3 too long,
+   -1 unavailable. A later request always supersedes the earlier one. */
+uint64_t henge_vm_arch_clipboard_begin(const char *text);
+int henge_vm_arch_clipboard_result(uint64_t ticket, char **text);
+void henge_vm_arch_clipboard_cancel(uint64_t ticket);
 int henge_vm_finish_start(uint64_t ticket, int run, char *err, size_t errlen);
 /* Installs macOS from an IPSW onto a new machine (blank disk and auxiliary
    storage): boots the ROM in DFU mode and runs the restore over its USB port,
@@ -178,7 +188,7 @@ void henge_vm_touch_frame(uint32_t ts_ms); /* commit one frame with every finger
 void henge_vm_scroll_pair(int id, int phase, int left, int right, int y, uint32_t ts_ms);
 
 void henge_vm_touch_button(int down); /* the pad's full press (a click) */
-/* Put the Mac's pointer at x, y, each 0..1 across its screen: for an iPad pointer iPadOS won't lock. */
+/* Put the guest pointer at x, y, each 0..1 across its screen when iPadOS leaves the pointer unlocked. */
 void henge_vm_pointer_at(double x, double y);
 /* The Mac's relative mouse, for the log: events queued, delivered, dropped, still waiting, and event buffers the
    guest has posted. All zero when no Mac runs. */
@@ -193,6 +203,12 @@ int henge_vm_snapshot(uint8_t *bgra, int width, int height);
    release it with henge_vm_free_display after use. */
 /// Where the Mac's GPU frames go: a CAMetalLayer. Keep it alive while the machine runs.
 void henge_vm_set_display_layer(void *layer);
+/* Linux's Metal compositor owns its own target. Layer changes never carry
+   over to another virtual machine. */
+void henge_vm_set_arch_layer(void *layer);
+int henge_vm_arch_metal(void);
+void henge_vm_arch_resize(uint32_t width, uint32_t height);
+int henge_vm_arch_controls(int hidden);
 /// How many frames have gone to it.
 uint64_t henge_vm_gpu_frames(void);
 /* 1 while the Mac has its display off (it turns it off after some idle minutes, 2 on battery); any input from the
@@ -202,6 +218,9 @@ uint32_t henge_vm_display_hz(void);
 int henge_vm_sound_running(void);
 int henge_vm_shared_file_open(uint64_t device, uint64_t inode);
 int henge_vm_boot_display(const uint8_t **pixels, int *width, int *height, int *stride);
+/* Compare against the last Arch frame while the caller owns its pixels.
+   0 returns a new copy, 1 means unchanged, -1 means no running display. */
+int henge_vm_arch_frame(const uint8_t *previous, size_t bytes, const uint8_t **pixels, int *width, int *height, int *stride);
 void henge_vm_free_display(const uint8_t *pixels);
 
 /* The largest single mapping the address space takes right now, in MB (the

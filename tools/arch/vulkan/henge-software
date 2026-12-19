@@ -1,0 +1,11 @@
+#!/bin/bash
+# Keep the rest of the Wayland session on Metal.
+set -eu
+if ! (($#)); then
+    echo "Usage: henge-software COMMAND [ARGUMENT ...]" >&2
+    exit 2
+fi
+unset HENGE_OPENGL MESA_LOADER_DRIVER_OVERRIDE GALLIUM_DRIVER LIBGL_KOPPER_DRI2 ZINK_DEBUG
+unset __EGL_VENDOR_LIBRARY_FILENAMES __GLX_VENDOR_LIBRARY_NAME
+export LIBGL_ALWAYS_SOFTWARE=1
+exec "$@"

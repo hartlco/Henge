@@ -77,6 +77,7 @@ targets:
           - "$(inherited)"
           # The engine (make ios-lib) and what its network needs (scripts/fetch_deps.sh).
           - "-lhengevm"
+          - "-lc++"
           # The installer (tools/build_ios_restore.sh): libirecovery, usbmuxd, idevicerestore and their libraries.
           - "-lhengerestore"
           - "-lz"
@@ -127,6 +128,37 @@ targets:
           ./tools/build_ios_restore.sh
         basedOnDependencyAnalysis: false
     postBuildScripts:
+      - name: Bundle the Arch Linux manifest, preview and display support
+        script: |
+          set -eu
+          SRC="$SRCROOT/../build/arch-wayland/payload"
+          DST="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/ArchLinux"
+          rm -rf "$DST"
+          if [ -s "$SRC/installer.json" ]; then
+            mkdir -p "$DST"
+            for name in installer.json desktop.png; do
+              test -s "$SRC/$name"
+              cp "$SRC/$name" "$DST/$name"
+            done
+            if [ -f "$SRC/graphics-v1" ]; then
+              GPU="$SRCROOT/../build/arch-gpu"
+              revision=$(awk '/^#define HVK_REVISION/ {print $3}' "$GPU/generated/vk-protocol.inc")
+              if [ -z "$revision" ] || [ "$revision" != "$(cat "$SRC/graphics-v1")" ]; then
+                echo "error: The Arch GPU protocol changed. Rebuild the guest with bash tools/arch/build.sh."
+                exit 1
+              fi
+              cp "$GPU/native-ios/MoltenVK/LICENSE" "$DST/MoltenVK-LICENSE.txt"
+            fi
+            if [ -d "$SRC/display" ]; then
+              mkdir "$DST/display"
+              for file in "$SRC/display/"*.dtb "$SRC/display/display.cpio.gz" "$SRC/display/wlroots.LICENSE" \
+                          "$SRC/display/labwc.LICENSE" "$SRC/display/labwc-source.tar.gz" "$SRC/display/mesa.LICENSE"; do
+                test -s "$file"
+                cp "$file" "$DST/display/"
+              done
+            fi
+          fi
+        basedOnDependencyAnalysis: false
       - name: Bundle the Mac helper
         # What runs inside macOS: the menu bar app (tools/henge-helper.m) and, for a Mac set up before it, the first
         # clipboard helper (tools/henge-agent.m).

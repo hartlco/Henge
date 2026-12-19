@@ -1,0 +1,34 @@
+if [[ $(tty) == /dev/tty1 && -z $WAYLAND_DISPLAY ]]; then
+    export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=labwc
+    export LIBSEAT_BACKEND=logind WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
+    export XCURSOR_THEME=Adwaita XCURSOR_SIZE=24
+    if zone=$(henge-helper --timezone); then export TZ="$zone"; fi
+    unset zone
+    if [[ -r /dev/henge-video ]]; then export LIBVA_DRIVER_NAME=henge; fi
+    # Keep Arch's Mesa for the software desktop and per-app fallback.
+    # The stock Vulkan loader discovers the Henge ICD via its manifest.
+    graphics=()
+    if [[ ! -e ~/.config/henge-software-gl ]] && henge-helper --gpu-probe; then
+        graphics=(HENGE_OPENGL=1 MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink LIBGL_KOPPER_DRI2=1
+            ZINK_DEBUG=quiet
+            __EGL_VENDOR_LIBRARY_FILENAMES=/usr/local/lib/henge/gl/share/glvnd/egl_vendor.d/50_henge.json
+            __GLX_VENDOR_LIBRARY_NAME=henge)
+    fi
+    # Scope Henge's wlroots build to this compositor. Keep the distribution
+    # compositor and the console usable on systems without a Metal device.
+    software=1
+    loader=(/usr/lib/ld-linux-aarch64.so.1 --library-path /usr/local/lib/henge)
+    compositor=/usr/local/lib/henge/labwc
+    if [[ ! -e ~/.config/henge-software ]] && henge-helper --probe &&
+       "${loader[@]}" --list "$compositor" | grep -q '/usr/local/lib/henge/libwlroots-0.20.so'; then
+        HENGE_METAL=1 WLR_BACKENDS=headless,libinput WLR_HEADLESS_OUTPUTS=1 WLR_SCENE_DISABLE_DIRECT_SCANOUT=1 \
+            env "${graphics[@]}" dbus-run-session -- "${loader[@]}" "$compositor" > "$HOME/desktop.log" 2>&1 && software=0
+        henge-helper --disconnect
+    fi
+    unset loader graphics compositor
+    if ((software)); then
+        dbus-run-session -- labwc >> "$HOME/desktop.log" 2>&1
+    fi
+    echo 'Wayland stopped. See ~/desktop.log for details. Type exit to start it again.'
+fi
+[[ -f ~/.bashrc ]] && . ~/.bashrc

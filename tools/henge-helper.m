@@ -7,6 +7,7 @@
 #import <AppKit/AppKit.h>
 #import "guest-sleep.h"
 #import "guest-preview.h"
+#import "guest-photo-disk.h"
 #import "guest-request.h"
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -83,6 +84,7 @@ static void shutDown(void) {
 @property NSInteger lastChange;
 @property BOOL audioSaving, audioKnown, quietOn, quietKnown, busy;
 @property BOOL checkingServices;
+@property BOOL openingPhotoDisk;
 @property BOOL sipKnown;      /* csr_get_active_config answered */
 @property uint32_t sipConfig; /* ...with this (0: SIP fully on) */
 @property NSInteger downloadedMB; /* macOS updates downloaded and kept, -1 unknown */
@@ -581,6 +583,11 @@ static NSMenuItem *info(NSString *title) {
     if (sync && self.syncedAt)
         [menu addItem:info([NSString stringWithFormat:@"Last synced %@", [NSDateFormatter localizedStringFromDate:self.syncedAt dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterShortStyle]])];
     [menu addItem:[self action:@"Open Shared Folder" selector:@selector(openFolder:) on:NO]];
+    NSMenuItem *photos = [self action:self.openingPhotoDisk ? @"Opening Photo Import Disk…" : @"Open Photo Import Disk"
+                             selector:@selector(openPhotoDisk:) on:NO];
+    photos.enabled = !self.openingPhotoDisk;
+    photos.toolTip = @"Open Henge Photos, a read-only view of Shared and added folders with file creation dates. Use it as your import source.";
+    [menu addItem:photos];
     [menu addItem:[self action:@"Preview Shared Images…" selector:@selector(previewImages:) on:NO]];
     [menu addItem:[self action:@"Use iPad for Previews" selector:@selector(toggleIPadPreviews:) on:HengePreviews.useIPadByDefault]];
     [menu addItem:[self action:@"Recognize Text in Image…" selector:@selector(recognizeText:) on:NO]];
@@ -923,6 +930,22 @@ static NSString *const FastFolder = @"/Volumes/My Shared Files";
     BOOL fast = self.fastFolder;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, fast ? 0 : NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:fast ? FastFolder : self.mountPoint isDirectory:YES]];
+    });
+}
+
+- (void)openPhotoDisk:(id)sender {
+    (void)sender;
+    if (self.openingPhotoDisk) return;
+    self.openingPhotoDisk = YES;
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@HV_PHOTO_DISK];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *failure = mountPhotoDisk(path);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.openingPhotoDisk = NO;
+            if (failure) [self alert:@"Couldn’t open Henge Photos" text:failure buttons:@[@"OK"]];
+            else if (![NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:path isDirectory:YES]])
+                [self alert:@"Henge Photos is mounted" text:@"Choose Henge Photos in your home folder as the import source." buttons:@[@"OK"]];
+        });
     });
 }
 

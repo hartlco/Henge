@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <mach/mach.h>
 #include <mach/mach_error.h>
+#include <mach/mach_time.h>
 #include <mach/vm_map.h>
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -240,6 +241,12 @@ static uint64_t tick_locked(HvMachine *m, HvCpu *cpu) {
     hv_virtio_input_poll(b->keyboard);
     hv_virtio_input_poll(b->mouse);
     hv_virtio_snd_poll(b->snd);
+    if (b->linux_guest && b->snd && b->snd->running) {
+        /* Bound audio latency even during a route change or when the
+           wall clock is draining the queue without a render callback. */
+        uint64_t audio = mach_absolute_time() + 240000;
+        if (!deadline || deadline > audio) deadline = audio;
+    }
     hv_virtio_usb_poll(b->vusb);
     hv_virtio_balloon_poll(b->balloon);
     hv_virtio_vt_poll(b->vt);
@@ -260,6 +267,10 @@ static uint64_t tick(HvMachine *m, HvCpu *cpu) {
 
 static uint64_t timer_tick(HvMachine *m, HvCpu *cpu) {
     return hv_timer_update(((HvVmapple *)m->tick_opaque)->gic, cpu);
+}
+
+static void linux_resize_irq(void *context, int level) {
+    hv_gicv3_set_irq(context, 32 + HV_LINUX_DISPLAY_SPI, level);
 }
 
 int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size, HvDisk *root, HvDisk *aux,
@@ -297,16 +308,66 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     }
     if (b->ram == MAP_FAILED) b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (b->ram == MAP_FAILED) return -1;
-    b->rom = mmap(NULL, ROM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (b->rom == MAP_FAILED) return -1;
-    /* QEMU maps the firmware as RAM, and so do we. */
-    hv_machine_add_ram(m, VMAPPLE_FIRMWARE, ROM_SIZE, b->rom, 0);
+    b->linux_guest = cfg->linux_guest;
+    if (!b->linux_guest) {
+        b->rom = mmap(NULL, ROM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (b->rom == MAP_FAILED) return -1;
+        /* QEMU maps the firmware as RAM, and so do we. */
+        hv_machine_add_ram(m, VMAPPLE_FIRMWARE, ROM_SIZE, b->rom, 0);
+    }
     hv_machine_add_ram(m, VMAPPLE_MEM, ram_size, b->ram, 0);
 
     b->gic = hv_gicv3_create(m, VMAPPLE_GIC_DIST, VMAPPLE_GIC_REDIST);
-    hv_machine_add_mmio(m, VMAPPLE_GIC_MSI, 0x10000, b, gic_msi_read, gic_msi_write, "gic-msi");
     b->uart = hv_pl011_create(m, b->gic, VMAPPLE_UART, 32 + VMAPPLE_IRQ_UART);
     b->rtc = hv_pl031_create(m, b->gic, VMAPPLE_RTC, 32 + VMAPPLE_IRQ_RTC);
+    m->tick = tick;
+    m->timer_tick = timer_tick;
+    m->tick_opaque = b;
+    cpu->m = m;
+    if (b->linux_guest) {
+        /* Tickless Linux. Input, disk, networking, Shared and UIO all
+           wake a parked CPU directly. Keep a slow fallback for the RTC. */
+        m->idle_poll_ms = 250;
+        b->wayland = hv_wayland_create(b->ram + HV_LINUX_UPLOAD_OFFSET);
+        hv_wayland_set_resize_irq(b->wayland, linux_resize_irq, b->gic);
+        if (hv_machine_add_mmio(m, VMAPPLE_GFX, 0x4000, b->wayland, hv_wayland_read, hv_wayland_write,
+                                "wayland-metal") != 0) return -1;
+        b->arch_video = hv_arch_video_create(b->ram + HV_LINUX_VIDEO_OFFSET);
+        if (hv_machine_add_mmio(m, VMAPPLE_IOSFC, 0x4000, b->arch_video, hv_arch_video_read, hv_arch_video_write,
+                                "arch-video") != 0) return -1;
+        /* A hardware codec may take a few milliseconds. Its own lock
+           allows the other CPU to service input and storage meanwhile. */
+        m->mmio[m->nmmio - 1].self_locked = 1;
+        b->arch_link = hv_arch_link_create(b->gic, 32 + HV_LINUX_HELPER_SPI, b->ram + HV_LINUX_HELPER_OFFSET);
+        if (!b->arch_link || hv_machine_add_mmio(m, HV_LINUX_HELPER_MMIO, 0x4000, b->arch_link,
+                hv_arch_link_read, hv_arch_link_write, "arch-helper") != 0) return -1;
+#ifdef HENGE_VULKAN
+        /* Separate lazy RAM for the Vulkan command stream and buffers.
+           Preserve all of Linux's regular RAM and the older DT layout. */
+        b->arch_vulkan = hv_arch_vulkan_create(b->wayland);
+        if (b->arch_vulkan && hv_machine_add_ram(m, HVK_BASE, HVK_CONTROL_SIZE + HVK_MEMORY_SIZE,
+                hv_arch_vulkan_shared(b->arch_vulkan), 0)) return -1;
+        /* A guest probing a disabled device must be able to read a zero ID. */
+        if (hv_machine_add_mmio(m, HVK_MMIO, 0x4000, b->arch_vulkan,
+                hv_arch_vulkan_read, hv_arch_vulkan_write, "arch-vulkan")) return -1;
+        m->mmio[m->nmmio - 1].self_locked = 1;
+#endif
+        /* Keep slot numbers in sync with the device tree's INTx map. */
+        b->pcie = hv_pcie_create(m, b->gic, VMAPPLE_PCIE_ECAM, 0x100000, VMAPPLE_PCIE_MMIO, 0x10000000,
+                                 32 + VMAPPLE_IRQ_PCIE);
+        b->root_blk = hv_virtio_blk_create(m, b->pcie, root, HV_VBLK_PLAIN);
+        b->net = hv_virtio_net_create(m, b->pcie, mac);
+        b->keyboard = hv_virtio_input_create(m, b->pcie, HV_VINPUT_KEYBOARD);
+        b->mouse = hv_virtio_input_create(m, b->pcie, HV_VINPUT_LINUX_MOUSE);
+        if (cfg->linux_share) {
+            b->fs = hv_virtio_fs_create(m, b->pcie, cfg->linux_share, "Henge", 1);
+            if (!b->fs) return -1;
+        }
+        if (!cfg->omit_sound_device && !getenv("HV_NO_SOUND")) b->snd = hv_virtio_snd_create(m, b->pcie);
+        if (b->snd) b->snd->alsa_delay = 1;
+        return b->root_blk && b->net && b->keyboard && b->mouse ? 0 : -1;
+    }
+    hv_machine_add_mmio(m, VMAPPLE_GIC_MSI, 0x10000, b, gic_msi_read, gic_msi_write, "gic-msi");
     b->gpio = hv_pl061_create(m, b->gic, VMAPPLE_GPIO, 32 + VMAPPLE_IRQ_GPIO);
     b->bdif = hv_bdif_create(m, VMAPPLE_BDOOR, root, aux);
     b->aes = hv_aes_create(m, b->gic, VMAPPLE_AES_1, VMAPPLE_AES_2, 32 + VMAPPLE_IRQ_AES);
@@ -343,7 +404,7 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     /* The shared folder as a file system macOS mounts by itself (virtio-fs), next to the network share. HV_FS=0 leaves
        it out; HV_FS_TAG names it otherwise (then mount_virtiofs mounts it by that name). */
     if (hv_virtio_fs_folder() && !(getenv("HV_FS") && !atoi(getenv("HV_FS"))))
-        b->fs = hv_virtio_fs_create(m, b->pcie, hv_virtio_fs_folder(), getenv("HV_FS_TAG") ? getenv("HV_FS_TAG") : HV_VFS_TAG);
+        b->fs = hv_virtio_fs_create(m, b->pcie, hv_virtio_fs_folder(), getenv("HV_FS_TAG") ? getenv("HV_FS_TAG") : HV_VFS_TAG, 0);
     /* The host's battery as the Mac's own (Apple's virtual battery, devices/virtio_power.c): on an iPad always, on a
        Mac only with HV_BATTERY or HV_BATTERY_FILE (lab). HV_POWER=0 leaves it out. */
     int battery = hv_power_from_env();
@@ -357,10 +418,6 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
         b->bdif->usb = b->vusb;
     }
 
-    m->tick = tick;
-    m->timer_tick = timer_tick;
-    m->tick_opaque = b;
-    cpu->m = m;
     return 0;
 }
 
@@ -384,6 +441,59 @@ void hv_vmapple_reset_cpu(HvVmapple *b) {
     }
 }
 
+/* Linux's arm64 boot protocol. The uncompressed Image is little endian, the
+   flattened device tree is big endian. The optional display initramfs and
+   its matching tree come from the app bundle. */
+int hv_vmapple_boot_linux(HvVmapple *b, const char *image, const char *dtb, const char *initrd) {
+    const size_t tree = 64u << 20, limit = 2u << 20;
+    if (!b->linux_guest || b->ram_size != (uint64_t)HV_LINUX_RAM_MB << 20 || b->ncpus != HV_LINUX_CPUS) return -1;
+    FILE *f = fopen(image, "rb");
+    if (!f) return -1;
+    uint8_t header[64];
+    size_t n = fread(header, 1, sizeof header, f);
+    uint64_t offset, size;
+    if (n != sizeof header || memcmp(header + 56, "ARM\x64", 4)) { fclose(f); return -1; }
+    memcpy(&offset, header + 8, 8);
+    memcpy(&size, header + 16, 8);
+    if (offset >= tree || (offset & 3) || size < sizeof header || size > tree - offset || (header[24] & 1)) {
+        fclose(f);
+        return -1;
+    }
+    memcpy(b->ram + offset, header, sizeof header);
+    n = fread(b->ram + offset + sizeof header, 1, size - sizeof header, f);
+    int invalid = !n || fgetc(f) != EOF || ferror(f);
+    fclose(f);
+    if (invalid) return -1;
+    f = fopen(dtb, "rb");
+    if (!f) return -1;
+    uint8_t *blob = b->ram + tree;
+    n = fread(blob, 1, limit, f);
+    invalid = n < 40 || fgetc(f) != EOF || ferror(f);
+    fclose(f);
+    uint32_t length;
+    memcpy(&length, blob + 4, 4);
+    if (invalid || memcmp(blob, "\xd0\x0d\xfe\xed", 4) || __builtin_bswap32(length) != n) return -1;
+    static const char placeholder[32] = "Henge-rng-seed-v1";
+    void *seed = memmem(blob, n, placeholder, sizeof placeholder);
+    if (!seed) return -1;
+    arc4random_buf(seed, sizeof placeholder);
+    if (initrd) {
+        /* linux,initrd-start = 0x76000000, separate from Image and DTB.
+           The build script sets initrd-end to the exact compressed size. */
+        const size_t start = 96u << 20;
+        f = fopen(initrd, "rb");
+        if (!f) return -1;
+        size_t bytes = fread(b->ram + start, 1, 8u << 20, f);
+        invalid = bytes < 10 || fgetc(f) != EOF || ferror(f);
+        fclose(f);
+        if (invalid || b->ram[start] != 0x1f || b->ram[start + 1] != 0x8b) return -1;
+    }
+    hv_vmapple_reset_cpu(b);
+    b->cpu[0].pc = VMAPPLE_MEM + offset;
+    b->cpu[0].x[0] = VMAPPLE_MEM + tree;
+    return 0;
+}
+
 void hv_vmapple_destroy(HvVmapple *b) {
     hv_vmapple_stop_prefault(b);
     /* Device workers and GPU completions can still touch RAM and the GIC. */
@@ -392,6 +502,12 @@ void hv_vmapple_destroy(HvVmapple *b) {
     hv_virtio_vt_destroy(b->vt);
     hv_virtio_fs_destroy(b->fs);
     hv_pvg_lite_destroy(b->pvg);
+    hv_arch_video_destroy(b->arch_video);
+    hv_arch_link_destroy(b->arch_link);
+#ifdef HENGE_VULKAN
+    hv_arch_vulkan_destroy(b->arch_vulkan);
+#endif
+    hv_wayland_destroy(b->wayland);
     if (b->vusb) {
         hv_vusb_set_online(b->vusb, 0);
         pthread_mutex_destroy(&b->vusb->mu);

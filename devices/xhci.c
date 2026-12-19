@@ -1113,6 +1113,20 @@ void hv_xhci_key_linux(HvXhci *x, uint16_t code, int down) {
     if (code < 256) hv_xhci_key(x, linux_to_hid[code], down);
 }
 
+uint16_t hv_linux_key_from_hid(uint8_t usage) {
+    if (!usage) return 0;
+    for (uint16_t code = 1; code < sizeof linux_to_hid; ++code)
+        if (linux_to_hid[code] == usage) return code;
+    switch (usage) {
+    case 0x32: return 43;  /* non-US # */
+    case 0x46: return 99;  /* Print Screen */
+    case 0x4c: return 111; /* Delete */
+    case 0x64: return 86;  /* ISO extra key */
+    case 0x65: return 127; /* Compose */
+    default: return 0;
+    }
+}
+
 /* ---- the Magic Trackpad 2's reports ---- */
 
 /* Build the current report into out: a 12-byte prefix (report ID 2, the press,

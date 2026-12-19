@@ -1,6 +1,6 @@
 import Foundation
 
-/// Compatibility mapping for GameController physical mice/trackpads only.
+/// Compatibility mapping for physical mice and trackpads, captured or unlocked.
 /// Guest button IDs are 0 = left, 1 = right, 2 = middle; touch controls retain those IDs.
 struct PhysicalMouseButtons {
     static let swapKey = "henge.mouse.swapRightAndMiddle"

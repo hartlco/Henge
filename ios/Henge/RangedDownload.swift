@@ -6,6 +6,7 @@ import Foundation
 final class RangedDownload: NSObject, URLSessionDataDelegate {
     let url: URL
     let part: URL
+    private let expectedBytes: Int64?
     /// Bytes in `part` and the whole file's size once known, on the delegate's queue.
     private let progress: (Int64, Int64) -> Void
     private var handle: FileHandle?
@@ -14,12 +15,15 @@ final class RangedDownload: NSObject, URLSessionDataDelegate {
     private var failure: Error?
     private var continuation: CheckedContinuation<Void, Error>?
     private var task: URLSessionDataTask?
-    private var session: URLSession?
+    private var cancelled = false
+    private let queue = OperationQueue()
 
-    init(url: URL, part: URL, progress: @escaping (Int64, Int64) -> Void) {
+    init(url: URL, part: URL, expectedBytes: Int64? = nil, progress: @escaping (Int64, Int64) -> Void) {
         self.url = url
         self.part = part
+        self.expectedBytes = expectedBytes
         self.progress = progress
+        queue.maxConcurrentOperationCount = 1
     }
 
     /// Bytes already in a part file, or 0.
@@ -30,27 +34,28 @@ final class RangedDownload: NSObject, URLSessionDataDelegate {
     /// One attempt: fetches the rest of the file. Returns once `part` holds all of it; throws when this attempt
     /// stops early (what it wrote stays, for the next one).
     func run() async throws {
+        try Task.checkCancellation()
         if !FileManager.default.fileExists(atPath: part.path) {
             guard FileManager.default.createFile(atPath: part.path, contents: nil) else {
                 throw NSError(domain: "Henge", code: 4, userInfo: [NSLocalizedDescriptionKey: "Henge couldn't create the download file."])
             }
         }
         have = Self.size(of: part)
-        var request = URLRequest(url: url)
-        if have > 0 { request.setValue("bytes=\(have)-", forHTTPHeaderField: "Range") }
+        var req = URLRequest(url: url)
+        if have > 0 { req.setValue("bytes=\(have)-", forHTTPHeaderField: "Range") }
+        if expectedBytes != nil { req.setValue("identity", forHTTPHeaderField: "Accept-Encoding") }
+        let request = req
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 120
         cfg.timeoutIntervalForResource = 48 * 3600
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.urlCache = nil
-        let queue = OperationQueue()
-        queue.maxConcurrentOperationCount = 1
         let s = URLSession(configuration: cfg, delegate: self, delegateQueue: queue)
-        session = s
         defer { s.finishTasksAndInvalidate() }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
                 queue.addOperation {
+                    if self.cancelled { c.resume(throwing: CancellationError()); return }
                     self.continuation = c
                     let t = s.dataTask(with: request)
                     self.task = t
@@ -58,12 +63,21 @@ final class RangedDownload: NSObject, URLSessionDataDelegate {
                 }
             }
         } onCancel: {
-            queue.addOperation { self.task?.cancel() }
+            self.cancel()
         }
     }
 
     /// Stops the attempt in progress (what was written stays).
-    func cancel() { task?.cancel() }
+    func cancel() {
+        queue.addOperation {
+            self.cancelled = true
+            self.task?.cancel()
+        }
+    }
+
+    private var wrongSize: Error {
+        NSError(domain: "Henge", code: 8, userInfo: [NSLocalizedDescriptionKey: "The server returned a file of the wrong size."])
+    }
 
     private func finish(_ error: Error?) {
         try? handle?.synchronize()
@@ -85,7 +99,7 @@ final class RangedDownload: NSObject, URLSessionDataDelegate {
                 let start = Int64(range.split(separator: " ").last?.split(separator: "-").first ?? "") ?? -1
                 total = Int64(range.split(separator: "/").last ?? "") ?? 0
                 guard start == have else {
-                    throw NSError(domain: "Henge", code: 5, userInfo: [NSLocalizedDescriptionKey: "Apple's server sent the wrong part of the file."])
+                    throw NSError(domain: "Henge", code: 5, userInfo: [NSLocalizedDescriptionKey: "The server sent the wrong part of the file."])
                 }
             case 200: // the whole file: start again
                 total = response.expectedContentLength
@@ -93,6 +107,7 @@ final class RangedDownload: NSObject, URLSessionDataDelegate {
             case 416: // nothing past where the file ends: it is complete (servers don't always say the size here)
                 let range = http?.value(forHTTPHeaderField: "Content-Range") ?? ""
                 total = Int64(range.split(separator: "/").last ?? "") ?? 0
+                if let expectedBytes, have != expectedBytes || total != expectedBytes { throw wrongSize }
                 if total > 0 && have > total, let h = try? FileHandle(forWritingTo: part) {
                     try? h.truncate(atOffset: UInt64(total))
                     try? h.close()
@@ -104,7 +119,11 @@ final class RangedDownload: NSObject, URLSessionDataDelegate {
                 finish(nil)
                 return
             default:
-                throw NSError(domain: "Henge", code: 3, userInfo: [NSLocalizedDescriptionKey: "Apple's server answered \(status)."])
+                throw NSError(domain: "Henge", code: 3, userInfo: [NSLocalizedDescriptionKey: "The download server returned HTTP \(status)."])
+            }
+            if let expectedBytes {
+                if total >= 0 && total != expectedBytes { throw wrongSize }
+                total = expectedBytes
             }
             let h = try FileHandle(forWritingTo: part)
             try h.truncate(atOffset: UInt64(have))
@@ -119,8 +138,9 @@ final class RangedDownload: NSObject, URLSessionDataDelegate {
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard let h = handle else { return }
+        guard let h = handle, failure == nil else { return }
         do {
+            if let expectedBytes, Int64(data.count) > expectedBytes - have { throw wrongSize }
             try h.write(contentsOf: data)
             have += Int64(data.count)
             progress(have, total)

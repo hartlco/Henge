@@ -251,7 +251,10 @@ void hv_virtio_snd_poll(HvVirtioSnd *d) {
         uint8_t st[8] = {0};
         put32(st, S_OK);
         uint64_t queued = atomic_load(&d->written) - c;
-        put32(st + 4, (uint32_t)queued); /* latency_bytes */
+        /* ALSA already counts pending periods in its hardware pointer.
+           Each completed period here has actually played. Reporting
+           later periods as delay too makes the player wait twice. */
+        put32(st + 4, d->alsa_delay ? 0 : (uint32_t)queued);
         hv_virtq_write(v, e, 0, st, 8);
         hv_virtq_push(v, TXQ, e, 8);
         d->phead++;

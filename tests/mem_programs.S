@@ -208,6 +208,30 @@ PROGRAM exclusive
     cbnz w13, 4b
 END exclusive
 
+// An exchange can discard the old value, but the exclusive monitor
+// must still observe it. Bound retries so a regression cannot hang CI.
+PROGRAM exclusive_zr
+    add x20, x0, #128
+    mov x10, #0x7531
+    str x10, [x20]
+    mov x12, #16
+1:  ldaxr xzr, [x20]
+    stlxr w8, x0, [x20]
+    cbz w8, 2f
+    subs x12, x12, #1
+    b.ne 1b
+2:  ldr x11, [x20]
+    str x10, [x20]
+    mov x12, #16
+3:  ldxr wzr, [x20]
+    stxr w9, w0, [x20]
+    cbz w9, 4f
+    subs x12, x12, #1
+    b.ne 3b
+4:  mov x12, #0
+    cmp x12, #0
+END exclusive_zr
+
 PROGRAM atomics
     add x1, x0, #128
     str x2, [x1]

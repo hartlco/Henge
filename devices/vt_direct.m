@@ -2,21 +2,11 @@
 #import <VideoToolbox/VideoToolbox.h>
 #include "vt_direct.h"
 #include "vt_wire.h"
-
-/* In Henge's own host, never use a software encoder on the iPad. Even a successful
-   prepare is insufficient: the first actual input can still be refused. */
-static OSStatus open_encoder(uint32_t codec, int width, int height, VTCompressionSessionRef *out) {
-    if (@available(iOS 17.4, *)) {
-        NSDictionary *spec = @{(__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES};
-        return VTCompressionSessionCreate(NULL, width, height, codec, (__bridge CFDictionaryRef)spec,
-                                          NULL, NULL, NULL, NULL, out);
-    }
-    return kVTCouldNotFindVideoEncoderErr;
-}
+#include "vt_hardware.h"
 
 static OSStatus try_frame(uint32_t codec) {
     VTCompressionSessionRef session = NULL;
-    OSStatus rc = open_encoder(codec, 1280, 720, &session);
+    OSStatus rc = vt_open_hardware_encoder(codec, 1280, 720, &session);
     if (rc) return rc;
     CVPixelBufferRef image = NULL;
     rc = VTCompressionSessionPrepareToEncodeFrames(session);
@@ -242,7 +232,7 @@ static CMTime read_time(const Msg *m, const char *name) {
     uint32_t width = be32(dim), height = be32(dim + 4);
     if (!width || !height || width > 4096 || height > 4096 || (uint64_t)width * height > 4096 * 2304)
         return kVTParameterErr;
-    OSStatus rc = open_encoder(codec, width, height, &session);
+    OSStatus rc = vt_open_hardware_encoder(codec, width, height, &session);
     if (rc) return rc;
     NSDictionary *attrs = @{@"Width": @(width), @"Height": @(height), @"BytesPerRowAlignment": @64,
                             @"PlaneAlignment": @64, @"IOSurfaceProperties": @{},

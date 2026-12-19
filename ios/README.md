@@ -12,6 +12,19 @@ libslirp and glib for iOS). `HENGE_ENTITLEMENTS` picks the app's entitlements fi
 `project.yml` sets it and an environment variable does not override that), and to
 the packager as an environment variable (`HENGE_ENTITLEMENTS=... ios/scripts/package_ipa.sh`).
 
+To enable the experimental **Arch Linux ARM** option in Machines, run
+`bash tools/arch/build.sh` at the repository root. The installer ZIP stays
+outside the IPA. Import it from Files or set `ARCH_INSTALLER_URL` before
+building to offer an on-demand download. Use `bash tools/arch/build.sh --display`
+to refresh Wayland display support, the private Zink driver and the GPU
+check for existing installations without replacing the guest disk.
+The guest builder writes a
+`graphics-v1` marker. With this marker, Make fetches a SHA-256-pinned
+MoltenVK library for the native Metal backend. Xcode verifies that the
+generated graphics protocol matches the installer. See
+[Arch and Wayland](../docs/arch-wayland.md) for packaging, storage, Vulkan,
+OpenGL, Shared, audio, clipboard and video tests.
+
 - **JIT**: on iOS 26+ (TXM) only an attached debugger can grant executable
   memory. Henge uses the same machinery as Husk: StikDebug, TrollStore, a
   jailbreak, or the built-in StikJIT helper (`HengeJITHelper.appex`, with

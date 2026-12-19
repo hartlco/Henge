@@ -36,13 +36,19 @@ struct HengeApp: App {
     }
 }
 
+/// A session owns the one engine until the guest has released its disks.
+enum RunningGuest {
+    case mac(VirtualMac)
+    case arch(ArchInstaller.Source?) // A source installs. No source boots the installed disk.
+}
+
 struct RootView: View {
     enum Tab: Hashable { case macs, install, settings }
 
     @ObservedObject private var machines = Machines.shared
     @ObservedObject private var jit = JITCoordinator.shared
     @Environment(\.scenePhase) private var scenePhase
-    @State private var running: VirtualMac?
+    @State private var running: RunningGuest?
     @State private var tab = Tab.macs
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
 
@@ -50,7 +56,10 @@ struct RootView: View {
         ZStack {
             TabView(selection: $tab) {
                 HomeView(running: $running, tab: $tab)
-                    .tabItem { Label("Macs", systemImage: "macwindow") }
+                    .tabItem {
+                        if ArchLinux.installer != nil { Label("Machines", systemImage: "desktopcomputer") }
+                        else { Label("Macs", systemImage: "macwindow") }
+                    }
                     .tag(Tab.macs)
                 InstallView()
                     .tabItem { Label("Install", systemImage: "arrow.down.circle") }
@@ -60,9 +69,15 @@ struct RootView: View {
                     .tag(Tab.settings)
             }
             .tint(Desk.accentLight)
-            if let running {
-                SessionView(mac: running) { self.running = nil }
+            .allowsHitTesting(running == nil)
+            .accessibilityHidden(running != nil)
+            if case .mac(let mac) = running {
+                SessionView(mac: mac) { self.running = nil }
                     .environment(\.colorScheme, .dark) // still dark while it fades out over a light page
+                    .transition(.opacity)
+            } else if case .arch(let source) = running {
+                ArchSessionView(source: source) { running = nil }
+                    .environment(\.colorScheme, .dark)
                     .transition(.opacity)
             }
         }
@@ -90,13 +105,16 @@ struct RootView: View {
                 catch { return } // going into the background cancels this wait
             }
         }
-        .onChange(of: jit.attachGeneration) { _ in JITBootstrap.prewarm() } // the built-in helper attached
+        .onChange(of: jit.attachGeneration) { JITBootstrap.prewarm() } // the built-in helper attached
         .task { // testing only: HENGE_AUTOPILOT
             await Autopilot.run { mac in
                 // A session still on screen (its Mac stopped) is closed first: the same value again would start nothing.
-                guard running != nil else { running = mac; return }
+                if case .arch = running { return }
+                guard running != nil else { running = .mac(mac); return }
                 running = nil
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { running = mac }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
+                    if running == nil { running = .mac(mac) }
+                }
             }
         }
     }

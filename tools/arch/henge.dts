@@ -1,0 +1,142 @@
+/dts-v1/;
+
+/ {
+    compatible = "henge,arm64";
+    model = "Henge";
+    #address-cells = <2>;
+    #size-cells = <2>;
+    interrupt-parent = <&gic>;
+
+    chosen {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+        stdout-path = "/serial@20010000";
+        bootargs = "console=ttyAMA0,115200 console=tty0 root=/dev/vda rw rootwait quiet loglevel=4 systemd.show_status=yes uio_pdrv_genirq.of_id=henge,uio";
+        /* The loader replaces these 32 bytes before each cold boot. */
+        rng-seed = [48 65 6e 67 65 2d 72 6e 67 2d 73 65 65 64 2d 76
+                    31 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00];
+
+        framebuffer@ef800000 {
+            compatible = "simple-framebuffer";
+            reg = <0 0xef800000 0 0x00800000>;
+            width = <1280>;
+            height = <864>;
+            stride = <5120>;
+            format = "x8r8g8b8";
+        };
+    };
+
+    /* Helper (2 MiB), video (16 MiB), Metal and the console (8 MiB each). */
+    memory@70000000 {
+        device_type = "memory";
+        reg = <0 0x70000000 0 0x7de00000>;
+    };
+
+    graphics@30200000 {
+        compatible = "henge,uio";
+        linux,uio-name = "henge-metal";
+        reg = <0 0x30200000 0 0x4000>, <0 0xef000000 0 0x00800000>;
+    };
+
+    video@30210000 {
+        compatible = "henge,uio";
+        linux,uio-name = "henge-video";
+        reg = <0 0x30210000 0 0x4000>, <0 0xee000000 0 0x01000000>;
+    };
+
+    helper@30220000 {
+        compatible = "henge,uio";
+        linux,uio-name = "henge-helper";
+        reg = <0 0x30220000 0 0x4000>, <0 0xede00000 0 0x00200000>;
+        interrupts = <0 5 4>;
+    };
+
+    /* A 32 MiB command area, then 384 MiB of on-demand mapped graphics
+       storage above normal RAM. Keep in sync with vulkan/protocol.h. */
+    vulkan@30230000 {
+        compatible = "henge,uio";
+        linux,uio-name = "henge-vulkan";
+        reg = <0 0x30230000 0 0x4000>, <1 0 0 0x02000000>, <1 0x02000000 0 0x18000000>;
+    };
+
+    cpus {
+        #address-cells = <1>;
+        #size-cells = <0>;
+        cpu@0 {
+            device_type = "cpu";
+            compatible = "arm,arm-v8";
+            reg = <0>;
+            enable-method = "psci";
+        };
+        cpu@1 {
+            device_type = "cpu";
+            compatible = "arm,arm-v8";
+            reg = <1>;
+            enable-method = "psci";
+        };
+    };
+
+    psci {
+        compatible = "arm,psci-1.0", "arm,psci-0.2";
+        method = "hvc";
+    };
+
+    timer {
+        compatible = "arm,armv8-timer";
+        interrupts = <1 13 4>, <1 14 4>, <1 11 4>, <1 10 4>;
+        always-on;
+    };
+
+    gic: interrupt-controller@10000000 {
+        compatible = "arm,gic-v3";
+        #interrupt-cells = <3>;
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+        interrupt-controller;
+        reg = <0 0x10000000 0 0x10000>, <0 0x10010000 0 0x40000>;
+    };
+
+    clk: clock {
+        compatible = "fixed-clock";
+        #clock-cells = <0>;
+        clock-frequency = <24000000>;
+    };
+
+    serial@20010000 {
+        compatible = "arm,pl011", "arm,primecell";
+        reg = <0 0x20010000 0 0x1000>;
+        interrupts = <0 1 4>;
+        clocks = <&clk>, <&clk>;
+        clock-names = "uartclk", "apb_pclk";
+    };
+
+    rtc@20050000 {
+        compatible = "arm,pl031", "arm,primecell";
+        reg = <0 0x20050000 0 0x1000>;
+        interrupts = <0 2 4>;
+        clocks = <&clk>;
+        clock-names = "apb_pclk";
+    };
+
+    pci@40000000 {
+        compatible = "pci-host-ecam-generic";
+        device_type = "pci";
+        #address-cells = <3>;
+        #size-cells = <2>;
+        #interrupt-cells = <1>;
+        bus-range = <0 0>;
+        reg = <0 0x40000000 0 0x100000>;
+        ranges = <0x02000000 0 0x50000000 0 0x50000000 0 0x10000000>;
+        dma-coherent;
+        /* Slot 0 is the host bridge. Slot n asserts SPI 32 + n. */
+        interrupt-map-mask = <0xf800 0 0 7>;
+        interrupt-map = <0x0800 0 0 1 &gic 0 0 0 33 4>,
+                        <0x1000 0 0 1 &gic 0 0 0 34 4>,
+                        <0x1800 0 0 1 &gic 0 0 0 35 4>,
+                        <0x2000 0 0 1 &gic 0 0 0 36 4>,
+                        <0x2800 0 0 1 &gic 0 0 0 37 4>,
+                        <0x3000 0 0 1 &gic 0 0 0 38 4>;
+    };
+};

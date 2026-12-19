@@ -4,10 +4,12 @@
 #include "jit_region.h"
 #include "pvg_lite.h"
 #include "vm.h"
+#include "../tools/arch/helper-wire.h"
 
 #include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -72,6 +74,216 @@ static void write_file(const char *path, const void *data, size_t bytes) {
     int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0600);
     if (fd < 0 || (data && write(fd, data, bytes) != (ssize_t)bytes) || ftruncate(fd, bytes)) exit(1);
     close(fd);
+}
+/* Act like the panel. No real pasteboard is touched. */
+static void check_arch_mouse(void) {
+    HvVirtioInput *mouse = hv_vm_board()->mouse;
+    check("Arch mouse present", mouse && mouse->kind == HV_VINPUT_LINUX_MOUSE);
+    if (!mouse) return;
+    HvVirtio *v = &mouse->vio;
+    v->config_write(v, 0, 0x11 | (HV_EV_REL << 8), 2);
+    check("Arch mouse keeps relative motion and both wheels",
+          v->config[2] == 2 && v->config[8] == 0x43 && v->config[9] == 1);
+    v->config_write(v, 0, 0x11 | (HV_EV_ABS << 8), 2);
+    check("Arch mouse also advertises absolute X and Y", v->config[2] == 1 && v->config[8] == 3);
+    for (unsigned i = 0; i < 3; i++) {
+        const uint32_t axis[] = {0, HV_ABS_MAX, 0, 0, 0};
+        v->config_write(v, 0, 0x12 | (i << 8), 2);
+        check("Arch absolute axes have a bounded range", i == 2 ? !v->config[2] :
+              v->config[2] == sizeof axis && !memcmp(v->config + 8, axis, sizeof axis));
+    }
+
+    // The test kernel loops without posting buffers. Read the ordered
+    // reports a Linux driver would receive after a drag and lock change.
+    henge_vm_pointer_at(NAN, 1);
+    henge_vm_pointer_at(0, 0);
+    henge_vm_mouse_button(0, 1);
+    henge_vm_pointer_at(.5, .75);
+    henge_vm_mouse_button(0, 0);
+    henge_vm_mouse_move(-4, 7);
+    henge_vm_pointer_at(.5, .75);
+    henge_vm_mouse_scroll(-1, 1);
+    henge_vm_pointer_at(2, -.25);
+    const uint32_t x = (HV_ABS_MAX + 1) / 2, y = 3 * (HV_ABS_MAX + 1) / 4;
+    const HvInputEvent syn = {HV_EV_SYN, 0, 0}, x0 = {HV_EV_REL, HV_REL_X, 0}, y0 = {HV_EV_REL, HV_REL_Y, 0};
+    const HvInputEvent expected[] = {
+        {HV_EV_ABS, HV_ABS_X, 1}, {HV_EV_ABS, HV_ABS_X, 0}, {HV_EV_ABS, HV_ABS_Y, 0}, syn,
+        x0, y0, {HV_EV_KEY, HV_BTN_LEFT, 1}, syn,
+        {HV_EV_ABS, HV_ABS_X, x}, {HV_EV_ABS, HV_ABS_Y, y}, syn,
+        x0, y0, {HV_EV_KEY, HV_BTN_LEFT, 0}, syn,
+        {HV_EV_REL, HV_REL_X, (uint32_t)-4}, {HV_EV_REL, HV_REL_Y, 7}, syn,
+        {HV_EV_ABS, HV_ABS_X, x ^ 1}, {HV_EV_ABS, HV_ABS_X, x}, {HV_EV_ABS, HV_ABS_Y, y}, syn,
+        x0, y0, {HV_EV_REL, HV_REL_WHEEL, 1}, syn,
+        x0, y0, {HV_EV_REL, HV_REL_HWHEEL, (uint32_t)-1}, syn,
+        {HV_EV_ABS, HV_ABS_X, HV_ABS_MAX}, {HV_EV_ABS, HV_ABS_Y, 0}, syn
+    };
+    size_t count = sizeof expected / sizeof expected[0];
+    for (int i = 0; i < 2000; i++) {
+        pthread_mutex_lock(&mouse->mu);
+        int ready = mouse->queued >= count;
+        pthread_mutex_unlock(&mouse->mu);
+        if (ready) break;
+        usleep(1000);
+    }
+    pthread_mutex_lock(&mouse->mu);
+    check("Arch pointer positions, clicks, motion and scroll stay ordered",
+          !mouse->head && mouse->tail == count && !mouse->dropped && !memcmp(mouse->ring, expected, sizeof expected));
+    pthread_mutex_unlock(&mouse->mu);
+}
+
+static void check_arch_link(void) {
+    HvVmapple *b = hv_vm_board();
+    HvArchLink *d = b->arch_link;
+    struct hh_mailbox *mail = (struct hh_mailbox *)(b->ram + HV_LINUX_HELPER_OFFSET);
+    check("no clipboard before panel is ready", !henge_vm_arch_clipboard_begin("test"));
+    check("unsupported access width", hv_arch_link_read(d, HH_VERSION * 4, 8) == 0);
+    hv_arch_link_write(d, HH_CONTROLS * 4, HH_HIDDEN, 4);
+    check("no control requests before panel is ready", !henge_vm_arch_controls(0));
+    hv_arch_link_write(d, HH_READY * 4, HH_MAGIC, 4);
+    hv_arch_link_write(d, HH_CONTROLS * 4, HH_PANEL_READY, 4);
+    check("panel auto-hide delivered once", henge_vm_arch_controls(0) == HH_PANEL_READY &&
+          !henge_vm_arch_controls(1) && hv_arch_link_read(d, HH_CONTROLS * 4, 4) == HH_HIDDEN);
+    hv_arch_link_write(d, HH_CONTROLS * 4, HH_SHOWN, 4);
+    hv_arch_link_write(d, HH_CONTROLS * 4, HH_PANEL_READY, 4);
+    check("explicit show takes priority", henge_vm_arch_controls(1) == HH_SHOWN && !henge_vm_arch_controls(0));
+    hv_arch_link_write(d, HH_CONTROLS * 4, HH_HIDDEN, 4);
+    check("panel can hide controls", henge_vm_arch_controls(0) == HH_HIDDEN);
+    hv_arch_link_write(d, HH_CONTROLS * 4, 42, 4);
+    check("unknown control request ignored", !henge_vm_arch_controls(1));
+    hv_arch_link_write(d, HH_READY * 4, 0, 4);
+    check("a panel disconnect restores controls", henge_vm_arch_controls(1) == HH_SHOWN);
+    hv_arch_link_write(d, HH_READY * 4, HH_MAGIC, 4);
+    henge_vm_arch_resize(1032, 1376); /* also safe if Metal is unavailable */
+    henge_vm_arch_status("Europe/Berlin", 73, 1, 2, 136);
+    check("host status includes CPU, heat and battery",
+          hv_arch_link_read(d, HH_STATUS * 4, 4) == (73 | HH_CHARGING | (2 << HH_THERMAL_SHIFT) | (136 << HH_CPU_SHIFT)) &&
+          !strcmp(mail->timezone, "Europe/Berlin"));
+    const char message[] = "line one\nGrüße\n";
+    char *text = NULL;
+    uint64_t send = henge_vm_arch_clipboard_begin(message);
+    check("panel can read the specified text", send && mail->bytes == sizeof message - 1 &&
+          !memcmp(message, mail->text, mail->bytes) && hv_arch_link_read(d, HH_OPERATION * 4, 4) == HH_SEND);
+    hv_arch_link_write(d, HH_ACK * 4, (uint32_t)send, 4);
+    mail->result = HH_OK;
+    hv_arch_link_write(d, HH_DONE * 4, (uint32_t)send, 4);
+    check("sending never returns a pasteboard write", henge_vm_arch_clipboard_result(send, &text) == 1 &&
+          !text && !mail->text[0]);
+    uint64_t first = henge_vm_arch_clipboard_begin(NULL);
+    uint64_t next = henge_vm_arch_clipboard_begin(NULL);
+    hv_arch_link_write(d, HH_DONE * 4, (uint32_t)first, 4);
+    henge_vm_arch_clipboard_cancel(first);
+    check("ignore stale completion and cancellation", first && next && first != next &&
+          henge_vm_arch_clipboard_result(first, &text) < 0 && !henge_vm_arch_clipboard_result(next, &text));
+    memcpy(mail->text, message, sizeof message);
+    mail->bytes = sizeof message - 1;
+    mail->result = HH_OK;
+    hv_arch_link_write(d, HH_DONE * 4, (uint32_t)next, 4);
+    memset(mail->text, 'x', sizeof message);
+    check("receive an immutable reply once", henge_vm_arch_clipboard_result(next, &text) == 1 &&
+          text && !strcmp(text, message));
+    free(text);
+    check("completed request cannot be reused", henge_vm_arch_clipboard_result(next, &text) < 0 && !text);
+    uint64_t invalid = henge_vm_arch_clipboard_begin(NULL);
+    mail->result = HH_OK;
+    mail->bytes = HH_TEXT_MAX + 1;
+    hv_arch_link_write(d, HH_DONE * 4, (uint32_t)invalid, 4);
+    check("reject oversized clipboard response", henge_vm_arch_clipboard_result(invalid, &text) < 0 && !text);
+    uint64_t cancelled = henge_vm_arch_clipboard_begin("cancel");
+    henge_vm_arch_clipboard_cancel(cancelled);
+    check("cancel discards outstanding text", !mail->bytes && !mail->text[0] &&
+          henge_vm_arch_clipboard_result(cancelled, &text) < 0);
+}
+
+/* The boot protocol and arbitration can be exercised with a tiny spinning
+   kernel. The graphical smoke test uses the real bundled Arch disk. */
+static void check_arch(const char *dir, const char *rom, const char *disk, const char *aux) {
+    char image[256], tree[256], linux_disk[256], error[256];
+    snprintf(image, sizeof image, "%s/Image", dir);
+    snprintf(tree, sizeof tree, "%s/test.dtb", dir);
+    snprintf(linux_disk, sizeof linux_disk, "%s/arch", dir);
+    uint64_t header[10] = {0x14000000u, 0, sizeof header}; /* b . */
+    memcpy((uint8_t *)header + 56, "ARM\x64", 4);
+    uint8_t blob[72] = {0xd0, 0x0d, 0xfe, 0xed, 0, 0, 0, 72};
+    memcpy(blob + 40, "Henge-rng-seed-v1", 17);
+    write_file(image, header, sizeof header);
+    write_file(tree, blob, sizeof blob);
+    write_file(linux_disk, NULL, 8ull << 30);
+    setenv("HV_ARCH_METAL", "0", 1);
+    uint64_t ticket = 0, other = 0, generation = henge_vm_generation();
+    check("Arch rejects an unformatted disk", henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, 1,
+          &ticket, error, sizeof error) != 0 && !ticket && henge_vm_can_start());
+    int fd = open(linux_disk, O_WRONLY);
+    uint16_t magic = 0xef53;
+    if (fd < 0 || pwrite(fd, &magic, 2, 1024 + 56) != 2) exit(1);
+    close(fd);
+    check("Arch rejects malformed device tree", henge_vm_prepare_arch(image, image, NULL, linux_disk, NULL, 1,
+          &ticket, error, sizeof error) != 0 && henge_vm_can_start());
+    check("Arch rejects a malformed display bundle", henge_vm_prepare_arch(image, tree, image, linux_disk, NULL, 1,
+          &ticket, error, sizeof error) != 0 && henge_vm_can_start());
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (!attempt) setenv("HV_NO_ARCH_VULKAN", "1", 1);
+        else unsetenv("HV_NO_ARCH_VULKAN");
+        int rc = henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, attempt, &ticket, error, sizeof error);
+        check("Arch prepares after a Mac", rc == 0 && ticket && henge_vm_state() == 3 && !henge_vm_can_start());
+        if (rc) { fprintf(stderr, "%s\n", error); exit(1); }
+        HvVmapple *b = hv_vm_board();
+        check("Arch has its own sound setting", attempt ? (b->snd && b->snd->alsa_delay) : !b->snd);
+        check("Arch has no Mac devices or auxiliary storage", b->linux_guest && b->root_blk && !b->aux_blk &&
+              !b->pvg && !b->rom && !b->usb && !b->vt && !b->prefault_started);
+        HvMachine *m = hv_vm_machine();
+        check("Arch main RAM is separate from graphics", m->main_ram && m->main_ram->host == b->ram &&
+              m->main_ram->size == (uint64_t)HV_LINUX_RAM_MB << 20);
+#ifdef HENGE_VULKAN
+        uint32_t id = 0, active = UINT32_MAX;
+        check("Arch graphics probe works with or without a GPU", !hv_phys_read(m, HVK_MMIO, &id, sizeof id) &&
+              id == (b->arch_vulkan ? HVK_MAGIC : 0));
+        check("no graphics clients opened at boot", !hv_phys_read(m, HVK_MMIO + 8, &active, sizeof active) && !active);
+        check("Arch maps just the requested graphics memory", (attempt || !b->arch_vulkan) &&
+              hv_phys_ptr(m, HVK_BASE, HVK_CONTROL_SIZE + HVK_MEMORY_SIZE) == hv_arch_vulkan_shared(b->arch_vulkan) &&
+              !hv_phys_ptr(m, HVK_BASE + HVK_CONTROL_SIZE + HVK_MEMORY_SIZE, 1));
+#else
+        check("build without Vulkan omits the graphics aperture", !b->arch_vulkan && !hv_ram_lookup(m, HVK_BASE));
+#endif
+        check("Arch receives a fresh seed", memcmp(b->ram + (64u << 20) + 40, blob + 40, 32) != 0);
+        check("no concurrent Mac", henge_vm_boot(rom, disk, aux, 1, 0, 64, 2, error, sizeof error) != 0);
+        check("no concurrent Arch", henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, 1,
+              &other, error, sizeof error) != 0 && !other);
+        check("cancel or run Arch", !henge_vm_finish_start(ticket, attempt, error, sizeof error));
+        if (!attempt) check("cancelled Arch never ran", henge_vm_can_start() && henge_vm_generation() == generation);
+    }
+    check("Arch owns the engine", henge_vm_generation() == generation + 1 && !henge_vm_can_start());
+    check_arch_mouse();
+    check_arch_link();
+    const uint8_t *pixels = NULL, *extra = NULL;
+    int w = 0, h = 0, stride = 0;
+    check("Arch waits for its first visible pixels", henge_vm_arch_frame(NULL, 0,
+          &pixels, &w, &h, &stride) == 1 && !pixels);
+    hv_vm_board()->ram[HV_LINUX_FB_OFFSET] = 0xff;
+    check("Arch has a boot console", !henge_vm_arch_frame(NULL, 0, &pixels, &w, &h, &stride) &&
+          w == HV_LINUX_WIDTH && h == HV_LINUX_HEIGHT && stride == w * 4);
+    check("unchanged console skips its copy", henge_vm_arch_frame(pixels, (size_t)stride * h,
+          &extra, &w, &h, &stride) == 1 && !extra);
+    henge_vm_free_display(pixels);
+    check("Arch can pause", !henge_vm_pause(error, sizeof error) && henge_vm_state() == 4);
+    check("no Mac snapshot for Arch", henge_vm_save(image, "test", error, sizeof error) != 0);
+    check("a paused Arch cannot be replaced", !henge_vm_can_start());
+    check("Arch can continue", !henge_vm_continue());
+    henge_vm_stop();
+    for (int i = 0; i < 3000 && henge_vm_state() != 2; ++i) usleep(1000);
+    check("stopped Arch releases the engine", henge_vm_can_start() && !henge_vm_arch_metal());
+    check("Mac prepares after Arch", !henge_vm_prepare_start(rom, disk, aux, 1, 0, 64, 2, NULL, NULL, NULL,
+          &ticket, error, sizeof error) && !hv_vm_board()->linux_guest && hv_vm_board()->aux_blk);
+    HvVirtio *mouse = &hv_vm_board()->mouse->vio;
+    mouse->config_write(mouse, 0, 0x11 | (HV_EV_ABS << 8), 2);
+    check("Mac virtio mouse remains relative-only after Arch",
+          hv_vm_board()->mouse->kind == HV_VINPUT_MOUSE && !mouse->config[2]);
+    /* This address belongs to a different device on the Mac board. */
+    HvMmio *mac_device = hv_mmio_lookup(hv_vm_machine(), VMAPPLE_AES_2);
+    check("Mac restores its own device map after Arch", !hv_vm_board()->arch_vulkan &&
+          mac_device && mac_device->opaque == hv_vm_board()->aes && !strcmp(mac_device->name, "aes2"));
+    check("Mac ticket valid after switch", !henge_vm_finish_start(ticket, 0, error, sizeof error));
+    unsetenv("HV_ARCH_METAL");
+    unlink(linux_disk); unlink(image); unlink(tree);
 }
 static void *read_ui(void *unused) {
     (void)unused;
@@ -693,6 +905,7 @@ int main(void) {
         check("refused for a device, it can start from cold", henge_vm_state() == 0 && henge_vm_can_start());
         unlink(snap);
     }
+    check_arch(dir, rom, disk, aux);
     hv_vm_destroy();
     atomic_store(&reader_done, 1);
     pthread_join(reader, NULL);

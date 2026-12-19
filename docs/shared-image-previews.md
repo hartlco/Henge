@@ -1,5 +1,7 @@
 # Shared image previews on iPad
 
+For importing camera originals with their file dates, use the [photo import disk](photo-import.md).
+
 In the macOS menu bar, open **Henge Helper → Preview Shared Images…**. Select up to 16 files in **My Shared Files**, including folders added in Henge. The Helper needs the AppleVirtIOFS disk and updates from the running Henge build. If the menu is missing, check the Helper version and the connection to Henge.
 
 For text from a screenshot or document, use [Recognize Text in Image…](image-paths.md#reading-a-document-or-screenshot). It opens selectable text and leaves the shared folder unchanged.

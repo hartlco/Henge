@@ -170,6 +170,7 @@ struct HvVfsTable {
     pthread_mutex_t mu;
     int root;
     uint64_t root_dev;
+    int linux_guest; /* one mapped user, only Shared, no Mac-specific bookmarks */
     struct { uint32_t serial; uint64_t node; } tops[TOPS]; /* the node standing for each added folder */
     uint32_t minor, init_flags;
     Node **nodes;            /* by id; ids are never reused */
@@ -370,7 +371,9 @@ static uint32_t extra_named(const char *name) {
 }
 
 /* A name at the top of the share that an added folder has: the Mac can't make, remove or rename it there. */
-static int reserved(uint64_t parent, const char *name) { return parent == ROOT_ID && extra_named(name); }
+static int reserved(struct HvVfsTable *t, uint64_t parent, const char *name) {
+    return !t->linux_guest && parent == ROOT_ID && extra_named(name);
+}
 
 /* Where a node is: the folder to start from and the path from there ("." for that folder itself). The start is the
    shared folder's own descriptor, or a copy of an added folder's, so taking a folder away while a request uses it is
@@ -475,8 +478,8 @@ static void fill_attr(struct HvVfsTable *t, Attr *a, const struct stat *st) {
     a->ctime = (uint64_t)st->st_ctimespec.tv_sec, a->ctimensec = (uint32_t)st->st_ctimespec.tv_nsec;
     a->mode = st->st_mode;
     a->nlink = st->st_nlink;
-    a->uid = st->st_uid;
-    a->gid = st->st_gid;
+    a->uid = t->linux_guest ? 1000 : st->st_uid;
+    a->gid = t->linux_guest ? 1000 : st->st_gid;
     a->rdev = (uint32_t)st->st_rdev;
     a->blksize = (uint32_t)st->st_blksize;
 }
@@ -797,7 +800,7 @@ static void do_lookup(struct HvVfsTable *t, Req *r) {
         return;
     }
     if (bad_name(name)) return (void)(r->error = -22);
-    if (parent == ROOT_ID && lookup_extra(t, r, name)) return;
+    if (!t->linux_guest && parent == ROOT_ID && lookup_extra(t, r, name)) return;
     int dfd = open_dir(t, parent);
     if (dfd < 0) return (void)(r->error = lerr(-dfd));
     int e = fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) ? errno : 0;
@@ -862,7 +865,7 @@ static void setattr_with(struct HvVfsTable *t, Req *r, const SetattrIn *in, int 
         if (fd >= 0 ? fchmod(fd, (mode_t)(s.mode & 07777)) : fchmodat(base, path, (mode_t)(s.mode & 07777), AT_SYMLINK_NOFOLLOW_ANY))
             return (void)(r->error = lerr(errno));
     }
-    if (s.valid & (FATTR_UID | FATTR_GID)) {
+    if (!t->linux_guest && (s.valid & (FATTR_UID | FATTR_GID))) {
         /* An app can't give its files away: a copy that keeps owners would fail here otherwise. */
         uid_t u = s.valid & FATTR_UID ? s.uid : (uid_t)-1;
         gid_t g = s.valid & FATTR_GID ? s.gid : (gid_t)-1;
@@ -912,7 +915,7 @@ static void do_mkdir(struct HvVfsTable *t, Req *r) {
     memcpy(&mode, r->arg, 4), memcpy(&umask_, r->arg + 4, 4);
     const char *name = arg_str(r, &off);
     if (!name || bad_name(name)) return (void)(r->error = -22);
-    if (reserved(r->in.nodeid, name)) return (void)(r->error = lerr(EEXIST));
+    if (reserved(t, r->in.nodeid, name)) return (void)(r->error = lerr(EEXIST));
     int dfd = open_dir(t, r->in.nodeid);
     if (dfd < 0) return (void)(r->error = lerr(-dfd));
     EntryOut eo;
@@ -927,7 +930,7 @@ static void do_symlink(struct HvVfsTable *t, Req *r) {
     uint32_t off = 0;
     const char *name = arg_str(r, &off), *target = arg_str(r, &off);
     if (!name || !target || bad_name(name)) return (void)(r->error = -22);
-    if (reserved(r->in.nodeid, name)) return (void)(r->error = lerr(EEXIST));
+    if (reserved(t, r->in.nodeid, name)) return (void)(r->error = lerr(EEXIST));
     int dfd = open_dir(t, r->in.nodeid);
     if (dfd < 0) return (void)(r->error = lerr(-dfd));
     EntryOut eo;
@@ -944,7 +947,7 @@ static void do_link(struct HvVfsTable *t, Req *r) {
     memcpy(&old, r->arg, 8);
     const char *name = arg_str(r, &off);
     if (!name || bad_name(name)) return (void)(r->error = -22);
-    if (reserved(r->in.nodeid, name)) return (void)(r->error = lerr(EEXIST));
+    if (reserved(t, r->in.nodeid, name)) return (void)(r->error = lerr(EEXIST));
     /* The file by its folder and name, so the folders on the way are checked for links as everywhere else. */
     char oname[NAME_MAX + 1] = "";
     pthread_mutex_lock(&t->mu);
@@ -972,7 +975,7 @@ static void do_remove(struct HvVfsTable *t, Req *r, int dir) {
     uint32_t off = 0;
     const char *name = arg_str(r, &off);
     if (!name || bad_name(name)) return (void)(r->error = -22);
-    if (reserved(r->in.nodeid, name)) return (void)(r->error = lerr(EPERM)); /* taken away on the device */
+    if (reserved(t, r->in.nodeid, name)) return (void)(r->error = lerr(EPERM)); /* taken away on the device */
     int dfd = open_dir(t, r->in.nodeid);
     if (dfd < 0) return (void)(r->error = lerr(-dfd));
     int e = unlinkat(dfd, name, dir ? AT_REMOVEDIR : 0) ? errno : 0;
@@ -989,7 +992,7 @@ static void do_rename(struct HvVfsTable *t, Req *r, int v2) {
     const char *from = arg_str(r, &off), *to = arg_str(r, &off);
     if (!from || !to || bad_name(from) || bad_name(to)) return (void)(r->error = -22);
     if (flags & ~1u) return (void)(r->error = -22); /* only RENAME_NOREPLACE */
-    if (reserved(r->in.nodeid, from) || reserved(newdir, to)) return (void)(r->error = lerr(EPERM));
+    if (reserved(t, r->in.nodeid, from) || reserved(t, newdir, to)) return (void)(r->error = lerr(EPERM));
     int sfd = open_dir(t, r->in.nodeid);
     if (sfd < 0) return (void)(r->error = lerr(-sfd));
     int dfd = open_dir(t, newdir);
@@ -1067,7 +1070,7 @@ static void do_create(struct HvVfsTable *t, Req *r) {
     memcpy(&lflags, r->arg, 4), memcpy(&mode, r->arg + 4, 4), memcpy(&umask_, r->arg + 8, 4);
     const char *name = arg_str(r, &off);
     if (!name || bad_name(name)) return (void)(r->error = -22);
-    if (reserved(r->in.nodeid, name)) return (void)(r->error = lerr(EEXIST));
+    if (reserved(t, r->in.nodeid, name)) return (void)(r->error = lerr(EEXIST));
     int dfd = open_dir(t, r->in.nodeid);
     if (dfd < 0) return (void)(r->error = lerr(-dfd));
     int f = host_open_flags(lflags) | O_CREAT;
@@ -1166,7 +1169,7 @@ static void readdir_with(struct HvVfsTable *t, Req *r, const ReadIn *in, Handle 
     if (stale) {
         int dfd = open_dir(t, h->node);
         if (dfd < 0) return (void)(r->error = lerr(-dfd));
-        l = dirlist_read(dfd, h->node == ROOT_ID);
+        l = dirlist_read(dfd, !t->linux_guest && h->node == ROOT_ID);
         close_dir(t, dfd);
         if (!l) return (void)(r->error = -5);
     }
@@ -1224,9 +1227,10 @@ static void do_statfs(struct HvVfsTable *t, Req *r) {
     close_base(t, base);
     if (e) return (void)(r->error = lerr(e));
     /* Apple's driver takes bsize as the volume's I/O size (the most the Mac reads or writes at once: the host's 4 KB
-       made it one 16 KB page per request) and frsize as the unit of the block counts. */
+       made it one 16 KB page per request) and frsize as the unit of the block counts.
+       Linux file managers also use bsize to convert those counts to bytes. */
     StatfsOut o = {.blocks = s.f_blocks, .bfree = s.f_bfree, .bavail = s.f_bavail, .files = s.f_files, .ffree = s.f_ffree,
-                   .bsize = MAX_WRITE, .namelen = 255, .frsize = s.f_bsize};
+                   .bsize = t->linux_guest ? s.f_bsize : MAX_WRITE, .namelen = 255, .frsize = s.f_bsize};
     reply(r, &o, sizeof o);
 }
 
@@ -1360,11 +1364,11 @@ static void do_init(struct HvVfsTable *t, Req *r) {
     o.congestion_threshold = 48;
     o.max_write = MAX_WRITE;
     o.time_gran = 1;
-    o.max_pages = MAX_PAGES;
+    o.max_pages = t->linux_guest ? MAX_WRITE / 16384 : MAX_PAGES;
     pthread_mutex_lock(&t->mu);
     t->minor = o.minor, t->init_flags = o.flags;
     pthread_mutex_unlock(&t->mu);
-    fprintf(stderr, "virtio-fs: the Mac mounted the shared folder (FUSE %u.%u, asked for flags %#x, given %#x, readahead %u)\n",
+    fprintf(stderr, "virtio-fs: the guest mounted the shared folder (FUSE %u.%u, asked for flags %#x, given %#x, readahead %u)\n",
             in[0], in[1], in[3], o.flags, in[2]);
     reply(r, &o, sizeof o);
 }
@@ -1659,6 +1663,23 @@ int hv_virtio_fs_dup_folder(const char *name) {
     return fd;
 }
 
+char *hv_virtio_fs_folder_names(void) {
+    /* No disk access or WebDAV output under the lock. A lookup can still fail if a card has since left. */
+    pthread_mutex_lock(&extra_mu);
+    char *names = malloc((size_t)nextras * sizeof extras[0].name + 1);
+    if (names) {
+        char *p = names;
+        for (int i = 0; i < nextras; i++) {
+            size_t len = strlen(extras[i].name) + 1;
+            memcpy(p, extras[i].name, len);
+            p += len;
+        }
+        *p = 0;
+    }
+    pthread_mutex_unlock(&extra_mu);
+    return names;
+}
+
 void hv_virtio_fs_remove_folder(const char *name) {
     pthread_mutex_lock(&extra_mu);
     int i = name ? extra_by_name(name) : -1;
@@ -1671,7 +1692,7 @@ void hv_virtio_fs_remove_folder(const char *name) {
     if (i >= 0) fprintf(stderr, "virtio-fs: '%s' no longer shared\n", name);
 }
 
-HvVirtioFs *hv_virtio_fs_create(HvMachine *m, struct HvPcie *bus, const char *folder, const char *tag) {
+HvVirtioFs *hv_virtio_fs_create(HvMachine *m, struct HvPcie *bus, const char *folder, const char *tag, int linux_guest) {
     int root = folder ? open(folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
     struct stat st;
     if (root < 0 || fstat(root, &st)) {
@@ -1692,6 +1713,7 @@ HvVirtioFs *hv_virtio_fs_create(HvMachine *m, struct HvPcie *bus, const char *fo
     pthread_mutex_init(&t->mu, NULL);
     t->root = root;
     t->root_dev = (uint64_t)st.st_dev;
+    t->linux_guest = linux_guest;
     t->log = getenv("HV_FS_LOG") && atoi(getenv("HV_FS_LOG"));
     t->nocache = getenv("HV_FS_CACHE") && !atoi(getenv("HV_FS_CACHE"));
     t->next_id = ROOT_ID;

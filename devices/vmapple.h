@@ -21,6 +21,10 @@
 #include "virtio_power.h"
 #include "virtio_vt.h"
 #include "virtio_fs.h"
+#include "wayland_metal.h"
+#include "arch_video.h"
+#include "arch_link.h"
+#include "arch_vulkan.h"
 
 /* The virtual Mac: QEMU's vmapple memory map and interrupt numbers (hw/vmapple/vmapple.c). */
 #define VMAPPLE_FIRMWARE   0x00100000ull /* 1 MB: the boot ROM */
@@ -43,6 +47,19 @@
 #define VMAPPLE_PCIE_ECAM  0x40000000ull
 #define VMAPPLE_PCIE_MMIO  0x50000000ull
 #define VMAPPLE_MEM        0x70000000ull
+
+/* Fixed board described in tools/arch/henge.dts. */
+#define HV_LINUX_RAM_MB 2048
+#define HV_LINUX_CPUS 2
+#define HV_LINUX_FB_OFFSET 0x7f800000ull
+#define HV_LINUX_UPLOAD_OFFSET 0x7f000000ull
+#define HV_LINUX_VIDEO_OFFSET 0x7e000000ull
+#define HV_LINUX_HELPER_OFFSET 0x7de00000ull
+#define HV_LINUX_HELPER_MMIO 0x30220000ull
+#define HV_LINUX_HELPER_SPI 5
+#define HV_LINUX_DISPLAY_SPI 6
+#define HV_LINUX_WIDTH 1280
+#define HV_LINUX_HEIGHT 864
 
 /* SPI numbers; the INTID is 32 more. */
 #define VMAPPLE_IRQ_UART 1
@@ -84,6 +101,14 @@ typedef struct HvVmapple {
     pthread_t prefault_thread;
     int prefault_started;
     void (*poll)(void);      /* extra device work on the CPU thread each tick (Mac PVG) */
+
+    /* Arch-only tail, excluded from the Mac Pause file layout. Keep
+       additions to the Mac above this boundary (host/snapshot.c). */
+    int linux_guest;
+    HvWayland *wayland;
+    HvArchVideo *arch_video;
+    HvArchLink *arch_link;
+    HvArchVulkan *arch_vulkan;
 } HvVmapple;
 
 /* Builds the machine around m and cfg->nr_cpus CPUs (cpus is an array of them). Disks may be NULL (no device then).
@@ -92,6 +117,7 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpus, uint64_t ram_size
                       const HvCfgParams *cfg, const uint8_t mac[6]);
 /* Copies a boot ROM image into the firmware region. */
 int hv_vmapple_load_rom(HvVmapple *b, const char *path);
+int hv_vmapple_boot_linux(HvVmapple *b, const char *image, const char *dtb, const char *initrd);
 /* CPU reset: EL1, MMU off, interrupts masked, at the start of the ROM. */
 void hv_vmapple_reset_cpu(HvVmapple *b);
 /* No CPU or host device callback may be using the board. */
