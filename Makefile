@@ -68,7 +68,7 @@ $(B)/henge-agent.gz: $(B)/henge-agent
 # Henge Helper, the menu bar app inside macOS (tools/henge-helper.m), as share.c serves it: Henge Helper.app in a
 # .tar.gz, ad hoc signed. Its version is a hash of its sources, so any change reaches each Mac (it updates itself).
 PREVIEW_LIBS = -framework Foundation -framework ImageIO -framework Vision -framework CoreGraphics -framework UniformTypeIdentifiers
-HELPER_SRC = tools/henge-helper.m tools/guest-preview.m tools/guest-preview.h tools/guest-request.h host/preview.m host/preview.h tools/guest-sleep.h tools/henge-helper-Info.plist tools/guest-quiet-mac.sh
+HELPER_SRC = tools/henge-helper.m tools/guest-preview.m tools/guest-preview.h tools/guest-request.h host/preview.m host/preview.h tools/guest-sleep.h tools/henge-helper-Info.plist tools/guest-quiet-mac.sh tools/check-services.sh
 HELPER_VERSION = 1.$(shell cat $(HELPER_SRC) | shasum | cut -c1-8)
 $(B)/henge-helper.tar.gz: $(HELPER_SRC)
 	@rm -rf $(B)/helper && mkdir -p "$(B)/helper/Henge Helper.app/Contents/MacOS" "$(B)/helper/Henge Helper.app/Contents/Resources"
@@ -76,6 +76,7 @@ $(B)/henge-helper.tar.gz: $(HELPER_SRC)
 		-DHENGE_HELPER_VERSION='"$(HELPER_VERSION)"' -framework AppKit -framework IOKit $(PREVIEW_LIBS) -Ihost tools/henge-helper.m tools/guest-preview.m host/preview.m -o "$(B)/helper/Henge Helper.app/Contents/MacOS/Henge Helper"
 	sed 's/@VERSION@/$(HELPER_VERSION)/g' tools/henge-helper-Info.plist > "$(B)/helper/Henge Helper.app/Contents/Info.plist"
 	cp tools/guest-quiet-mac.sh "$(B)/helper/Henge Helper.app/Contents/Resources/quiet-mac.sh"
+	cp tools/check-services.sh "$(B)/helper/Henge Helper.app/Contents/Resources/check-services.sh"
 	codesign -f -s - "$(B)/helper/Henge Helper.app"
 	COPYFILE_DISABLE=1 tar -czf $@ --uid 0 --gid 0 -C $(B)/helper "Henge Helper.app"
 	printf '%s' "$(HELPER_VERSION)" > $(B)/henge-helper.version

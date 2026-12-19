@@ -39,6 +39,8 @@ targets:
           - "AppIcon.icon"
       - path: Henge/Resources
         buildPhase: resources
+        excludes:
+          - "video-bench.bin"
       - path: ../tools/guest-audio-routing.sh
         buildPhase: resources
       # Icon Composer's document: the app icon, which iOS renders in Liquid Glass.

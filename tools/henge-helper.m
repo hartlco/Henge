@@ -82,6 +82,7 @@ static void shutDown(void) {
 @property(strong) NSDate *statusAt, *syncedAt;
 @property NSInteger lastChange;
 @property BOOL audioSaving, audioKnown, quietOn, quietKnown, busy;
+@property BOOL checkingServices;
 @property BOOL sipKnown;      /* csr_get_active_config answered */
 @property uint32_t sipConfig; /* ...with this (0: SIP fully on) */
 @property NSInteger downloadedMB; /* macOS updates downloaded and kept, -1 unknown */
@@ -609,8 +610,14 @@ static NSMenuItem *info(NSString *title) {
     NSMenuItem *services = [[NSMenuItem alloc] initWithTitle:@"Background Services" action:nil keyEquivalent:@""];
     NSMenu *svc = [NSMenu new];
     svc.autoenablesItems = NO;
+    NSMenuItem *report = [self action:self.checkingServices ? @"Checking Services…" : @"Save Service Report"
+                              selector:@selector(saveServiceReport:) on:NO];
+    report.enabled = !self.busy;
+    report.toolTip = @"Take two readings ten seconds apart and save them in Shared. No service settings change.";
+    [svc addItem:report];
+    [svc addItem:NSMenuItem.separatorItem];
     if (![self serviceAllowed]) {
-        [svc addItem:info(@"Set Henge's System Integrity Protection to Off for this Mac, then start it again.")];
+        [svc addItem:info(@"Changing the services below requires a restart with System Integrity Protection off.")];
         [svc addItem:NSMenuItem.separatorItem];
     }
     BOOL anyOff = NO, allOff = YES;
@@ -1064,11 +1071,12 @@ static NSString *const AudioOfferedKey = @"AudioSavingOffOffered";
 // needs no password.
 - (NSString *)quietTool { return [NSBundle.mainBundle pathForResource:@"quiet-mac" ofType:@"sh"]; }
 
-// The tool's output for one action as this user, or nil.
-static NSString *quietOutput(NSString *tool, NSString *action) {
+// Run a bundled script as the logged-in user. Only a successful invocation supplies output.
+static NSString *toolOutput(NSString *tool, NSString *action) {
+    if (!tool) return nil;
     NSTask *task = [NSTask new];
     task.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
-    task.arguments = @[ tool, action ];
+    task.arguments = action ? @[ tool, action ] : @[ tool ];
     NSPipe *out = [NSPipe pipe];
     task.standardOutput = out;
     task.standardError = NSFileHandle.fileHandleWithNullDevice;
@@ -1079,11 +1087,44 @@ static NSString *quietOutput(NSString *tool, NSString *action) {
     return task.terminationStatus == 0 ? text : nil;
 }
 
+// Take the readings off the menu thread. The only write is the report the user asked for.
+- (void)saveServiceReport:(id)sender {
+    (void)sender;
+    if (self.busy) return;
+    self.checkingServices = self.busy = YES;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *report = toolOutput([NSBundle.mainBundle pathForResource:@"check-services" ofType:@"sh"], nil);
+        NSString *folder = self.fastFolder ? FastFolder : (self.mounted ? self.mountPoint : nil);
+        NSDateFormatter *stamp = [NSDateFormatter new];
+        stamp.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        stamp.dateFormat = @"yyyy-MM-dd-HHmmss";
+        NSString *name = [NSString stringWithFormat:@"Henge-services-%@.txt", [stamp stringFromDate:NSDate.date]];
+        NSError *error = nil;
+        BOOL saved = report.length && folder && [[report dataUsingEncoding:NSUTF8StringEncoding]
+            writeToFile:[folder stringByAppendingPathComponent:name] options:NSDataWritingWithoutOverwriting error:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.checkingServices = self.busy = NO;
+            if (!report.length) {
+                [self alert:@"Couldn’t read service information" text:@"Try again in a moment." buttons:@[ @"OK" ]];
+            } else if (saved) {
+                [self alert:@"Service report saved"
+                       text:[NSString stringWithFormat:@"On your iPad, open Files → On My iPad → Henge → Shared → %@.", name]
+                    buttons:@[ @"OK" ]];
+            } else if ([self alert:@"Couldn’t save to Shared" text:error.localizedDescription ?: @"The shared folder isn’t mounted."
+                           buttons:@[ @"Copy Report", @"Cancel" ]] == NSAlertFirstButtonReturn) {
+                NSPasteboard *p = NSPasteboard.generalPasteboard;
+                [p clearContents];
+                [p setString:report forType:NSPasteboardTypeString];
+            }
+        });
+    });
+}
+
 - (void)refreshQuiet {
     NSString *tool = self.quietTool;
     if (!tool) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSString *status = quietOutput(tool, @"status"), *downloads = quietOutput(tool, @"downloads");
+        NSString *status = toolOutput(tool, @"status"), *downloads = toolOutput(tool, @"downloads");
         NSInteger mb = -1;
         NSScanner *scan = downloads ? [NSScanner scannerWithString:downloads] : nil;
         if (scan && [scan scanString:@"Downloaded updates:" intoString:NULL] && ![scan scanInteger:&mb]) mb = -1;
