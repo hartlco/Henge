@@ -1428,8 +1428,14 @@ void hv_vm_key(uint16_t code, int down) {
 void hv_vm_key_hid(uint8_t usage, int down) {
     if (!begin_input(down)) return;
     hv_qos_input(&m);
-    if (board.linux_guest) linux_key(hv_linux_key_from_hid(usage), down);
-    else if (usage == HID_RIGHT_CONTROL) rctrl_hold(&rctrl_user, down);
+    if (board.linux_guest) {
+        if (usage >= 0xe0) { /* Only modifiers can depend on the Linux panel. */
+            hv_dev_lock(&m);
+            usage = hv_arch_link_hid(board.arch_link, usage, down);
+            hv_dev_unlock(&m);
+        }
+        linux_key(hv_linux_key_from_hid(usage), down);
+    } else if (usage == HID_RIGHT_CONTROL) rctrl_hold(&rctrl_user, down);
     else hv_xhci_key(board.usb, usage, down);
     end_input();
 }

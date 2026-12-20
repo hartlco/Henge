@@ -13,6 +13,8 @@ struct HvArchLink {
     uint32_t next, sequence, operation, status;
     int ready, result;
     int controls, request;
+    int swap_left, chord_swap;
+    unsigned held_left;
     char *reply;
 };
 
@@ -42,6 +44,7 @@ uint64_t hv_arch_link_read(void *opaque, uint64_t offset, unsigned size) {
     case HH_OPERATION: return d->operation;
     case HH_STATUS: return d->status;
     case HH_CONTROLS: return d->controls;
+    case HH_ALT_SUPER: return d->swap_left ? HH_SWAP_LEFT_ALT_SUPER : HH_KEYS_NORMAL;
     default: return 0;
     }
 }
@@ -57,6 +60,11 @@ void hv_arch_link_write(void *opaque, uint64_t offset, uint64_t value, unsigned 
     if (offset == HH_CONTROLS * 4) {
         if (d->ready && (value == HH_SHOWN || value == HH_HIDDEN ||
                          (value == HH_PANEL_READY && !d->request))) d->request = (int)value;
+        return;
+    }
+    if (offset == HH_ALT_SUPER * 4) {
+        if (d->ready && (value == HH_KEYS_NORMAL || value == HH_SWAP_LEFT_ALT_SUPER))
+            d->swap_left = value == HH_SWAP_LEFT_ALT_SUPER;
         return;
     }
     if (!d->sequence || value != d->sequence || d->result) return;
@@ -88,6 +96,19 @@ int hv_arch_link_controls(HvArchLink *d, int hidden) {
     int request = d->request;
     d->request = 0;
     return request;
+}
+
+/* Keep the same mapping until both physical keys are up. The panel can
+   change the preference during a drag or between the two key presses. */
+uint8_t hv_arch_link_hid(HvArchLink *d, uint8_t usage, int down) {
+    enum { LEFT_ALT = 0xe2, LEFT_SUPER = 0xe3 };
+    if (!d || (usage != LEFT_ALT && usage != LEFT_SUPER)) return usage;
+    unsigned bit = usage == LEFT_ALT ? 1u : 2u;
+    if (!d->held_left) d->chord_swap = d->swap_left;
+    if (down) d->held_left |= bit;
+    else d->held_left &= ~bit;
+    if (!d->chord_swap) return usage;
+    return usage == LEFT_ALT ? LEFT_SUPER : LEFT_ALT;
 }
 
 void hv_arch_link_status(HvArchLink *d, const char *zone, int percent, int plugged, int thermal, int cpu) {

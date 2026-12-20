@@ -20,9 +20,20 @@ The desktop runs Hyprland and Quickshell with Metal-backed OpenGL and Vulkan.
 The Henge menu at the top opens Shared and shows CPU, memory and display
 information. Click **Omarchy** beside Henge to open the Omarchy menu without
 a keyboard. Omarchy's own bar is at the bottom. Use **Super + Space** to
-open the menu, **Super + Enter** to
-open a terminal and `henge-check` to check the desktop and GPU. The guest
+open the menu, **Super + Enter** to open a terminal and `henge-check` to
+check the desktop and GPU. The guest
 logs in locally as `arch` with passwordless sudo.
+
+Starting with build 253, choose **Henge → Swap Left Alt and Super** in the
+top-left menu to use the physical left Alt (Option) key for all Super
+shortcuts. Try **Left Option + Space** for the menu or **Left Option + Return**
+for Terminal. Left Command now sends Alt. Right Alt (AltGr), right Command
+and the on-screen Alt and Super buttons keep their usual functions.
+
+The swap starts off. It takes effect as soon as you release both left keys.
+Omarchy remembers the choice on its own disk. Uncheck the same menu item
+to undo it. Existing installations only need an in-place Henge update.
+The setting leaves Arch Linux and macOS unchanged.
 
 Tap with four fingers for Henge's floating controls. Choose
 **Power → Shut Down Omarchy** and wait for Machines before starting Arch or

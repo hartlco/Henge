@@ -223,6 +223,37 @@ static void toggle_controls(GtkWidget *widget, gpointer unused) {
         link_registers[HH_CONTROLS] = link_registers[HH_CONTROLS] == HH_SHOWN ? HH_HIDDEN : HH_SHOWN;
 }
 
+/* Keep the preference with this installation. The host swaps only the
+   hardware keys, so Hyprland bindings and the touch keyboard stay intact. */
+static void toggle_alt_super(GtkCheckMenuItem *item, gpointer path) {
+    gboolean swap = gtk_check_menu_item_get_active(item);
+    uint32_t mode = swap ? HH_SWAP_LEFT_ALT_SUPER : HH_KEYS_NORMAL;
+    if (link_registers[HH_ALT_SUPER] == mode) return;
+    GError *error = NULL;
+    if (!g_file_set_contents(path, swap ? "1\n" : "0\n", 2, &error)) {
+        gtk_check_menu_item_set_active(item, !swap);
+        error_message(error->message);
+        g_error_free(error);
+        return;
+    }
+    link_registers[HH_ALT_SUPER] = mode;
+}
+
+static void add_alt_super(void) {
+    if (!omarchy || !link_registers || !link_registers[HH_ALT_SUPER]) return;
+    char *path = g_build_filename(g_get_user_config_dir(), "henge-swap-left-alt-super", NULL);
+    char *value = NULL;
+    gboolean swap = g_file_get_contents(path, &value, NULL, NULL) && !strcmp(value, "1\n");
+    g_free(value);
+    link_registers[HH_ALT_SUPER] = swap ? HH_SWAP_LEFT_ALT_SUPER : HH_KEYS_NORMAL;
+    GtkWidget *w = gtk_check_menu_item_new_with_label("Swap Left Alt and Super");
+    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(w), swap);
+    gtk_widget_set_tooltip_text(w, "Use left Option for Super shortcuts and left Command for Alt. Right Alt stays the same.");
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), w);
+    g_object_set_data_full(G_OBJECT(w), "preference", path, g_free);
+    g_signal_connect(w, "toggled", G_CALLBACK(toggle_alt_super), path);
+}
+
 static void update_menu(void) {
     host_status();
     GdkMonitor *monitor = gdk_display_get_monitor(gdk_display_get_default(), 0);
@@ -314,7 +345,7 @@ static void fit_panel(GdkMonitor *monitor, GParamSpec *property, gpointer unused
     (void)unused;
     GdkRectangle area;
     gdk_monitor_get_geometry(monitor, &area);
-    fit_menu(area.height < 670);
+    fit_menu(area.height < (omarchy ? 710 : 670));
     short_clock = area.width < 840;
     gtk_widget_set_visible(editor_button, area.width >= 700);
     gtk_widget_set_visible(files_button, area.width >= 630);
@@ -435,6 +466,8 @@ int main(int argc, char **argv) {
     controls = item("Show Henge Controls", NULL);
     gtk_widget_set_sensitive(controls, TRUE);
     g_signal_connect(controls, "activate", G_CALLBACK(toggle_controls), NULL);
+    link_start();
+    add_alt_super();
     separator();
     info = item("System Information", NULL);
     GtkWidget *details = gtk_menu_new();
@@ -460,7 +493,6 @@ int main(int argc, char **argv) {
     g_signal_connect(power, "activate", G_CALLBACK(power_off), NULL);
     gtk_widget_show_all(menu);
     gtk_widget_hide(info);
-    link_start();
     update(NULL);
     g_timeout_add_seconds(2, update, NULL);
     gtk_widget_show_all(bar);

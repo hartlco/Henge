@@ -100,7 +100,7 @@ struct ArchCard: View {
             Label("Open Shared from the Henge menu or in Files under Henge → Shared.", systemImage: "folder")
             Label("Shut down \(guest.shortName) to switch machines. A paused Mac stays saved.", systemImage: "power")
             if guest == .omarchy {
-                Label("Click Omarchy next to Henge or press Super + Space. Super + Enter opens Terminal.", systemImage: "keyboard")
+                Label("Super + Space opens the Omarchy menu. Super + Enter opens Terminal. To use left Option for Super, choose Henge → Swap Left Alt and Super.", systemImage: "keyboard")
             }
         }
         .font(.subheadline)
@@ -379,7 +379,7 @@ private struct ArchConsole: View {
         }
         help += "\n\nSlide one finger to move the pointer. Tap to click, hold to drag, and use two fingers to scroll or tap for a right-click."
         return help + (guest == .omarchy
-            ? "\n\nClick Omarchy next to Henge to open its menu. You can also use Super + Space for the menu or Super + Enter for Terminal."
+            ? "\n\nClick Omarchy next to Henge or press Super + Space for the menu. Super + Enter opens Terminal. Choose Henge → Swap Left Alt and Super to use left Option for Super and left Command for Alt."
             : "\n\nPress Control, Alt and T to open a terminal.")
     }
 

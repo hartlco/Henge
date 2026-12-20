@@ -131,6 +131,54 @@ static void check_arch_mouse(void) {
     pthread_mutex_unlock(&mouse->mu);
 }
 
+static void check_arch_keyboard(HvArchLink *d) {
+    HvVirtioInput *keyboard = hv_vm_board()->keyboard;
+    check("Linux keyboard present", keyboard && keyboard->kind == HV_VINPUT_KEYBOARD);
+    if (!keyboard) return;
+    const unsigned reg = HH_ALT_SUPER * 4;
+    hv_arch_link_write(d, reg, HH_SWAP_LEFT_ALT_SUPER, 2);
+    hv_arch_link_write(d, reg, 42, 4);
+    check("unsupported keyboard settings ignored", hv_arch_link_read(d, reg, 4) == HH_KEYS_NORMAL);
+    henge_vm_key_hid(0xe2, 1); /* ordinary Option */
+    henge_vm_key_hid(0xe2, 0);
+    hv_arch_link_write(d, reg, HH_SWAP_LEFT_ALT_SUPER, 4);
+    check("panel can enable the swap", hv_arch_link_read(d, reg, 4) == HH_SWAP_LEFT_ALT_SUPER);
+    henge_vm_key_hid(0xe2, 1);
+    henge_vm_key_hid(0x2c, 1); /* Option-Space */
+    henge_vm_key_hid(0x2c, 0);
+    henge_vm_key_hid(0x28, 1); /* Option-Enter without releasing Option */
+    henge_vm_key_hid(0x28, 0);
+    hv_arch_link_write(d, reg, HH_KEYS_NORMAL, 4);
+    henge_vm_key_hid(0xe3, 1); /* both held across the change */
+    henge_vm_key_hid(0xe2, 0);
+    henge_vm_key_hid(0xe3, 0);
+    henge_vm_key_hid(0xe3, 1); /* back to Super */
+    henge_vm_key_hid(0xe3, 0);
+    hv_arch_link_write(d, reg, HH_SWAP_LEFT_ALT_SUPER, 4);
+    henge_vm_key_hid(0xe6, 1); /* AltGr */
+    henge_vm_key_hid(0xe6, 0);
+    henge_vm_key_hid(0xe7, 1); /* right Super */
+    henge_vm_key_hid(0xe7, 0);
+    henge_vm_key(56, 1); /* on-screen Alt and Super */
+    henge_vm_key(56, 0);
+    henge_vm_key(125, 1);
+    henge_vm_key(125, 0);
+    hv_arch_link_write(d, reg, HH_KEYS_NORMAL, 4);
+
+    /* Positive codes are presses, negative codes are releases. */
+    const int keys[] = {56, -56, 125, 57, -57, 28, -28, 56, -125, -56, 125, -125,
+                        100, -100, 126, -126, 56, -56, 125, -125};
+    pthread_mutex_lock(&keyboard->mu);
+    check("one report per key transition", keyboard->tail == 2 * (sizeof keys / sizeof keys[0]));
+    for (unsigned i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+        HvInputEvent key = keyboard->ring[2 * i];
+        check("Linux receives the expected modifier and matching release",
+              key.type == HV_EV_KEY && key.code == abs(keys[i]) && key.value == (keys[i] > 0) &&
+              keyboard->ring[2 * i + 1].type == HV_EV_SYN);
+    }
+    pthread_mutex_unlock(&keyboard->mu);
+}
+
 static void check_arch_link(void) {
     HvVmapple *b = hv_vm_board();
     HvArchLink *d = b->arch_link;
@@ -139,7 +187,10 @@ static void check_arch_link(void) {
     check("unsupported access width", hv_arch_link_read(d, HH_VERSION * 4, 8) == 0);
     hv_arch_link_write(d, HH_CONTROLS * 4, HH_HIDDEN, 4);
     check("no control requests before panel is ready", !henge_vm_arch_controls(0));
+    hv_arch_link_write(d, HH_ALT_SUPER * 4, HH_SWAP_LEFT_ALT_SUPER, 4);
+    check("keyboard stays standard before panel is ready", hv_arch_link_read(d, HH_ALT_SUPER * 4, 4) == HH_KEYS_NORMAL);
     hv_arch_link_write(d, HH_READY * 4, HH_MAGIC, 4);
+    check_arch_keyboard(d);
     hv_arch_link_write(d, HH_CONTROLS * 4, HH_PANEL_READY, 4);
     check("panel auto-hide delivered once", henge_vm_arch_controls(0) == HH_PANEL_READY &&
           !henge_vm_arch_controls(1) && hv_arch_link_read(d, HH_CONTROLS * 4, 4) == HH_HIDDEN);
