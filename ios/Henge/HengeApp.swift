@@ -39,7 +39,7 @@ struct HengeApp: App {
 /// A session owns the one engine until the guest has released its disks.
 enum RunningGuest {
     case mac(VirtualMac)
-    case arch(ArchInstaller.Source?) // A source installs. No source boots the installed disk.
+    case linux(ArchInstaller, ArchInstaller.Source?) // A source installs. No source boots the installed disk.
 }
 
 struct RootView: View {
@@ -57,7 +57,7 @@ struct RootView: View {
             TabView(selection: $tab) {
                 HomeView(running: $running, tab: $tab)
                     .tabItem {
-                        if ArchLinux.installer != nil { Label("Machines", systemImage: "desktopcomputer") }
+                        if !ArchInstaller.bundled.isEmpty { Label("Machines", systemImage: "desktopcomputer") }
                         else { Label("Macs", systemImage: "macwindow") }
                     }
                     .tag(Tab.macs)
@@ -75,8 +75,8 @@ struct RootView: View {
                 SessionView(mac: mac) { self.running = nil }
                     .environment(\.colorScheme, .dark) // still dark while it fades out over a light page
                     .transition(.opacity)
-            } else if case .arch(let source) = running {
-                ArchSessionView(source: source) { running = nil }
+            } else if case .linux(let installer, let source) = running {
+                ArchSessionView(installer: installer, source: source) { running = nil }
                     .environment(\.colorScheme, .dark)
                     .transition(.opacity)
             }
@@ -109,7 +109,7 @@ struct RootView: View {
         .task { // testing only: HENGE_AUTOPILOT
             await Autopilot.run { mac in
                 // A session still on screen (its Mac stopped) is closed first: the same value again would start nothing.
-                if case .arch = running { return }
+                if case .linux = running { return }
                 guard running != nil else { running = .mac(mac); return }
                 running = nil
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1) {

@@ -6,14 +6,19 @@ import Foundation
 @main struct InstallerTests {
     static func main() async throws {
         let args = CommandLine.arguments
-        precondition(args.count == 5)
+        precondition(args.count == 5 || args.count == 6)
         let mode = args[1]
         let index = URL(fileURLWithPath: args[2])
         let archive = URL(fileURLWithPath: args[3])
         let root = URL(fileURLWithPath: args[4], isDirectory: true)
         let fm = FileManager.default
         precondition(!fm.fileExists(atPath: root.path), "Use a fresh scratch directory")
-        let installer = try ArchInstaller(directory: root.appendingPathComponent("ArchLinux"), index: index)
+        if mode == "isolation" {
+            try await testIsolation(bundle: index, support: root)
+            return
+        }
+        let guest = args.count == 6 ? LinuxGuest(rawValue: args[5])! : .arch
+        let installer = try ArchInstaller(guest: guest, support: root, index: index)
         precondition(!installer.installed && installer.received == 0)
         try fm.createDirectory(at: root, withIntermediateDirectories: false)
         let original = try Data(contentsOf: index)
@@ -104,7 +109,60 @@ import Foundation
             } catch is ArchInstaller.Failure {}
             precondition(RangedDownload.size(of: installer.disk) == 16)
         }
-        print("Arch \(mode) passed, \(installer.manifest.bytes) bytes")
+        print("\(guest.shortName) \(mode) passed, \(installer.manifest.bytes) bytes")
+    }
+
+    static func testIsolation(bundle: URL, support: URL) async throws {
+        let fm = FileManager.default
+        let machines = ArchInstaller.available(in: bundle, support: support)
+        precondition(machines.map(\.guest) == [.arch, .omarchy])
+        let arch = machines[0], omarchy = machines[1]
+        precondition(arch.directory.lastPathComponent == "ArchLinux" && omarchy.directory.lastPathComponent == "Omarchy")
+        precondition(!fm.fileExists(atPath: support.path))
+        let archZIP = bundle.appendingPathComponent("ArchLinux/fixture.zip")
+        let omarchyZIP = bundle.appendingPathComponent("Omarchy/fixture.zip")
+        let mac = support.appendingPathComponent("Machines/test/saved.state")
+        try fm.createDirectory(at: mac.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("saved".utf8).write(to: mac)
+        for item in machines {
+            let folder = support.appendingPathComponent(item.guest.folder + "-Installer")
+            try fm.createDirectory(at: folder, withIntermediateDirectories: false)
+            try Data(item.guest.rawValue.utf8).write(to: folder.appendingPathComponent(item.manifest.sha256 + ".part"))
+        }
+        precondition(arch.received == 4 && omarchy.received == 7)
+        try omarchy.discardDownload()
+        precondition(arch.received == 4 && omarchy.received == 0)
+        for (item, wrong) in [(omarchy, archZIP), (arch, omarchyZIP)] {
+            do {
+                try await item.install(from: .file(wrong)) { _ in }
+                fatalError("accepted the wrong guest ZIP")
+            } catch let error as ArchInstaller.Failure {
+                precondition(error.message.contains(item.guest.name))
+            }
+            precondition(!item.hasDisk && arch.received == 4)
+        }
+        try await omarchy.install(from: .file(omarchyZIP)) { _ in }
+        precondition(omarchy.installed && !arch.hasDisk && arch.received == 4)
+        try await arch.install(from: .file(archZIP)) { _ in }
+        try fm.removeItem(at: omarchy.kernel)
+        try await omarchy.install(from: .file(omarchyZIP)) { _ in }
+        for item in machines {
+            try item.validateDisk()
+            let kernel = try Data(contentsOf: item.kernel)
+            precondition(item.installed && item.received == 0 && kernel == Data(item.guest.rawValue.utf8))
+            try await item.install(from: .download) { _ in fatalError("touched existing disk") }
+        }
+        let macState = try Data(contentsOf: mac)
+        precondition(macState == Data("saved".utf8))
+        let archIndex = bundle.appendingPathComponent("ArchLinux/installer.json")
+        let savedIndex = try Data(contentsOf: archIndex)
+        try fm.removeItem(at: archIndex)
+        precondition(ArchInstaller.available(in: bundle, support: support).map(\.guest) == [.omarchy])
+        try Data("invalid".utf8).write(to: bundle.appendingPathComponent("Omarchy/installer.json"))
+        precondition(ArchInstaller.available(in: bundle, support: support).isEmpty)
+        try savedIndex.write(to: archIndex)
+        precondition(ArchInstaller.available(in: bundle, support: support).map(\.guest) == [.arch])
+        print("Arch and Omarchy manifests, partial downloads, disks, boot repair and Mac isolation passed")
     }
 
     /// Drive the same delegate callbacks without a network. An incomplete

@@ -8,6 +8,18 @@ trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
 test "$(uname -m)" = aarch64
 test -n "$WAYLAND_DISPLAY"
+if (( $# )); then
+    [[ $# = 2 && $1 =~ ^[1-4]$ && $2 =~ ^([2-9]|1[0-6])$ ]] || {
+        echo "Usage: $0 [CPUs memoryGB]" >&2
+        exit 2
+    }
+    test "$(getconf _NPROCESSORS_ONLN)" = "$1"
+    requested=$(( $2 * 1024 * 1024 ))
+    available=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)
+    # The kernel and the fixed video, display and helper pages reserve RAM.
+    (( available < requested && available > requested - 512 * 1024 ))
+    echo "Booted with $1 CPUs and $available KiB usable of $2 GiB"
+fi
 # The boot-time compatibility mount on the two original images must be
 # gone before pacman or any application opens the installed compositor.
 if findmnt -rn --mountpoint /usr/bin/labwc; then

@@ -183,8 +183,8 @@ int henge_vm_prepare_start(const char *rom, const char *disk, const char *aux, u
     return boot_or_resume(rom, disk, aux, ecid, seed, ram_mb, cpus, path, ident, progress, ticket, err, errlen);
 }
 
-int henge_vm_prepare_arch(const char *image, const char *dtb, const char *initrd, const char *disk, const char *shared, int audio,
-                          uint64_t *ticket, char *err, size_t errlen) {
+int henge_vm_prepare_arch(const char *image, const char *dtb, const char *initrd, const char *disk, const char *shared,
+                          uint64_t ram_mb, int cpus, int audio, uint64_t *ticket, char *err, size_t errlen) {
     if (!ticket) return -1;
     *ticket = 0;
     if (begin_start(err, errlen)) return -1;
@@ -199,10 +199,11 @@ int henge_vm_prepare_arch(const char *image, const char *dtb, const char *initrd
     const size_t limit = (size_t)384 << 20;
     const size_t bytes = jit->size < limit ? jit->size : limit;
     HvVmConfig config = {.disk = disk, .linux_image = image, .linux_dtb = dtb, .linux_initrd = initrd, .linux_share = shared,
-                         .omit_sound_device = !audio,
+                         .ram_mb = ram_mb, .ncpus = cpus, .omit_sound_device = !audio,
                          .jit_rx = jit->rx_addr, .jit_rw = jit->rw_addr, .jit_bytes = bytes};
-    fprintf(stderr, "henge: preparing Arch Linux with %d CPUs, %d MiB RAM, %zu MiB JIT and audio %s\n",
-            HV_LINUX_CPUS, HV_LINUX_RAM_MB, bytes >> 20, audio && !getenv("HV_NO_SOUND") ? "on" : "off");
+    fprintf(stderr, "henge: preparing Arch Linux with %d CPU%s, %llu MiB RAM, %zu MiB JIT and audio %s\n",
+            cpus, cpus == 1 ? "" : "s", (unsigned long long)ram_mb, bytes >> 20,
+            audio && !getenv("HV_NO_SOUND") ? "on" : "off");
     if (hv_vm_create(&config, err, errlen)) return failed_start();
     prepared_path[0] = 0;
     prepared_ticket = *ticket = ++next_ticket;
@@ -488,9 +489,9 @@ static void unlock_arch_link(void) {
     pthread_rwlock_unlock(&api_lock);
 }
 
-void henge_vm_arch_resize(uint32_t width, uint32_t height) {
+void henge_vm_arch_resize(uint32_t width, uint32_t height, uint32_t scale) {
     if (!lock_arch_link()) return;
-    hv_wayland_resize(hv_vm_board()->wayland, width, height);
+    hv_wayland_resize(hv_vm_board()->wayland, width, height, scale);
     unlock_arch_link();
 }
 

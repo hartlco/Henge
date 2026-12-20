@@ -14,16 +14,36 @@ the packager as an environment variable (`HENGE_ENTITLEMENTS=... ios/scripts/pac
 
 To enable the experimental **Arch Linux ARM** option in Machines, run
 `bash tools/arch/build.sh` at the repository root. The installer ZIP stays
-outside the IPA. Import it from Files or set `ARCH_INSTALLER_URL` before
-building to offer an on-demand download. Use `bash tools/arch/build.sh --display`
+outside the IPA. The [Arch Linux ARM release](https://github.com/hartlco/Henge/releases/tag/arch-1.0.0-2)
+provides the ZIP used by builds 244 through 250. New builds automatically
+use GitHub when the ZIP matches a published checksum. Custom ZIPs support
+local import or an explicit `ARCH_INSTALLER_URL`.
+Use `bash tools/arch/build.sh --display`
 to refresh Wayland display support, the private Zink driver and the GPU
 check for existing installations without replacing the guest disk.
+Under **Machines → Arch Linux**, choose 2–16 GB of memory and 1–4 CPUs
+before starting. The defaults are 2 GB and two CPUs. Both settings persist
+separately from macOS. Run `make test-arch-resources` to check preferences,
+CPU topology, memory mapping and the native VM lifecycle.
+On iPad, **Retina (HiDPI)** under **Machines → Arch Linux** or the floating
+display button switches the live Wayland desktop between standard and native
+resolution. The guest's **Henge** menu shows the active resolution and scale.
+Run `make test-arch-display` to check layout, Metal resizing and screenshots.
 The guest builder writes a
 `graphics-v1` marker. With this marker, Make fetches a SHA-256-pinned
 MoltenVK library for the native Metal backend. Xcode verifies that the
 generated graphics protocol matches the installer. See
 [Arch and Wayland](../docs/arch-wayland.md) for packaging, storage, Vulkan,
 OpenGL, Shared, audio, clipboard and video tests.
+
+Build 252 adds **Machines → Omarchy** when the Arch payload includes the
+compatible GPU protocol and display overlay. Xcode copies only the preview
+and pinned installer manifest from `tools/omarchy` for this option. The
+[Omarchy ARM64 image builder](https://github.com/hartlco/henge-omarchy)
+publishes the matching ZIP separately. Each Linux guest has its own disk,
+download workspace and settings. Run `make test-arch-installer` for local
+import, wrong-image rejection, boot file repair and isolation checks.
+See [Omarchy on iPad](../docs/arch-wayland.md#omarchy-on-ipad) for setup.
 
 - **JIT**: on iOS 26+ (TXM) only an attached debugger can grant executable
   memory. Henge uses the same machinery as Husk: StikDebug, TrollStore, a

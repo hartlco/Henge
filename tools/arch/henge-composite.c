@@ -58,13 +58,26 @@ static void hm_send(bool present) {
 static void hm_finish(pixman_image_t *image) {
     hm_send(true);
     hm_output = NULL;
-    if (!hm_capture || !hm_registers[1]) return;
-    atomic_thread_fence(memory_order_acquire);
-    pixman_image_t *screen = pixman_image_create_bits_no_clear(PIXMAN_x8r8g8b8, hm_width, hm_height,
-        (uint32_t *)hm_batch->pixels, hm_width * 4);
-    if (!screen) return;
-    pixman_image_composite32(PIXMAN_OP_SRC, screen, NULL, image, 0, 0, 0, 0, 0, 0, hm_width, hm_height);
-    pixman_image_unref(screen);
+    if (!hm_capture) return;
+    const uint32_t limit = hm_packet_rows(hm_width);
+    for (uint32_t y = 0; y < hm_height;) {
+        uint32_t rows = hm_height - y;
+        if (hm_height <= limit) {
+            if (!hm_registers[1]) return; /* Compatible with the original host. */
+        } else {
+            if (rows > limit) rows = limit;
+            hm_registers[HM_CAPTURE_ROW / 4] = y;
+            atomic_thread_fence(memory_order_seq_cst);
+            if (hm_registers[HM_CAPTURE_ROW / 4] != rows) return;
+        }
+        atomic_thread_fence(memory_order_acquire);
+        pixman_image_t *strip = pixman_image_create_bits_no_clear(PIXMAN_x8r8g8b8, hm_width, rows,
+            (uint32_t *)hm_batch->pixels, hm_width * 4);
+        if (!strip) return;
+        pixman_image_composite32(PIXMAN_OP_SRC, strip, NULL, image, 0, 0, 0, 0, 0, y, hm_width, rows);
+        pixman_image_unref(strip);
+        y += rows;
+    }
 }
 
 /* Only matching swapchain buffers have a tag in the first row's padding.
@@ -163,6 +176,32 @@ static uint32_t hm_channel(float value) {
     return (uint32_t)(fminf(1, fmaxf(0, value)) * 255 + 0.5f);
 }
 
+static void hm_draw_strip(int x, int y, int w, int h, uint32_t flags,
+        uint32_t color, uint32_t alpha, pixman_image_t *src, int sx, int sy) {
+    uint32_t bytes = src && !(flags & HM_CACHED) ? 4 * w * h : 0;
+    if (hm_batch->count == HM_MAX_DRAWS || hm_used + bytes > HM_CAPACITY) hm_send(false);
+    struct hm_draw *d = &hm_batch->draws[hm_batch->count++];
+    *d = (struct hm_draw){x, y, w, h, hm_used, flags, color, alpha};
+    if (!src) return;
+    if (flags & HM_CACHED) {
+        uint32_t stride = pixman_image_get_width(src);
+        d->offset = color * HM_SLOT_BYTES + 4 * (sy * stride + sx);
+        d->bgra = stride;
+        return;
+    }
+    size_t pitch = pixman_image_get_stride(src);
+    const uint8_t *pixels = (uint8_t *)pixman_image_get_data(src) +
+        (size_t)sy * pitch + (size_t)sx * 4;
+    uint8_t *target = (uint8_t *)hm_batch + hm_used;
+    if (pitch == (size_t)w * 4) {
+        memcpy(target, pixels, bytes);
+    } else {
+        for (int row = 0; row < h; row++)
+            memcpy(target + row * w * 4, pixels + row * pitch, w * 4);
+    }
+    hm_used += bytes;
+}
+
 /* Clip before copying. Moving a pointer over a large window should cost
    only the old and new cursor rectangles. All coordinates here are pixels. */
 static void hm_draw(struct wlr_box dst, const pixman_region32_t *clip, uint32_t flags,
@@ -176,28 +215,14 @@ static void hm_draw(struct wlr_box dst, const pixman_region32_t *clip, uint32_t 
     for (int i = 0; i < count; ++i) {
         int x = rects[i].x1, y = rects[i].y1;
         int w = rects[i].x2 - x, h = rects[i].y2 - y;
-        uint32_t bytes = src && !(flags & HM_CACHED) ? 4 * w * h : 0;
-        if (hm_batch->count == HM_MAX_DRAWS || hm_used + bytes > HM_CAPACITY) hm_send(false);
-        struct hm_draw *d = &hm_batch->draws[hm_batch->count++];
-        *d = (struct hm_draw){x, y, w, h, hm_used, flags, color, alpha};
-        if (!src) continue;
-        if (flags & HM_CACHED) {
-            uint32_t stride = pixman_image_get_width(src);
-            d->offset = color * HM_SLOT_BYTES + 4 * ((sy + y - dst.y) * stride + sx + x - dst.x);
-            d->bgra = stride;
-            continue;
+        /* Only pixel data needs splitting. Preserve the order of the clipped
+           rectangles and present once, after all strips have been sent. */
+        int rows = src && !(flags & HM_CACHED) ? (int)hm_packet_rows(w) : h;
+        if (rows <= 0) continue;
+        for (int dy = 0; dy < h; dy += rows) {
+            hm_draw_strip(x, y + dy, w, h - dy < rows ? h - dy : rows,
+                flags, color, alpha, src, sx + x - dst.x, sy + y + dy - dst.y);
         }
-        size_t pitch = pixman_image_get_stride(src);
-        const uint8_t *pixels = (uint8_t *)pixman_image_get_data(src) +
-            (size_t)(sy + y - dst.y) * pitch + (size_t)(sx + x - dst.x) * 4;
-        uint8_t *target = (uint8_t *)hm_batch + hm_used;
-        if (pitch == (size_t)w * 4) {
-            memcpy(target, pixels, bytes);
-        } else {
-            for (int row = 0; row < h; row++)
-                memcpy(target + row * w * 4, pixels + row * pitch, w * 4);
-        }
-        hm_used += bytes;
     }
     pixman_region32_fini(&region);
 }

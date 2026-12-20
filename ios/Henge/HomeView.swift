@@ -1,9 +1,8 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Choosing a guest doesn't touch either disk or consume a paused Mac.
+/// Choosing a guest leaves the disks and any saved Mac session alone.
 struct HomeView: View {
-    private enum System { case macOS, arch }
     @ObservedObject private var machines = Machines.shared
     @ObservedObject private var jit = JITCoordinator.shared
     @ObservedObject private var installer = Installer.shared
@@ -12,7 +11,7 @@ struct HomeView: View {
     @State private var picking = false
     @State private var jitReady = JITBootstrap.ready
     @State private var chosen: UUID?
-    @State private var system = System.macOS
+    @State private var linux: LinuxGuest?
 
     /// The Mac on show: the one picked, or the one used last.
     private var mac: VirtualMac? {
@@ -24,18 +23,21 @@ struct HomeView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 14) {
-                    if ArchLinux.installer != nil {
-                        Picker("Operating system", selection: $system) {
-                            Text("macOS").tag(System.macOS)
-                            Text("Arch Linux").tag(System.arch)
+                    if !ArchInstaller.bundled.isEmpty {
+                        Picker("Operating system", selection: $linux) {
+                            Text("macOS").tag(LinuxGuest?.none)
+                            ForEach(ArchInstaller.bundled, id: \.guest) { item in
+                                Text(item.guest.name).tag(Optional(item.guest))
+                            }
                         }
                         .pickerStyle(.segmented)
                     }
                     notices
-                    if system == .arch, let archInstaller = ArchLinux.installer {
-                        ArchCard(installer: archInstaller, jitReady: jitReady,
+                    if let selected = ArchInstaller.bundled.first(where: { $0.guest == linux }) {
+                        ArchCard(installer: selected, jitReady: jitReady,
                                  jitNote: JITBootstrap.lastFailure ?? jit.automaticDescription,
-                                 start: { running = .arch($0) }, turnOnJIT: { jit.enable() })
+                                 start: { running = .linux(selected, $0) }, turnOnJIT: { jit.enable() })
+                            .id(selected.guest)
                             .id(running == nil)
                             .disabled(machines.exporting != nil || installer.busy)
                     } else if let mac {

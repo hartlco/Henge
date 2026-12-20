@@ -5,15 +5,18 @@ import UIKit
 /// to the desktop here. A locked one uses GameController in HardwareMouse.
 struct ArchTrackpad: UIViewRepresentable {
     let metal: Bool
+    let retina: Bool
     let reveal: () -> Void
     func makeUIView(context: Context) -> Surface { Surface() }
     func updateUIView(_ uiView: Surface, context: Context) {
         uiView.metal = metal
+        uiView.retina = retina
         uiView.reveal = reveal
     }
 
     final class Surface: UIView, UIPointerInteractionDelegate, UIGestureRecognizerDelegate {
         var metal = false
+        var retina = false
         var reveal: (() -> Void)?
         private var last = CGPoint.zero
         private var fraction = CGPoint.zero
@@ -130,7 +133,12 @@ struct ArchTrackpad: UIViewRepresentable {
         }
 
         private func motion(_ delta: CGPoint) {
-            let scale = min(max(ArchDisplayLayout.resolution(for: bounds.size).width / max(bounds.width, 1), 1.15), 2.4)
+            // libinput moves in logical pixels, even on a 2x output.
+            guard let screen = window?.windowScene?.screen,
+                  let layout = ArchDisplayLayout(view: bounds.size, screen: screen.bounds.size,
+                                                 native: screen.nativeBounds.size,
+                                                 retina: metal && retina, isPad: Device.isPad) else { return }
+            let scale = min(max(CGFloat(layout.width) / bounds.width, 1.15), 2.4)
             fraction.x += delta.x * scale
             fraction.y += delta.y * scale
             let dx = Int32(fraction.x), dy = Int32(fraction.y)

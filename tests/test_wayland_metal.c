@@ -22,37 +22,58 @@ static void test_modes(HvWayland *gpu, struct hm_packet *packet) {
     hv_wayland_set_resize_irq(gpu, resize_irq, &interrupt);
     uint32_t original = hm_mode(HM_WIDTH, HM_HEIGHT);
     assert(hv_wayland_read(gpu, HM_VIEWPORT, 4) == original);
-    hv_wayland_resize(gpu, 1376, 1032);
+    assert(hv_wayland_read(gpu, HM_SCALED_VIEWPORT, 4) == original);
+    hv_wayland_resize(gpu, 1376, 1032, 1);
     assert(!interrupt); /* The guest hasn't armed it yet. */
     hv_wayland_write(gpu, HM_VIEWPORT, original, 4);
     assert(interrupt); /* The requested size changed before its ack. */
     hv_wayland_write(gpu, HM_VIEWPORT, hm_mode(1376, 1032), 4);
     assert(!interrupt);
-    hv_wayland_resize(gpu, 1376, 1032);
-    hv_wayland_resize(gpu, 0, 0);
-    hv_wayland_resize(gpu, 2048, 2048);
+    hv_wayland_resize(gpu, 1376, 1032, 1);
+    hv_wayland_resize(gpu, 0, 0, 1);
+    hv_wayland_resize(gpu, 2048, 2048, 2);
+    hv_wayland_resize(gpu, 1210, 834, 0);
+    hv_wayland_resize(gpu, 1210, 834, 3);
     assert(!interrupt);
-    hv_wayland_write(gpu, HM_OUTPUT, hm_mode(2048, 2048), 4);
+    hv_wayland_write(gpu, HM_OUTPUT, hm_mode(4096, 4096), 4);
+    hv_wayland_write(gpu, HM_OUTPUT, hm_mode(4097, 320), 4);
     hv_wayland_write(gpu, HM_OUTPUT, 0, 4);
     assert(hv_wayland_read(gpu, HM_OUTPUT, 4) == original);
 
     uint32_t *frame = malloc(4 * HM_MAX_PIXELS);
     assert(frame);
-    uint32_t sizes[][2] = {{1032, 1376}, {1376, 1032}, {2048, 661}, {864, 1253}, {1920, 1080}};
+    const uint32_t sizes[][3] = {
+        {1032, 1376, 1}, {1376, 1032, 1}, {2048, 661, 1}, {864, 1253, 1}, {1920, 1080, 1},
+        {1210, 834, 1}, {1210, 834, 2}, {1376, 1032, 2}, {1032, 1376, 2}, {704, 485, 2},
+        {1408, 970, 2}, {1920, 1080, 2}, {2048, 640, 2}, {2048, 640, 1}
+    };
     for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; ++i) {
-        uint32_t w = sizes[i][0], h = sizes[i][1], mode = hm_mode(w, h);
+        uint32_t lw = sizes[i][0], lh = sizes[i][1], scale = sizes[i][2];
+        uint32_t viewport = hm_mode(lw, lh) | (scale == 2 ? HM_RETINA : 0);
+        uint32_t w = lw * scale, h = lh * scale, mode = hm_mode(w, h);
         size_t bytes = 4 * w * h;
-        hv_wayland_resize(gpu, w, h);
-        assert(interrupt && hv_wayland_read(gpu, HM_VIEWPORT, 4) == mode);
-        hv_wayland_write(gpu, HM_VIEWPORT, mode, 4);
+        hv_wayland_resize(gpu, lw, lh, scale);
+        assert(interrupt && hv_wayland_read(gpu, HM_VIEWPORT, 4) == hm_mode(lw, lh));
+        assert(hv_wayland_read(gpu, HM_SCALED_VIEWPORT, 4) == viewport);
+        assert(hm_view_width(viewport) == lw && hm_view_height(viewport) == lh && hm_scale(viewport) == scale);
+        hv_wayland_write(gpu, HM_SCALED_VIEWPORT, viewport ^ HM_RETINA, 4);
+        assert(interrupt); /* A scale-only change must survive a stale ack. */
+        hv_wayland_write(gpu, HM_SCALED_VIEWPORT, viewport, 4);
         assert(!interrupt);
         hv_wayland_write(gpu, HM_OUTPUT, mode, 4);
         assert(hv_wayland_read(gpu, HM_OUTPUT, 4) == mode);
         assert(hv_wayland_snapshot(gpu, (uint8_t *)frame, bytes, NULL, NULL));
         packet->count = 1;
-        packet->draws[0] = (struct hm_draw){0, 0, w, h, sizeof(*packet), HM_OPAQUE, 0, 255};
-        memset(packet->pixels, 0x31, bytes);
-        hv_wayland_write(gpu, 0, HM_PRESENT | (sizeof(*packet) + bytes), 4);
+        uint32_t limit = hm_packet_rows(w);
+        assert(limit && sizeof(*packet) + 4 * w * limit <= HM_CAPACITY);
+        for (uint32_t y = 0; y < h; y += limit) {
+            uint32_t rows = h - y < limit ? h - y : limit;
+            packet->draws[0] = (struct hm_draw){0, y, w, rows, sizeof(*packet), HM_OPAQUE, 0, 255};
+            for (uint32_t row = 0; row < rows; ++row)
+                memset(packet->pixels + 4 * w * row, 1 + (y + row) % 251, 4 * w);
+            uint32_t present = y + rows == h ? HM_PRESENT : 0;
+            hv_wayland_write(gpu, 0, present | (sizeof(*packet) + 4 * w * rows), 4);
+        }
         packet->draws[0] = (struct hm_draw){w-1, h-1, 1, 1, 0, HM_SOLID, 0xff00aaff, 255};
         hv_wayland_write(gpu, 0, HM_PRESENT | sizeof(*packet), 4);
         packet->count = 2;
@@ -64,14 +85,32 @@ static void test_modes(HvWayland *gpu, struct hm_packet *packet) {
         assert(hv_wayland_snapshot(gpu, (uint8_t *)frame, bytes - 1, NULL, NULL));
         assert(!hv_wayland_snapshot(gpu, (uint8_t *)frame, bytes, &width, &height));
         assert(width == w && height == h);
-        check(frame[0], 0xff313131);
-        check(frame[w*h - 2], 0xff313131);
+        for (uint32_t y = 0; y < h; ++y) {
+            uint32_t color = 0xff000000 | 0x010101 * (1 + y % 251);
+            check(frame[w * y], color);
+            check(frame[w * (y + 1) - 2], color);
+        }
         check(frame[w*h - 1], 0xff00aaff);
-        assert(hv_wayland_read(gpu, 4, 4) == 1 && !memcmp(frame, packet->pixels, bytes));
+        assert(hv_wayland_read(gpu, 4, 4) == (h <= limit));
+        if (h <= limit) assert(!memcmp(frame, packet->pixels, bytes));
+        for (uint32_t y = 0; y < h; y += limit) {
+            hv_wayland_write(gpu, HM_CAPTURE_ROW, y, 4);
+            uint32_t rows = hv_wayland_read(gpu, HM_CAPTURE_ROW, 4);
+            assert(rows == (h - y < limit ? h - y : limit));
+            assert(!memcmp(frame + w * y, packet->pixels, 4 * w * rows));
+        }
+        hv_wayland_write(gpu, HM_CAPTURE_ROW, h, 4);
+        assert(!hv_wayland_read(gpu, HM_CAPTURE_ROW, 4));
+        hv_wayland_write(gpu, HM_CAPTURE_ROW, UINT32_MAX, 4);
+        assert(!hv_wayland_read(gpu, HM_CAPTURE_ROW, 4));
     }
     free(frame);
+    hv_wayland_resize(gpu, 2048, 640, 2);
+    assert(interrupt);
+    hv_wayland_write(gpu, HM_VIEWPORT, hm_mode(2048, 640), 4);
+    assert(!interrupt); /* A pre-HiDPI guest may acknowledge just the logical dimensions. */
     hv_wayland_write(gpu, HM_VIEWPORT, 0, 4);
-    hv_wayland_resize(gpu, HM_WIDTH, HM_HEIGHT);
+    hv_wayland_resize(gpu, HM_WIDTH, HM_HEIGHT, 1);
     assert(!interrupt);
     hv_wayland_set_resize_irq(gpu, NULL, NULL);
 }

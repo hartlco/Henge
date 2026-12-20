@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-/// The signed app pins one ZIP. Browsing Machines never creates a directory
+/// The signed app pins one ZIP per guest. Browsing Machines never creates a directory
 /// or contacts the server. Installation and ordinary boots are separate.
 struct ArchInstaller: Sendable {
     enum Source: Sendable {
@@ -26,20 +26,29 @@ struct ArchInstaller: Sendable {
         let url: URL?
     }
 
+    let guest: LinuxGuest
     let directory: URL
     let manifest: Manifest
     static let diskBytes: UInt64 = 8 << 30
 
-    init(directory: URL, index: URL) throws {
-        self.directory = directory
+    static func available(in bundle: URL, support: URL) -> [Self] {
+        LinuxGuest.allCases.compactMap { guest in
+            let index = bundle.appendingPathComponent(guest.folder).appendingPathComponent("installer.json")
+            return try? Self(guest: guest, support: support, index: index)
+        }
+    }
+
+    init(guest: LinuxGuest, support: URL, index: URL) throws {
+        self.guest = guest
+        directory = support.appendingPathComponent(guest.folder, isDirectory: true)
         manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: index))
         guard (1...(5 << 30)).contains(manifest.bytes), manifest.sha256.utf8.count == 64,
               manifest.sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
-            throw Failure("Invalid Arch installer information.")
+            throw Failure("Invalid \(guest.name) installer information.")
         }
         if let url = manifest.url {
             guard url.scheme == "https", url.host != nil, url.user == nil, url.password == nil else {
-                throw Failure("Invalid Arch download address.")
+                throw Failure("Invalid \(guest.name) download address.")
             }
         }
     }
@@ -65,7 +74,7 @@ struct ArchInstaller: Sendable {
     }
 
     private var workspace: URL {
-        directory.deletingLastPathComponent().appendingPathComponent("ArchLinux-Installer", isDirectory: true)
+        directory.deletingLastPathComponent().appendingPathComponent(guest.folder + "-Installer", isDirectory: true)
     }
     private var part: URL { workspace.appendingPathComponent(manifest.sha256 + ".part") }
 
@@ -78,7 +87,7 @@ struct ArchInstaller: Sendable {
     func validateDisk() throws {
         let info = try disk.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
         guard info.isRegularFile == true, info.isSymbolicLink != true, info.fileSize == Int(Self.diskBytes) else {
-            throw Failure("The existing Arch disk has an unexpected size or type. Henge has kept it unchanged.")
+            throw Failure("The existing \(guest.name) disk has an unexpected size or type. Henge has kept it unchanged.")
         }
     }
 
@@ -89,7 +98,7 @@ struct ArchInstaller: Sendable {
                         progress: @escaping @Sendable (Progress) -> Void) throws {
         let info = try input.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
         guard info.isRegularFile == true, info.fileSize == Int(manifest.bytes) else {
-            throw Failure("The ZIP has the wrong size. Select the complete Arch installer for this version of Henge.")
+            throw Failure("The ZIP has the wrong size. Select the complete \(guest.name) installer for this version of Henge.")
         }
         let source = try FileHandle(forReadingFrom: input)
         defer { try? source.close() }
@@ -115,7 +124,7 @@ struct ArchInstaller: Sendable {
         try target?.synchronize()
         let digest = sha.finalize().map { String(format: "%02x", $0) }.joined()
         guard bytes == manifest.bytes, digest == manifest.sha256 else {
-            throw Failure("This ZIP doesn’t match the Arch installer for this build. Download it again or choose the matching ZIP in Files.")
+            throw Failure("This ZIP doesn’t match the \(guest.name) installer for this build. Download it again or choose the matching ZIP in Files.")
         }
     }
 
@@ -133,7 +142,7 @@ struct ArchInstaller: Sendable {
     }
 
     private func download(progress: @escaping @Sendable (Progress) -> Void) async throws {
-        guard let url = manifest.url else { throw Failure("Choose an Arch installer ZIP in Files.") }
+        guard let url = manifest.url else { throw Failure("Choose the \(guest.name) installer ZIP in Files.") }
         if received > manifest.bytes { try discardDownload() }
         if received < manifest.bytes {
             progress(.downloading(received, manifest.bytes))
@@ -158,7 +167,7 @@ struct ArchInstaller: Sendable {
 
     /// One setup owns the Machines overlay until all file operations finish.
     /// The new disk and boot files become visible together. A Mac, its saved
-    /// memory and a previously installed Arch disk are never replaced.
+    /// memory and a previously installed Linux disk are never replaced.
     func install(from source: Source, progress: @escaping @Sendable (Progress) -> Void) async throws {
         let fm = FileManager.default
         try Task.checkCancellation()
@@ -167,7 +176,7 @@ struct ArchInstaller: Sendable {
             try validateDisk()
             if installed { return }
         } else if fm.fileExists(atPath: directory.path) {
-            throw Failure("The existing Arch folder contains no usable disk. Henge kept the folder unchanged.")
+            throw Failure("The existing \(guest.name) folder contains no usable disk. Henge kept the folder unchanged.")
         }
         try fm.createDirectory(at: workspace, withIntermediateDirectories: true)
         var folder = workspace
@@ -180,9 +189,20 @@ struct ArchInstaller: Sendable {
             try fm.removeItem(at: url)
         }
         let free = try workspace.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-        let needed: Int64 = repair ? 1 << 30 : 6 << 30
-        if let bytes = free.volumeAvailableCapacityForImportantUsage, bytes < needed {
-            throw Failure(repair ? "Free up 1 GB to restore the Arch startup files." : "Free up 6 GB for Arch Linux, including space for guest memory.")
+        // Repair still needs the ZIP, but only extracts the small boot files.
+        let neededGiB = repair ? (manifest.bytes >> 30) + 1 : guest.setupGiB
+        let retained: Int64
+        if case .download = source {
+            let partial = received
+            retained = partial <= manifest.bytes ? partial : 0
+        } else {
+            retained = 0
+        }
+        let required = (neededGiB << 30) - retained
+        if let bytes = free.volumeAvailableCapacityForImportantUsage, bytes < required {
+            let purpose = repair ? "to restore the \(guest.name) startup files" : "for \(guest.name), including guest memory"
+            let amount = ByteCountFormatter.string(fromByteCount: required, countStyle: .file)
+            throw Failure("Allow \(amount) of free storage \(purpose).")
         }
         var stage = workspace.appendingPathComponent("Machine", isDirectory: true)
         try fm.createDirectory(at: stage, withIntermediateDirectories: false)
@@ -224,7 +244,7 @@ struct ArchInstaller: Sendable {
                 return 0
             }
             try Task.checkCancellation()
-            guard result == 0 else { throw Failure("Henge couldn’t prepare the Arch disk. Check free space and try again.") }
+            guard result == 0 else { throw Failure("Henge couldn’t prepare the \(guest.name) disk. Check free space and try again.") }
             try fm.removeItem(at: seed)
             try fm.moveItem(at: stage, to: directory)
         }

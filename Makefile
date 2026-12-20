@@ -8,7 +8,7 @@ CORE = $(B)/classify.o $(B)/operands.o $(B)/translate.o $(B)/dispatch.o $(B)/mmu
 HOST = $(B)/jit_region.o $(B)/enter.o $(B)/disk.o $(B)/csr.o $(B)/legacy_vmm.o $(B)/legacy_vmm_policy.o
 DEV = $(B)/pvg_lite.o $(B)/pvg_metal.o $(B)/wayland_metal.o $(B)/arch_video.o $(B)/pvg_hash.o $(B)/platform.o $(B)/serial.o $(B)/gicv3.o $(B)/timer.o $(B)/pl011.o $(B)/pl031.o $(B)/cfg.o $(B)/bdif.o $(B)/pcie.o \
       $(B)/virtio.o $(B)/virtio_blk.o $(B)/virtio_net.o $(B)/virtio_input.o $(B)/virtio_snd.o $(B)/virtio_usb.o $(B)/virtio_balloon.o $(B)/virtio_vt.o $(B)/vt_bench.o $(B)/vt_api.o $(B)/vt_host.o $(B)/vt_encoder.o $(B)/vt_direct.o $(B)/virtio_fs.o $(B)/virtio_power.o $(B)/xhci.o $(B)/vmapple.o $(B)/aes.o $(B)/pl061.o $(B)/metallib.o
-DEV += $(B)/arch_link.o
+DEV += $(B)/arch_link.o $(B)/arch_fdt.o
 ENGINE = $(CORE) $(HOST)
 VIDEO_LIBS = -framework VideoToolbox -framework CoreVideo -framework CoreMedia
 METAL_LIBS = $(VIDEO_LIBS) -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework ImageIO -framework Vision -framework UniformTypeIdentifiers
@@ -38,7 +38,8 @@ TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_csr $(B)/test_shutdown $(B)/test_net_wait $(B)/test_share $(B)/test_preview \
         $(B)/test_vt_encoder $(B)/test_vt_host $(B)/test_pvg_hash $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm \
         $(B)/test_guest_sleep $(B)/test_guest_assertions $(B)/test_saved_session $(B)/test_app_switch $(B)/test_session_start \
-        $(B)/test_hvsparse $(B)/test_machine_files $(B)/test_photo_export $(B)/test_session_memory
+        $(B)/test_hvsparse $(B)/test_machine_files $(B)/test_photo_export $(B)/test_session_memory $(B)/test_arch_display \
+        $(B)/test_arch_resources
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -444,7 +445,7 @@ $(B)/mac-restore/libhengerestore.a: tools/build_ios_restore.sh host/libusb_shim.
 	nice -n 10 tools/build_ios_restore.sh mac
 
 # Test the iOS setup code with the same libzip and XZ decoder as the app.
-$(B)/test_arch_installer: ios/Henge/ArchInstaller.swift ios/Henge/RangedDownload.swift tests/test_arch_installer.swift \
+$(B)/test_arch_installer: ios/Henge/LinuxGuest.swift ios/Henge/ArchInstaller.swift ios/Henge/RangedDownload.swift tests/test_arch_installer.swift \
                          host/hvsparse.c host/hvsparse.h host/arch_archive.h $(B)/mac-restore/libhengerestore.a
 	$(CC) $(CFLAGS) -c host/hvsparse.c -o $(B)/arch_sparse_test.o
 	printf '#include "hvsparse.h"\n#include "arch_archive.h"\n' >$(B)/arch_installer_bridge.h
@@ -482,6 +483,22 @@ $(B)/test_scroll_fingers: ios/Henge/ScrollFingers.swift ios/Henge/ScrollWheel.sw
 test-scroll: $(B)/test_scroll_fingers
 	$(B)/test_scroll_fingers
 .PHONY: test-scroll
+
+$(B)/test_arch_display: ios/Henge/ArchDisplayLayout.swift tests/test_arch_display.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
+
+test-arch-display: $(B)/test_arch_display $(B)/test_wayland_metal
+	$(B)/test_arch_display
+	$(B)/test_wayland_metal
+.PHONY: test-arch-display
+
+$(B)/test_arch_resources: ios/Henge/LinuxGuest.swift ios/Henge/ArchResources.swift tests/test_arch_resources.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
+
+test-arch-resources: $(B)/test_arch_resources $(B)/test_vm_lifecycle
+	$(B)/test_arch_resources
+	$(B)/test_vm_lifecycle
+.PHONY: test-arch-resources
 
 $(B)/test_arch_pointer: ios/Henge/ArchPointer.swift ios/Henge/PhysicalMouseMotion.swift tests/test_arch_pointer.swift | $(B)
 	xcrun --sdk macosx swiftc $^ -o $@

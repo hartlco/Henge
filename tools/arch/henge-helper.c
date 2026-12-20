@@ -1,4 +1,4 @@
-/* A Wayland panel for the Arch guest. Guest counters come from /proc.
+/* A Wayland panel for the Arch and Omarchy guests. Guest counters come from /proc.
    The optional helper device supplies host status and clipboard requests. */
 #define _GNU_SOURCE
 #include <gtk/gtk.h>
@@ -54,6 +54,14 @@ static void gpu_reclaim(void) {
 }
 
 static GtkWidget *menu, *cpu_button, *clock_label, *cpu, *ram, *disk, *uptime, *network, *shared, *terminal, *capture;
+static GtkWidget *display, *graphics, *info, *terminal_button, *files_button, *editor_button, *browser_button;
+static gboolean short_clock;
+static gboolean omarchy;
+
+static const char *guest_name(void) {
+    return omarchy ? "Omarchy" : "Arch Linux";
+}
+
 static const char css[] =
     "* { font-family: 'DejaVu Sans', sans-serif; font-size: 14px; }"
     "#bar { background: #101927; color: #ebf2ff; }"
@@ -67,7 +75,9 @@ static const char css[] =
     "#helper menuitem { color: #fff; padding: 7px 14px; border-radius: 5px; }"
     "#helper menuitem:hover { background: #2265bf; }"
     "#helper menuitem:disabled label { color: #b7c8e0; }"
-    "#helper separator { margin: 5px 8px; }";
+    "#helper separator { margin: 5px 8px; }"
+    "#helper.compact menuitem { padding: 4px 8px; }"
+    "#helper.compact separator { margin: 3px 8px; }";
 
 static void error_message(const char *text) {
     GtkWidget *dialog = gtk_message_dialog_new(NULL, GTK_DIALOG_MODAL, GTK_MESSAGE_WARNING,
@@ -112,7 +122,8 @@ static gboolean save_capture(gpointer unused) {
     (void)unused;
     if (!share_mounted()) return G_SOURCE_REMOVE;
     GDateTime *now = g_date_time_new_now_local();
-    char *path = g_date_time_format(now, "/home/arch/Shared/Arch-%Y-%m-%d-%H%M%S-%f.png");
+    char *path = g_date_time_format(now, omarchy ? "/home/arch/Shared/Omarchy-%Y-%m-%d-%H%M%S-%f.png"
+                                                 : "/home/arch/Shared/Arch-%Y-%m-%d-%H%M%S-%f.png");
     g_date_time_unref(now);
     GError *error = NULL;
     GSubprocess *child = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, &error, "/usr/bin/grim", path, NULL);
@@ -133,18 +144,50 @@ static void screenshot(GtkWidget *widget, gpointer unused) {
     g_timeout_add(250, save_capture, NULL); /* let the menu close first */
 }
 
+static void power_off_done(GObject *source, GAsyncResult *result, gpointer widget) {
+    GSubprocess *child = G_SUBPROCESS(source);
+    GError *error = NULL;
+    char *message = NULL;
+    if (!g_subprocess_communicate_utf8_finish(child, result, NULL, &message, &error) ||
+        !g_subprocess_get_successful(child)) {
+        gtk_widget_set_sensitive(widget, TRUE);
+        const char *reason = error ? error->message : (message ? g_strstrip(message) : "");
+        char *text = g_strdup_printf("%s couldn’t shut down.\n\n%s", guest_name(),
+            *reason ? reason : "Try Power in Henge’s floating controls.");
+        error_message(text);
+        g_free(text);
+    }
+    g_clear_error(&error);
+    g_free(message);
+    g_object_unref(widget);
+}
+
 static void power_off(GtkWidget *widget, gpointer data) {
-    (void)widget;
     (void)data;
     GtkWidget *dialog = gtk_message_dialog_new(NULL, GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION,
-                                               GTK_BUTTONS_NONE, "Shut down Arch Linux?");
+                                               GTK_BUTTONS_NONE, "Shut down %s?", guest_name());
     gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),
                                              "Save your work first. This will return you to Henge.");
     gtk_dialog_add_buttons(GTK_DIALOG(dialog), "Cancel", GTK_RESPONSE_CANCEL, "Shut Down", GTK_RESPONSE_ACCEPT, NULL);
     gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_CANCEL);
     int response = gtk_dialog_run(GTK_DIALOG(dialog));
     gtk_widget_destroy(dialog);
-    if (response == GTK_RESPONSE_ACCEPT) launch(NULL, "/usr/bin/systemctl poweroff");
+    if (response != GTK_RESPONSE_ACCEPT) return;
+
+    /* The published images allow the arch user to run sudo, but have no
+       desktop authorization agent for logind. Request an orderly poweroff
+       without prompting for a password from the panel. */
+    GError *error = NULL;
+    GSubprocess *child = g_subprocess_new(G_SUBPROCESS_FLAGS_STDERR_PIPE, &error,
+        "/usr/bin/sudo", "-n", "/usr/bin/systemctl", "--no-ask-password", "poweroff", NULL);
+    if (!child) {
+        error_message(error->message);
+        g_error_free(error);
+        return;
+    }
+    gtk_widget_set_sensitive(widget, FALSE);
+    g_subprocess_communicate_utf8_async(child, NULL, NULL, power_off_done, g_object_ref(widget));
+    g_object_unref(child);
 }
 
 static GtkWidget *item(const char *text, const char *command) {
@@ -182,6 +225,14 @@ static void toggle_controls(GtkWidget *widget, gpointer unused) {
 
 static void update_menu(void) {
     host_status();
+    GdkMonitor *monitor = gdk_display_get_monitor(gdk_display_get_default(), 0);
+    if (monitor) {
+        GdkRectangle area;
+        gdk_monitor_get_geometry(monitor, &area);
+        int scale = gdk_monitor_get_scale_factor(monitor);
+        label(display, "%s    %d × %d  ·  %d×", getenv("HENGE_METAL") ? "Metal" : "Software",
+              area.width * scale, area.height * scale, scale);
+    }
     uint32_t state = link_registers ? link_registers[HH_CONTROLS] : 0;
     gtk_widget_set_visible(controls, state == HH_SHOWN || state == HH_HIDDEN);
     label(controls, state == HH_SHOWN ? "Hide Henge Controls" : "Show Henge Controls");
@@ -221,6 +272,59 @@ static void update_menu(void) {
     label(shared, "%s", mounted ? "Open Shared Folder" : "Shared Folder Unavailable");
 }
 
+static void update_clock(void) {
+    time_t now = time(NULL);
+    char text[64];
+    strftime(text, sizeof text, short_clock ? "%H:%M" : "%a %d %b    %H:%M %Z", localtime(&now));
+    if (strcmp(gtk_label_get_text(GTK_LABEL(clock_label)), text)) gtk_label_set_text(GTK_LABEL(clock_label), text);
+}
+
+/* Keep every action, including Shut Down, above the on-screen keyboard.
+   Move the existing live readings together so they keep updating. */
+static void fit_menu(gboolean compact) {
+    if (gtk_widget_get_visible(info) == compact) return;
+    if (gtk_widget_get_mapped(menu)) gtk_menu_popdown(GTK_MENU(menu));
+    GtkWidget *details = gtk_menu_item_get_submenu(GTK_MENU_ITEM(info));
+    GtkWidget *target = compact ? details : menu;
+    GtkStyleContext *style = gtk_widget_get_style_context(menu);
+    if (compact) gtk_style_context_add_class(style, "compact");
+    else gtk_style_context_remove_class(style, "compact");
+
+    GList *items = gtk_container_get_children(GTK_CONTAINER(menu));
+    int position = compact ? 0 : g_list_index(items, info) + 1;
+    g_list_free(items);
+    GtkWidget *readings[] = { cpu, ram, display, graphics, disk, network, uptime,
+                              host_divider, host_cpu, battery, temperature };
+    for (size_t i = 0; i < G_N_ELEMENTS(readings); i++) {
+        GtkWidget *w = readings[i];
+        if (!w) continue;
+        g_object_ref(w);
+        gtk_container_remove(GTK_CONTAINER(gtk_widget_get_parent(w)), w);
+        gtk_menu_shell_insert(GTK_MENU_SHELL(target), w, position++);
+        g_object_unref(w);
+    }
+    gtk_widget_set_visible(info, compact);
+}
+
+/* A layer surface can request more than the compositor offers. Use the
+   monitor's logical width so Retina and standard mode have the same layout.
+   The guest's app menu remains available in a narrow window. */
+static void fit_panel(GdkMonitor *monitor, GParamSpec *property, gpointer unused) {
+    (void)property;
+    (void)unused;
+    GdkRectangle area;
+    gdk_monitor_get_geometry(monitor, &area);
+    fit_menu(area.height < 670);
+    short_clock = area.width < 840;
+    gtk_widget_set_visible(editor_button, area.width >= 700);
+    gtk_widget_set_visible(files_button, area.width >= 630);
+    gtk_widget_set_visible(browser_button, area.width >= 560);
+    gtk_widget_set_visible(terminal_button, area.width >= 470);
+    gtk_widget_set_visible(clock_label, area.width >= 390);
+    gtk_widget_set_visible(cpu_button, area.width >= 340);
+    update_clock();
+}
+
 static gboolean update(gpointer unused) {
     (void)unused;
     gpu_reclaim();
@@ -238,17 +342,16 @@ static gboolean update(gpointer unused) {
                 snprintf(text, sizeof text, "CPU  %.0f%%", MAX(used, 0.0));
                 if (strcmp(gtk_button_get_label(GTK_BUTTON(cpu_button)), text))
                     gtk_button_set_label(GTK_BUTTON(cpu_button), text);
-                label(cpu, "Arch CPU    %.0f%%  ·  %d cores", MAX(used, 0.0), get_nprocs());
+                int cores = get_nprocs();
+                label(cpu, "%s CPU    %.0f%%  ·  %d %s", omarchy ? "Omarchy" : "Arch",
+                      MAX(used, 0.0), cores, cores == 1 ? "core" : "cores");
             }
             previous = total;
             previous_idle = rest;
         }
         fclose(f);
     }
-    time_t now = time(NULL);
-    char text[64];
-    strftime(text, sizeof text, "%a %d %b    %H:%M %Z", localtime(&now));
-    if (strcmp(gtk_label_get_text(GTK_LABEL(clock_label)), text)) gtk_label_set_text(GTK_LABEL(clock_label), text);
+    update_clock();
     if (gtk_widget_get_mapped(menu)) update_menu();
     return G_SOURCE_CONTINUE;
 }
@@ -278,6 +381,10 @@ int main(int argc, char **argv) {
     }
     gtk_init(&argc, &argv);
     if (!gtk_layer_is_supported()) return 1;
+    /* Henge's Omarchy session also exports OMARCHY_PATH on its recovery
+       desktop. Only Hyprland runs the shell that handles omarchy-menu. */
+    omarchy = !g_strcmp0(g_getenv("OMARCHY_PATH"), "/usr/share/omarchy");
+    gboolean hyprland = omarchy && !g_strcmp0(g_getenv("XDG_CURRENT_DESKTOP"), "Hyprland");
     GtkCssProvider *style = gtk_css_provider_new();
     gtk_css_provider_load_from_data(style, css, -1, NULL);
     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(), GTK_STYLE_PROVIDER(style),
@@ -297,11 +404,14 @@ int main(int argc, char **argv) {
     gtk_container_add(GTK_CONTAINER(bar), row);
     gtk_widget_set_name(button(row, "Henge  ▾", NULL), "brand");
     gtk_box_pack_start(GTK_BOX(row), gtk_separator_new(GTK_ORIENTATION_VERTICAL), FALSE, FALSE, 4);
-    button(row, "Applications", "/usr/bin/fuzzel");
-    button(row, "Terminal", "/usr/bin/foot");
-    button(row, "Files", "/usr/bin/thunar /home/arch");
-    button(row, "Editor", "/usr/bin/mousepad");
-    button(row, "Firefox", "/usr/bin/firefox");
+    if (hyprland && !access("/usr/bin/omarchy-menu", X_OK))
+        button(row, "Omarchy", "/usr/bin/omarchy-menu");
+    else
+        button(row, "Applications", "/usr/bin/fuzzel");
+    terminal_button = button(row, "Terminal", "/usr/bin/foot");
+    files_button = button(row, "Files", "/usr/bin/thunar /home/arch");
+    editor_button = button(row, "Editor", "/usr/bin/mousepad");
+    browser_button = button(row, "Firefox", "/usr/bin/firefox");
     gtk_box_pack_start(GTK_BOX(row), gtk_label_new(NULL), TRUE, TRUE, 0);
     cpu_button = button(row, "CPU  …", NULL);
     gtk_widget_set_name(cpu_button, "usage");
@@ -310,7 +420,8 @@ int main(int argc, char **argv) {
     menu = gtk_menu_new();
     gtk_widget_set_name(menu, "helper");
     gtk_menu_attach_to_widget(GTK_MENU(menu), bar, NULL);
-    item("Arch Linux ARM  ·  Wayland", NULL);
+    if (omarchy) item(hyprland ? "Omarchy  ·  Hyprland" : "Omarchy  ·  Recovery", NULL);
+    else item("Arch Linux ARM  ·  Wayland", NULL);
     separator();
     shared = item("Open Shared Folder", "/usr/bin/thunar /home/arch/Shared");
     terminal = item("Terminal in Shared", "/usr/bin/foot --working-directory=/home/arch/Shared");
@@ -325,10 +436,16 @@ int main(int argc, char **argv) {
     gtk_widget_set_sensitive(controls, TRUE);
     g_signal_connect(controls, "activate", G_CALLBACK(toggle_controls), NULL);
     separator();
+    info = item("System Information", NULL);
+    GtkWidget *details = gtk_menu_new();
+    gtk_widget_set_name(details, "helper");
+    gtk_style_context_add_class(gtk_widget_get_style_context(details), "compact");
+    gtk_menu_item_set_submenu(GTK_MENU_ITEM(info), details);
+    gtk_widget_set_sensitive(info, TRUE);
     cpu = item("CPU    Measuring…", NULL);
     ram = item("Memory", NULL);
-    item(getenv("HENGE_METAL") ? "Display    Metal" : "Display    Software", NULL);
-    if (gpu) item(getenv("HENGE_OPENGL") ? "Graphics    Vulkan + OpenGL" : "Graphics    Vulkan", NULL);
+    display = item(getenv("HENGE_METAL") ? "Display    Metal" : "Display    Software", NULL);
+    if (gpu) graphics = item(getenv("HENGE_OPENGL") ? "Graphics    Vulkan + OpenGL" : "Graphics    Vulkan", NULL);
     disk = item("Disk", NULL);
     network = item("Network", NULL);
     uptime = item("Uptime", NULL);
@@ -338,14 +455,20 @@ int main(int argc, char **argv) {
     battery = item("Battery", NULL);
     temperature = item("Thermal state", NULL);
     separator();
-    GtkWidget *power = item("Shut Down Arch Linux…", NULL);
+    GtkWidget *power = item(omarchy ? "Shut Down Omarchy…" : "Shut Down Arch Linux…", NULL);
     gtk_widget_set_sensitive(power, TRUE);
     g_signal_connect(power, "activate", G_CALLBACK(power_off), NULL);
     gtk_widget_show_all(menu);
+    gtk_widget_hide(info);
     link_start();
     update(NULL);
     g_timeout_add_seconds(2, update, NULL);
     gtk_widget_show_all(bar);
+    GdkMonitor *monitor = gdk_display_get_monitor(gdk_display_get_default(), 0);
+    if (monitor) {
+        g_signal_connect(monitor, "notify::geometry", G_CALLBACK(fit_panel), NULL);
+        fit_panel(monitor, NULL, NULL);
+    }
     if (link_registers && link_registers[HH_CONTROLS]) link_registers[HH_CONTROLS] = HH_PANEL_READY;
     gtk_main();
     return 0;

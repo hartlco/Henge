@@ -48,9 +48,20 @@
 #define VMAPPLE_PCIE_MMIO  0x50000000ull
 #define VMAPPLE_MEM        0x70000000ull
 
-/* Fixed board described in tools/arch/henge.dts. */
+/* The released Arch kernels support four CPUs. Keep the original 2 GiB
+   bank (including the display and helper pages) at its published address.
+   Extra RAM starts above the Vulkan device, even when it is disabled. */
 #define HV_LINUX_RAM_MB 2048
 #define HV_LINUX_CPUS 2
+#define HV_LINUX_LOW_SIZE ((uint64_t)HV_LINUX_RAM_MB << 20)
+#define HV_LINUX_MAX_RAM_MB 16384
+#define HV_LINUX_MAX_CPUS 4
+#define HV_LINUX_HIGH_MEM UINT64_C(0x120000000)
+static inline int hv_linux_resources_valid(uint64_t ram_mb, int cpus) {
+    return ram_mb >= HV_LINUX_RAM_MB && ram_mb <= HV_LINUX_MAX_RAM_MB && !(ram_mb % 1024) &&
+           cpus >= 1 && cpus <= HV_LINUX_MAX_CPUS;
+}
+
 #define HV_LINUX_FB_OFFSET 0x7f800000ull
 #define HV_LINUX_UPLOAD_OFFSET 0x7f000000ull
 #define HV_LINUX_VIDEO_OFFSET 0x7e000000ull
@@ -117,7 +128,10 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpus, uint64_t ram_size
                       const HvCfgParams *cfg, const uint8_t mac[6]);
 /* Copies a boot ROM image into the firmware region. */
 int hv_vmapple_load_rom(HvVmapple *b, const char *path);
+enum { HV_LINUX_INCOMPATIBLE_TREE = -2 };
 int hv_vmapple_boot_linux(HvVmapple *b, const char *image, const char *dtb, const char *initrd);
+/* Adjust only the in-memory copy, before entering the Linux kernel. */
+int hv_arch_configure_fdt(uint8_t *blob, size_t length, size_t capacity, uint64_t ram_size, int cpus);
 /* CPU reset: EL1, MMU off, interrupts masked, at the start of the ROM. */
 void hv_vmapple_reset_cpu(HvVmapple *b);
 /* No CPU or host device callback may be using the board. */

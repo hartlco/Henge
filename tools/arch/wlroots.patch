@@ -34,11 +34,9 @@
 +	hm_detach(output);
  	wlr_output_finish(wlr_output);
  
-@@ -131,4 +134,5 @@
- 
- 	struct wlr_output_state state;
-+	hm_attach(output, &width, &height);
+@@ -133,2 +136,3 @@
  	wlr_output_state_init(&state);
++	hm_attach(output, &state, &width, &height);
  	wlr_output_state_set_custom_mode(&state, width, height, 0);
 --- a/include/backend/headless.h
 +++ b/include/backend/headless.h

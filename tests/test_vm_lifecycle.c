@@ -153,7 +153,7 @@ static void check_arch_link(void) {
     hv_arch_link_write(d, HH_READY * 4, 0, 4);
     check("a panel disconnect restores controls", henge_vm_arch_controls(1) == HH_SHOWN);
     hv_arch_link_write(d, HH_READY * 4, HH_MAGIC, 4);
-    henge_vm_arch_resize(1032, 1376); /* also safe if Metal is unavailable */
+    henge_vm_arch_resize(1032, 1376, 2); /* also safe if Metal is unavailable */
     henge_vm_arch_status("Europe/Berlin", 73, 1, 2, 136);
     check("host status includes CPU, heat and battery",
           hv_arch_link_read(d, HH_STATUS * 4, 4) == (73 | HH_CHARGING | (2 << HH_THERMAL_SHIFT) | (136 << HH_CPU_SHIFT)) &&
@@ -194,6 +194,74 @@ static void check_arch_link(void) {
           henge_vm_arch_clipboard_result(cancelled, &text) < 0);
 }
 
+/* A minimal flattened tree, so changing the CPU topology and both RAM banks
+   can be tested without an Arch download or a device tree compiler. */
+static size_t arch_tree(uint8_t *blob, int cpus, uint64_t ram) {
+    uint32_t *words = (uint32_t *)blob;
+    size_t i = 14; /* header and empty reservation list */
+    memset(blob, 0, 1024);
+#define CELL(x) (words[i++] = __builtin_bswap32((uint32_t)(x)))
+#define NODE(s) do { CELL(1); strcpy((char *)&words[i], (s)); i += (strlen(s) + 4) / 4; } while (0)
+    NODE("");
+    CELL(3); CELL(32); CELL(4); /* rng-seed */
+    memcpy(&words[i], "Henge-rng-seed-v1", 17);
+    i += 8;
+    NODE("memory@70000000");
+    CELL(3); CELL(ram > HV_LINUX_LOW_SIZE ? 32 : 16); CELL(0); /* reg */
+    CELL(0); CELL(VMAPPLE_MEM); CELL(0); CELL(HV_LINUX_HELPER_OFFSET);
+    if (ram > HV_LINUX_LOW_SIZE) {
+        uint64_t extra = ram - HV_LINUX_LOW_SIZE;
+        CELL(1); CELL(0x20000000); CELL(extra >> 32); CELL(extra);
+    }
+    CELL(2);
+    NODE("cpus");
+    for (int n = 0; n < cpus; n++) {
+        char name[16];
+        snprintf(name, sizeof name, "cpu@%d", n);
+        NODE(name);
+        CELL(3); CELL(4); CELL(0); CELL(n);
+        CELL(2);
+    }
+    CELL(2);
+    NODE("interrupt-controller@10000000");
+    CELL(3); CELL(32); CELL(0);
+    CELL(0); CELL(0x10000000); CELL(0); CELL(0x10000);
+    CELL(0); CELL(0x10010000); CELL(0); CELL(cpus * 0x20000);
+    CELL(2); CELL(2); CELL(9);
+    static const char names[] = "reg\0rng-seed";
+    size_t strings = i * 4, length = strings + sizeof names;
+    memcpy(blob + strings, names, sizeof names);
+    i = 0;
+    CELL(0xd00dfeed); CELL(length); CELL(56); CELL(strings); CELL(40);
+    CELL(17); CELL(16); CELL(0); CELL(sizeof names); CELL(strings - 56);
+#undef NODE
+#undef CELL
+    return length;
+}
+
+static void check_arch_tree(void) {
+    _Alignas(4) uint8_t original[1024], blob[1024], expected[1024];
+    size_t n = arch_tree(original, 2, HV_LINUX_LOW_SIZE);
+    for (int cpus = 1; cpus <= 4; cpus++) {
+        for (uint64_t gb = 2; gb <= 16; gb++) {
+            size_t size = arch_tree(expected, cpus, gb << 30);
+            memcpy(blob, original, n);
+            check("tree needs sufficient capacity without partial edits",
+                  hv_arch_configure_fdt(blob, n, size - 1, gb << 30, cpus) && !memcmp(blob, original, n));
+            check("tree matches CPU, interrupt and memory layout",
+                  !hv_arch_configure_fdt(blob, n, size > n ? size : n, gb << 30, cpus) && !memcmp(blob, expected, size));
+        }
+    }
+    memcpy(blob, original, n);
+    blob[12] = 0xff;
+    check("tree rejects an out-of-range strings block", hv_arch_configure_fdt(blob, n, sizeof blob, 3ull << 30, 2));
+    memcpy(blob, original, n);
+    char *cpu = memmem(blob, n, "cpu@1", 5);
+    if (!cpu) exit(1);
+    cpu[4] = '0';
+    check("tree rejects duplicate CPUs", hv_arch_configure_fdt(blob, n, sizeof blob, 3ull << 30, 4));
+}
+
 /* The boot protocol and arbitration can be exercised with a tiny spinning
    kernel. The graphical smoke test uses the real bundled Arch disk. */
 static void check_arch(const char *dir, const char *rom, const char *disk, const char *aux) {
@@ -210,20 +278,53 @@ static void check_arch(const char *dir, const char *rom, const char *disk, const
     write_file(linux_disk, NULL, 8ull << 30);
     setenv("HV_ARCH_METAL", "0", 1);
     uint64_t ticket = 0, other = 0, generation = henge_vm_generation();
-    check("Arch rejects an unformatted disk", henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, 1,
+    check("Arch rejects an unformatted disk", henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, 2048, 2, 1,
           &ticket, error, sizeof error) != 0 && !ticket && henge_vm_can_start());
     int fd = open(linux_disk, O_WRONLY);
     uint16_t magic = 0xef53;
     if (fd < 0 || pwrite(fd, &magic, 2, 1024 + 56) != 2) exit(1);
     close(fd);
-    check("Arch rejects malformed device tree", henge_vm_prepare_arch(image, image, NULL, linux_disk, NULL, 1,
+    check_arch_tree();
+    const struct { uint64_t mb; int cpus; } invalid[] = {
+        {0, 2}, {1024, 2}, {2560, 2}, {17408, 2}, {UINT64_MAX, 2}, {2048, 0}, {2048, 5}
+    };
+    for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
+        check("Arch refuses unsupported resources before preparing a VM",
+              henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, invalid[i].mb, invalid[i].cpus, 0,
+                                    &ticket, error, sizeof error) && !ticket && henge_vm_can_start());
+    }
+    check("unsupported custom tree suggests restoring default settings",
+          henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, 3072, 3, 0, &ticket, error, sizeof error) &&
+          !ticket && strstr(error, "2 CPUs and 2 GB") && henge_vm_can_start());
+    _Alignas(4) uint8_t board[1024];
+    size_t length = arch_tree(board, 2, HV_LINUX_LOW_SIZE);
+    write_file(tree, board, length);
+    for (int count = 1; count <= 4; count += 3) {
+        uint64_t mb = count == 1 ? 3072 : 8192;
+        if (henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, mb, count, 0,
+                                  &ticket, error, sizeof error)) { fprintf(stderr, "%s\n", error); exit(1); }
+        HvVmapple *b = hv_vm_board();
+        HvMachine *m = hv_vm_machine();
+        check("configured CPUs start via PSCI", hv_vm_ncpus() == count && b->ncpus == count &&
+              !b->cpu[0].off && (count == 1 || b->cpu[count - 1].off));
+        uint64_t high = HV_LINUX_HIGH_MEM, size = (mb << 20) - HV_LINUX_LOW_SIZE;
+        check("additional RAM leaves low RAM and the graphics aperture intact", b->ram_size == mb << 20 &&
+              hv_phys_ptr(m, VMAPPLE_MEM, HV_LINUX_LOW_SIZE) == b->ram &&
+              !hv_phys_ptr(m, VMAPPLE_MEM + HV_LINUX_LOW_SIZE, 1) && !hv_phys_ptr(m, high - 1, 1) &&
+              hv_phys_ptr(m, high, size) == b->ram + HV_LINUX_LOW_SIZE && !hv_phys_ptr(m, high + size, 1));
+        check("cancel releases configured VM", !henge_vm_finish_start(ticket, 0, error, sizeof error) &&
+              henge_vm_can_start() && henge_vm_generation() == generation);
+    }
+    write_file(tree, blob, sizeof blob);
+    check("Arch rejects malformed device tree", henge_vm_prepare_arch(image, image, NULL, linux_disk, NULL, 2048, 2, 1,
           &ticket, error, sizeof error) != 0 && henge_vm_can_start());
-    check("Arch rejects a malformed display bundle", henge_vm_prepare_arch(image, tree, image, linux_disk, NULL, 1,
+    check("Arch rejects a malformed display bundle", henge_vm_prepare_arch(image, tree, image, linux_disk, NULL, 2048, 2, 1,
           &ticket, error, sizeof error) != 0 && henge_vm_can_start());
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (!attempt) setenv("HV_NO_ARCH_VULKAN", "1", 1);
         else unsetenv("HV_NO_ARCH_VULKAN");
-        int rc = henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, attempt, &ticket, error, sizeof error);
+        int rc = henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, 2048, 2, attempt,
+                                       &ticket, error, sizeof error);
         check("Arch prepares after a Mac", rc == 0 && ticket && henge_vm_state() == 3 && !henge_vm_can_start());
         if (rc) { fprintf(stderr, "%s\n", error); exit(1); }
         HvVmapple *b = hv_vm_board();
@@ -246,7 +347,7 @@ static void check_arch(const char *dir, const char *rom, const char *disk, const
 #endif
         check("Arch receives a fresh seed", memcmp(b->ram + (64u << 20) + 40, blob + 40, 32) != 0);
         check("no concurrent Mac", henge_vm_boot(rom, disk, aux, 1, 0, 64, 2, error, sizeof error) != 0);
-        check("no concurrent Arch", henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, 1,
+        check("no concurrent Arch", henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, 2048, 2, 1,
               &other, error, sizeof error) != 0 && !other);
         check("cancel or run Arch", !henge_vm_finish_start(ticket, attempt, error, sizeof error));
         if (!attempt) check("cancelled Arch never ran", henge_vm_can_start() && henge_vm_generation() == generation);

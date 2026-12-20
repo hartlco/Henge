@@ -53,7 +53,7 @@ enum { MAX_SURFACES = 48 };
     _Atomic bool active, failed, closing, acceptsSurfaces;
     id<MTLTexture> images[MAX_SURFACES];
     uint32_t tokens[MAX_SURFACES], sequence, readback;
-    uint32_t viewport, mode;
+    uint32_t viewport, mode, capturedRows;
     void (*resizeIRQ)(void *, int);
     void *irqContext;
     BOOL listening;
@@ -257,12 +257,17 @@ void hv_wayland_set_resize_irq(HvWayland *display, void (*irq)(void *, int), voi
     d->irqContext = context;
 }
 
-void hv_wayland_resize(HvWayland *display, uint32_t width, uint32_t height) {
+void hv_wayland_resize(HvWayland *display, uint32_t width, uint32_t height, uint32_t scale) {
     HengeWaylandDisplay *d = (__bridge HengeWaylandDisplay *)display;
-    if (!d || !hm_valid_size(width, height) || d->viewport == hm_mode(width, height)) return;
-    d->viewport = hm_mode(width, height);
+    if (!d || !hm_valid_viewport(width, height) || (scale != 1 && scale != 2)) return;
+    uint32_t viewport = hm_mode(width, height) | (scale == 2 ? HM_RETINA : 0);
+    if (d->viewport == viewport) return;
+    d->viewport = viewport;
     if (d->listening && d->resizeIRQ) d->resizeIRQ(d->irqContext, 1);
 }
+
+static uint32_t snapshot_rows(HengeWaylandDisplay *d, uint8_t *bgra, size_t bytes, uint32_t y,
+                              bool partial, uint32_t *width, uint32_t *height);
 
 uint64_t hv_wayland_read(void *opaque, uint64_t off, unsigned size) {
     HengeWaylandDisplay *d = (__bridge HengeWaylandDisplay *)opaque;
@@ -273,7 +278,9 @@ uint64_t hv_wayland_read(void *opaque, uint64_t off, unsigned size) {
         return hv_wayland_snapshot(opaque, d->upload + sizeof(struct hm_packet),
                                    HM_CAPACITY - sizeof(struct hm_packet), NULL, NULL) == 0;
     }
-    if (off == HM_VIEWPORT) return d->viewport;
+    if (off == HM_VIEWPORT) return d->viewport & ~HM_RETINA;
+    if (off == HM_SCALED_VIEWPORT) return d->viewport;
+    if (off == HM_CAPTURE_ROW) return d->capturedRows;
     if (off == HM_OUTPUT) return d->mode;
     if (off == HM_SURFACE_READ) return d->readback;
     if (off >= HM_SURFACE_REG && off < HM_SURFACE_READ && !(off & 3))
@@ -312,15 +319,22 @@ void hv_wayland_write(void *opaque, uint64_t off, uint64_t value, unsigned size)
     if (off == 4) {
         d->acceptsSurfaces = false;
         d->listening = NO;
+        d->capturedRows = 0;
         if (d->resizeIRQ) d->resizeIRQ(d->irqContext, 0);
         memset(d->cached, 0, sizeof d->cached);
         dispatch_async(d->work, ^{ d->active = false; d->initialized = NO; });
         return;
     }
     if (d->failed || (off & 3)) return;
-    if (off == HM_VIEWPORT) {
+    if (off == HM_VIEWPORT || off == HM_SCALED_VIEWPORT) {
         d->listening = value != 0;
-        if (d->resizeIRQ) d->resizeIRQ(d->irqContext, d->listening && value != d->viewport);
+        uint32_t expected = off == HM_VIEWPORT ? d->viewport & ~HM_RETINA : d->viewport;
+        if (d->resizeIRQ) d->resizeIRQ(d->irqContext, d->listening && value != expected);
+        return;
+    }
+    if (off == HM_CAPTURE_ROW) {
+        d->capturedRows = snapshot_rows(d, d->upload + sizeof(struct hm_packet),
+            HM_CAPACITY - sizeof(struct hm_packet), (uint32_t)value, true, NULL, NULL);
         return;
     }
     if (off == HM_OUTPUT) {
@@ -332,6 +346,7 @@ void hv_wayland_write(void *opaque, uint64_t off, uint64_t value, unsigned size)
             @autoreleasepool {
                 if ([d allocateDesktop:mode]) {
                     d->mode = mode;
+                    d->capturedRows = 0;
                     fprintf(stderr, "henge: Wayland output %ux%u\n", mode >> 16, mode & 0xffff);
                 }
             }
@@ -410,28 +425,36 @@ void hv_wayland_drain(HvWayland *display) {
     });
 }
 
-/* Explicit captures only. Interactive display never reads pixels back. */
-int hv_wayland_snapshot(HvWayland *display, uint8_t *bgra, size_t bytes, uint32_t *width, uint32_t *height) {
-    HengeWaylandDisplay *d = (__bridge HengeWaylandDisplay *)display;
-    if (!d || !bgra) return -1;
-    __block int result = -1;
+/* Explicit captures only. A host snapshot is all-or-nothing. The Wayland
+   screencopy path can read a larger desktop one bounded strip at a time. */
+static uint32_t snapshot_rows(HengeWaylandDisplay *d, uint8_t *bgra, size_t bytes, uint32_t y,
+                              bool partial, uint32_t *width, uint32_t *height) {
+    if (!d || !bgra) return 0;
+    __block uint32_t result = 0;
     dispatch_sync(d->work, ^{
         @autoreleasepool {
             if (!d->active || d->failed || !d->initialized) return;
             NSUInteger w = d->desktop.width, h = d->desktop.height;
-            if (bytes < 4 * w * h) return;
+            if (y >= h) return;
+            size_t rows = MIN(h - y, bytes / (4 * w));
+            if (!rows || (!partial && rows != h)) return;
             id<MTLCommandBuffer> cb = [d->queue commandBuffer];
             [cb commit];
             [cb waitUntilCompleted];
             if (cb.status != MTLCommandBufferStatusCompleted) return;
-            [d->desktop getBytes:bgra bytesPerRow:4 * w fromRegion:MTLRegionMake2D(0, 0, w, h)
+            [d->desktop getBytes:bgra bytesPerRow:4 * w fromRegion:MTLRegionMake2D(0, y, w, rows)
                     mipmapLevel:0];
             if (width) *width = (uint32_t)w;
             if (height) *height = (uint32_t)h;
-            result = 0;
+            result = (uint32_t)rows;
         }
     });
     return result;
+}
+
+int hv_wayland_snapshot(HvWayland *display, uint8_t *bgra, size_t bytes, uint32_t *width, uint32_t *height) {
+    HengeWaylandDisplay *d = (__bridge HengeWaylandDisplay *)display;
+    return snapshot_rows(d, bgra, bytes, 0, false, width, height) ? 0 : -1;
 }
 
 void hv_wayland_destroy(HvWayland *display) {

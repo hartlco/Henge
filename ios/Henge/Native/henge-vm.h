@@ -17,8 +17,8 @@ int henge_vm_prepare_start(const char *rom, const char *disk, const char *aux, u
                            int cpus, const char *path, const char *ident, int (^progress)(uint64_t, uint64_t),
                            uint64_t *ticket, char *err, size_t errlen);
 /* Uses the same exclusive session and finish_start gate as the Mac. */
-int henge_vm_prepare_arch(const char *image, const char *dtb, const char *initrd, const char *disk, const char *shared, int audio,
-                          uint64_t *ticket, char *err, size_t errlen);
+int henge_vm_prepare_arch(const char *image, const char *dtb, const char *initrd, const char *disk, const char *shared,
+                          uint64_t ram_mb, int cpus, int audio, uint64_t *ticket, char *err, size_t errlen);
 void henge_vm_arch_status(const char *zone, int percent, int plugged, int thermal, int cpu);
 /* Pass NULL to request the guest's text. Poll while the action is visible.
    0 pending, 1 complete (free any returned text), -2 empty, -3 too long,
@@ -207,7 +207,8 @@ void henge_vm_set_display_layer(void *layer);
    over to another virtual machine. */
 void henge_vm_set_arch_layer(void *layer);
 int henge_vm_arch_metal(void);
-void henge_vm_arch_resize(uint32_t width, uint32_t height);
+/* Wayland logical size and integer output scale (1 or 2). */
+void henge_vm_arch_resize(uint32_t width, uint32_t height, uint32_t scale);
 int henge_vm_arch_controls(int hidden);
 /// How many frames have gone to it.
 uint64_t henge_vm_gpu_frames(void);

@@ -30,16 +30,26 @@
 #define HM_SURFACE_ENABLE 20u
 #define HM_SURFACE_REG 32u
 #define HM_SURFACE_READ 44u
-/* Display geometry is independent of the legacy console and cache layout.
-   Read the requested (width << 16 | height) and acknowledge it to arm
-   the next resize interrupt. The first draw at a new size commits it. */
+/* Viewports are in logical pixels. Both registers acknowledge the value
+   read to arm the next resize interrupt. Old compositors see a normal
+   1x viewport. HM_OUTPUT always describes the physical render target. */
 #define HM_VIEWPORT 48u
 #define HM_OUTPUT 52u
-#define HM_MAX_PIXELS (1920u * 1080u)
+#define HM_SCALED_VIEWPORT 56u
+#define HM_CAPTURE_ROW 60u /* Write the first row, read rows copied. */
+#define HM_RETINA (1u << 31)
+#define HM_MAX_LOGICAL_PIXELS (1920u * 1080u)
+#define HM_MAX_PIXELS (4u * HM_MAX_LOGICAL_PIXELS)
+static inline int hm_valid_viewport(uint32_t w, uint32_t h) {
+    return w >= 320 && h >= 320 && w <= 2048 && h <= 2048 && w * h <= HM_MAX_LOGICAL_PIXELS;
+}
 static inline int hm_valid_size(uint32_t w, uint32_t h) {
-    return w >= 320 && h >= 320 && w <= 2048 && h <= 2048 && w * h <= HM_MAX_PIXELS;
+    return w >= 320 && h >= 320 && w <= 4096 && h <= 4096 && w * h <= HM_MAX_PIXELS;
 }
 static inline uint32_t hm_mode(uint32_t w, uint32_t h) { return (w << 16) | h; }
+static inline uint32_t hm_scale(uint32_t viewport) { return viewport & HM_RETINA ? 2 : 1; }
+static inline uint32_t hm_view_width(uint32_t viewport) { return (viewport & ~HM_RETINA) >> 16; }
+static inline uint32_t hm_view_height(uint32_t viewport) { return viewport & 0xffff; }
 #define HM_SURFACE_MAGIC UINT64_C(0x484d535552460001)
 struct hm_surface {
     uint64_t magic;
@@ -58,6 +68,12 @@ struct hm_packet {
     uint8_t pixels[];
 };
 _Static_assert(sizeof(struct hm_draw) == 32, "Metal instance layout");
-_Static_assert(sizeof(struct hm_packet) + HM_MAX_PIXELS * 4 <= HM_CAPACITY, "One full screen fits");
+_Static_assert(sizeof(struct hm_packet) + HM_SLOT_BYTES <= HM_CAPACITY, "One cache slot fits");
+
+/* Preserve the 8 MiB mapping in published device trees. Large uploads and
+   explicit screenshots travel in complete rows, with one final present. */
+static inline uint32_t hm_packet_rows(uint32_t width) {
+    return width && width <= 4096 ? (HM_CAPACITY - sizeof(struct hm_packet)) / (4u * width) : 0;
+}
 
 #endif

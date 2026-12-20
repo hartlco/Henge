@@ -19,10 +19,16 @@ static void hm_detach(struct wlr_headless_output *output) {
 }
 
 static uint32_t hm_requested(struct wlr_headless_output *output) {
-    const uint32_t mode = output->viewport[HM_VIEWPORT / 4];
-    if (!hm_valid_size(mode >> 16, mode & 0xffff)) return 0;
-    /* Ack exactly what we read. A newer size keeps the level asserted. */
-    output->viewport[HM_VIEWPORT / 4] = mode;
+    /* A host predating HiDPI returns zero for the new register. */
+    uint32_t reg = HM_SCALED_VIEWPORT / 4;
+    uint32_t mode = output->viewport[reg];
+    if (!mode) {
+        reg = HM_VIEWPORT / 4;
+        mode = output->viewport[reg];
+    }
+    if (!hm_valid_viewport(hm_view_width(mode), hm_view_height(mode))) return 0;
+    /* Ack exactly what we read. A newer size or scale keeps the IRQ high. */
+    output->viewport[reg] = mode;
     const uint32_t enable = 1;
     if (write(output->display_fd, &enable, sizeof enable) != sizeof enable) return 0;
     return mode;
@@ -41,18 +47,21 @@ static int hm_resize(int fd, uint32_t mask, void *data) {
         return 0;
     }
     struct wlr_output *screen = &output->wlr_output;
-    int width = mode >> 16, height = mode & 0xffff;
-    if (screen->width != width || screen->height != height) {
+    int scale = hm_scale(mode);
+    int width = hm_view_width(mode) * scale, height = hm_view_height(mode) * scale;
+    if (screen->width != width || screen->height != height || screen->scale != scale) {
         struct wlr_output_state state;
         wlr_output_state_init(&state);
         wlr_output_state_set_custom_mode(&state, width, height, 0);
+        if (screen->scale != scale) wlr_output_state_set_scale(&state, scale);
         wlr_output_send_request_state(screen, &state);
         wlr_output_state_finish(&state);
     }
     return 0;
 }
 
-static void hm_attach(struct wlr_headless_output *output, unsigned *width, unsigned *height) {
+static void hm_attach(struct wlr_headless_output *output, struct wlr_output_state *state,
+        unsigned *width, unsigned *height) {
     int fd = open("/dev/henge-metal", O_RDWR | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return;
     long page = sysconf(_SC_PAGESIZE);
@@ -71,6 +80,7 @@ static void hm_attach(struct wlr_headless_output *output, unsigned *width, unsig
         hm_detach(output);
         return;
     }
-    *width = mode >> 16;
-    *height = mode & 0xffff;
+    *width = hm_view_width(mode) * hm_scale(mode);
+    *height = hm_view_height(mode) * hm_scale(mode);
+    wlr_output_state_set_scale(state, hm_scale(mode));
 }

@@ -11,6 +11,14 @@ from urllib.parse import urlsplit
 import zipfile
 
 
+# A rolling Arch rebuild can have different bytes even with the same
+# Henge version. Only advertise a release that matches the packaged ZIP.
+RELEASE_URLS = {
+    "9843038215011703a0e3444853ed6e3ac79765768173fc403200de2e0599b61c":
+        "https://github.com/hartlco/Henge/releases/download/arch-1.0.0-2/Henge-Arch-Linux-ARM.zip",
+}
+
+
 def package(payload, destination, url):
     name = "Henge-Arch-Linux-ARM.zip"
     if url:
@@ -38,6 +46,8 @@ def package(payload, destination, url):
             for data in iter(lambda: src.read(1 << 20), b""):
                 digest.update(data)
         manifest = {"bytes": path.stat().st_size, "sha256": digest.hexdigest()}
+        if url is None:
+            url = RELEASE_URLS.get(manifest["sha256"])
         if url:
             manifest["url"] = url
         index = Path(tmp) / "installer.json"

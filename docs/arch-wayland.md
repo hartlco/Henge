@@ -1,6 +1,35 @@
-# Arch Linux ARM on Henge
+# Arch Linux ARM and Omarchy on Henge
 
-## First start
+## Omarchy on iPad
+
+Build 252 adds **Machines → Omarchy**. Save your work, shut down the running
+guest and update Henge in place. Keep at least 10 GiB (about 11 GB in
+iPad Storage) free for setup.
+Choose **Download & Install** (1.20 GB) or use **Import Installer ZIP…** with
+the [Omarchy 4.6.1 ARM64 ZIP](https://github.com/hartlco/henge-omarchy/releases/download/omarchy-4.6.1-1/Henge-Omarchy-ARM.zip).
+Keep Henge open until **Start Omarchy** appears. Enable JIT to boot it.
+
+Omarchy uses its own 8 GiB sparse disk at `Application Support/Omarchy/disk.img`.
+It starts with two CPUs, 2 GB of memory and Retina enabled on iPad.
+Its downloads, boot files, CPU, memory, sound, pointer and display settings
+are independent of Arch. Both guests can access the same **Shared** folder.
+Only put files there that either guest may read or change. Keep copies of
+important work outside Henge. Both Linux disks are excluded from backups.
+
+The desktop runs Hyprland and Quickshell with Metal-backed OpenGL and Vulkan.
+The Henge menu at the top opens Shared and shows CPU, memory and display
+information. Click **Omarchy** beside Henge to open the Omarchy menu without
+a keyboard. Omarchy's own bar is at the bottom. Use **Super + Space** to
+open the menu, **Super + Enter** to
+open a terminal and `henge-check` to check the desktop and GPU. The guest
+logs in locally as `arch` with passwordless sudo.
+
+Tap with four fingers for Henge's floating controls. Choose
+**Power → Shut Down Omarchy** and wait for Machines before starting Arch or
+resuming a saved Mac. See the [separate image builder](https://github.com/hartlco/henge-omarchy/tree/omarchy-4.6.1-1)
+for the package selection, recovery desktop and upgrade guidance.
+
+## First start with Arch Linux
 
 Choose **Machines → Arch Linux**. Opening the tab leaves the network alone.
 Allow 6 GiB of free space and keep Henge open during installation.
@@ -8,10 +37,15 @@ Allow 6 GiB of free space and keep Henge open during installation.
 - **Download & Install** fetches the separate guest ZIP. Henge shows the
   size before you start. After an interruption, choose **Resume Download**. You
   can also remove the partial download to reclaim the space.
-- **Import Installer ZIP…** opens Files. For builds 244 through 248, use the
-  [Arch Linux ARM installer with GPU drivers](https://builds.hartl.co/apps/henge-arch/builds/1.0.0-2/download/Henge-Arch-Linux-ARM.zip).
+- **Import Installer ZIP…** opens Files. For builds using installer 1.0.0-2, use the
+  [Arch Linux ARM installer with GPU drivers](https://github.com/hartlco/Henge/releases/download/arch-1.0.0-2/Henge-Arch-Linux-ARM.zip).
   Keep the file zipped. Once it is on the device, installation works offline.
-  Build 243 requires its [original installer](https://builds.hartl.co/apps/henge-arch/builds/1.0.0-1/download/Henge-Arch-Linux-ARM.zip).
+  Build 243 requires its original installer. For a fresh install, update
+  Henge first if you no longer have that ZIP.
+
+Builds 244 through 250 download this ZIP from Frontpage. New builds use
+[GitHub Releases](https://github.com/hartlco/Henge/releases/tag/arch-1.0.0-2)
+for the same installer. Existing Arch disks need no download.
 
 Both paths verify the size and SHA-256 against the manifest inside the signed
 app. Henge removes its temporary files after installation and leaves your
@@ -22,28 +56,51 @@ Henge creates one 8 GiB sparse ext4 disk in `Application Support/ArchLinux/disk.
 The initial files take about 2 GiB. The disk grows as you write data. Subsequent
 starts use the installed kernel and disk offline, including after an app
 update. Henge can restore missing boot files without replacing the disk.
-To update to build 248, shut down Arch, update Henge in place and choose
-**Start Arch Linux**. The adaptive display, floating controls and mouse
-support work on both original guest images without another download.
+To update Henge, save your work and tap with four fingers to show
+the floating controls. Choose **Power → Shut Down Arch Linux**, wait for
+Machines, then update Henge in place. Choose **Start Arch Linux**.
+Both original guest images get the CPU, memory and Retina controls and the
+helper shutdown fix without another download.
 Guests installed from the GPU-enabled ZIP (1.0.0-2, introduced in build 244)
 also receive the Firefox graphics fix. The original build 243 guest keeps
 its software graphics stack.
 The Arch directory is excluded from device backups.
 Keep copies of important work outside Henge before removing the app.
 
-Each guest uses the same exclusive session slot. Shut down Arch to switch to
+Only one guest runs at a time. Shut down Arch to switch to Omarchy or
 macOS. An already saved Mac keeps its own disk and Pause file. Switching away
 from Henge pauses Arch in memory. If iPadOS terminates Henge, the next start
 is a cold boot. Save work and use **Power → Shut Down Arch Linux** or the
 guest's Henge menu before closing Henge. Force Stop can lose writes.
 
+## Choosing memory and CPUs
+
+Shut down Arch and open **Machines → Arch Linux**. Use **Memory** to choose
+2–16 GB in 1 GB steps and **CPUs** to choose 1–4 virtual processors. Henge
+remembers the settings for the next start. A reboot from inside Linux keeps
+the current configuration. Your Mac settings and any paused Mac stay separate.
+
+Start with the original 2 GB and two CPUs. Increase memory if applications
+run short, or add CPUs for work that can use several cores. Allocating more
+memory than your device can sustain can cause iOS to close Henge. Leave
+space for the guest RAM file and at least 2 GB of free storage. If Henge
+cannot reserve the requested amount, choose a smaller size or free up space.
+
 ## Using the desktop
 
 - **Henge** in the top left opens the shared folder, a terminal there, the
   screenshot tool, the video converter and system information. Arch CPU is
-  averaged across the two virtual CPUs. Henge CPU measures the entire host
+  averaged across the online virtual CPUs. Linux reserves some memory for
+  the kernel and devices, so the total shown here is slightly smaller than
+  your selection. Henge CPU measures the entire host
   process, where 100% is one core. The battery and thermal readings come from
-  the host. The desktop uses the host time zone when available.
+  the host. The display row shows the pixel dimensions and Wayland scale.
+  In a short window, open **Henge → System Information** for the readings.
+  The desktop uses the host time zone when available.
+- On iPad, turn on **Retina (HiDPI)** under **Machines → Arch Linux** or
+  use the display icon in the floating controls during a session. The
+  change takes effect immediately and Henge remembers it for Arch.
+  Standard mode uses less memory and power and is the default.
 - **Shared** in Henge's folder in Files is mounted read/write at `~/Shared`.
   Both systems see that folder. Extra folders added for a Mac stay separate.
   The screenshot command writes a PNG into Shared.
@@ -52,6 +109,10 @@ guest's Henge menu before closing Henge. Force Stop can lose writes.
   Drag the handle to move them. The eye button and **Henge → Hide Henge
   Controls** hide them again. The controls include keyboard, text clipboard,
   gesture help and power.
+- **Henge → Shut Down Arch Linux…** asks for confirmation before requesting
+  an orderly shutdown through the guest's existing noninteractive `sudo`
+  access. If the guest refuses the request, the panel shows the error.
+  You can still use **Power** in the floating controls.
 - Move the pointer with one finger. Tap to click, hold and move to drag, tap
   with two fingers for a right-click, or slide two fingers to scroll.
 - On iPad, hiding the controls in full screen asks iPadOS to capture the
@@ -118,8 +179,8 @@ Vulkan features may fail to start.
   This still renders on the GPU but copies the result to the desktop.
 - The graphics device supports eight simultaneous Vulkan instances, including
   those opened by Zink. There is a 768 MiB allocation budget with up to 384 MiB
-  of host-visible graphics memory. These pages are separate from the 2 GiB
-  guest RAM and are allocated on demand. The desktop helper reclaims resources
+  of host-visible graphics memory. These pages are separate from guest RAM
+  and are allocated on demand. The desktop helper reclaims resources
   when a client exits unexpectedly.
 
 ## Video
@@ -185,11 +246,19 @@ library is missing. To request software composition for the next boot, run
 again. The Henge menu shows the selected mode. Check `~/desktop.log` and
 `systemctl --failed` for guest startup problems.
 
-The Metal desktop fills the Henge window. Rotation, multitasking and the
-on-screen keyboard change the Wayland output through an interrupt. A static
-desktop needs no resize polling. At most 2,048 pixels per axis and 2,073,600
-pixels total keep a full frame within the 8 MiB upload buffer. The boot
-console and software fallback keep their original 1280 × 864 mode.
+The Metal desktop fills the Henge window. Standard mode on iPad uses one
+pixel per point. Retina mode fits the window to the panel's native pixels
+and tells Wayland applications to render at 2×. For example, an 11-inch
+iPad with a 2420 × 1668 panel gets a 1210 × 834 logical desktop in Retina
+mode. Display Zoom, rotation, multitasking and the on-screen keyboard are
+accounted for when sizing the output. A resize interrupt carries the new
+dimensions and scale together. A static desktop needs no resize polling.
+
+The logical desktop is limited to 320–2048 pixels per axis and 2,073,600
+pixels total. The 2× render target can use up to 4096 pixels per axis and
+8,294,400 pixels total. Large uploads and screenshots use strips of complete
+rows in the existing 8 MiB transfer buffer. Only the last batch presents the
+frame. The boot console and software fallback keep their 1280 × 864 mode.
 
 The app selects a display initramfs by the SHA-256 of the installed device
 tree. It mounts the matching private wlroots library and panel read-only for
@@ -205,9 +274,14 @@ It also checks the installed `henge-gpu` before mounting the updated test.
 This leaves customized drivers, Arch's system Mesa and the files on disk
 intact. The update needs no network access.
 
-The Linux board has two CPUs and 2 GiB of RAM. Arch uses up to 384 MiB
-of the existing JIT mapping for its code cache. The
-Mac keeps its configured size. Kernel timers and device interrupts wake
+The two released Linux kernels support up to four CPUs. Henge edits the
+in-memory device tree for each non-default boot, leaving the installed
+files untouched. The first 2 GiB retain the original layout, including the
+reserved helper, video and display pages. Additional RAM starts at
+0x120000000, above the Vulkan device. If a custom tree has a different
+layout, use the original two CPUs and 2 GB. Arch uses up to 384 MiB
+of the existing JIT mapping for its code cache. The Mac keeps its
+configured size. Kernel timers and device interrupts wake
 sleeping CPUs. The slower fallback poll
 applies only to Linux. An active audio stream has a shorter deadline.
 The desktop helper uses an interrupt for clipboard actions. VideoToolbox
@@ -246,13 +320,19 @@ If the guest and host protocols differ, regenerate the installer and rebuild.
 Set `ARCH_PREVIEW` to a clean PNG of the guest desktop for the chooser.
 Without an installer manifest the iOS build keeps its Mac-only interface.
 
-Local builds offer ZIP import by default. To enable downloads, set
-`ARCH_INSTALLER_URL` to the final, versioned HTTPS URL ending in
-`/Henge-Arch-Linux-ARM.zip` before building. Publish the exact ZIP at that
-address. Keep it available for older app builds. Rebuilding the rolling
-guest can change its hash. To change only the hosting URL, set the variable
-and run `python3 tools/arch/package.py build/arch-wayland/payload build/arch-wayland`
-before signing the app.
+The packager selects a versioned GitHub Release by the ZIP's SHA-256.
+Unpublished ZIPs default to local import. To refresh the manifest for
+an existing payload before signing Henge, run the following command.
+
+```sh
+python3 tools/arch/package.py build/arch-wayland/payload build/arch-wayland
+```
+
+When the ZIP changes, publish it under a new GitHub release tag and add
+its SHA-256 and versioned asset URL to `RELEASE_URLS` in `tools/arch/package.py`.
+Keep prior releases available for older app builds. To override the URL,
+set `ARCH_INSTALLER_URL` to an HTTPS address ending in
+`/Henge-Arch-Linux-ARM.zip`. An empty value selects local import only.
 
 The installer checks the sparse stream and moves the completed machine into
 place without replacing an existing disk. The kernel loader supplies a
@@ -261,11 +341,10 @@ fresh boot seed each time.
 Run the hardware tests on an Apple Silicon Mac with Metal and VideoToolbox.
 
 ```sh
-make -j5 test test-vm-lifecycle test-arch-pointer test-hardware-shortcuts test-scroll test-display-routing
+make -j5 test test-arch-resources test-arch-pointer test-hardware-shortcuts test-scroll test-display-routing
 make test-arch-installer
 make -j5 HENGE_VULKAN=1 test-arch-vulkan
-make -j5 build/test_wayland_metal build/test_arch_video build/test_vt_direct
-build/test_wayland_metal
+make -j5 test-arch-display build/test_arch_video build/test_vt_direct
 build/test_arch_video
 build/test_vt_direct
 ```
@@ -277,7 +356,9 @@ transport, memory, textures and client cleanup without booting a guest.
 
 For an optional end-to-end test, put `tests/test_arch_guest.sh` in
 Shared and run `bash ~/Shared/test_arch_guest.sh` from an Arch terminal on
-an encoding-capable device. It checks Vulkan presentation, Zink, the OpenGL
+an encoding-capable device. To check a specific boot, pass the CPU count and
+memory in GB, e.g. `bash ~/Shared/test_arch_guest.sh 4 8`. It checks
+Vulkan presentation, Zink, the OpenGL
 software fallback and FFmpeg Vulkan scaling when GPU rendering is enabled,
 then verifies video decode, encode, audio and resizing with synthetic media.
 It is never installed or run on boot. Also check a cold boot, a second boot

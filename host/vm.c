@@ -505,6 +505,8 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     int is_linux = c->linux_image || c->linux_dtb;
     if (is_linux && (!c->linux_image || !c->linux_dtb || !c->disk || c->rom || c->aux || c->installer))
         return fail(err, errlen, "Arch Linux needs its own disk, kernel and device tree.");
+    if (is_linux && !hv_linux_resources_valid(c->ram_mb, c->ncpus))
+        return fail(err, errlen, "Choose 1–4 CPUs and 2–16 GB of memory for Arch Linux.");
     if (!is_linux && (!c->rom || !c->disk || !c->aux)) return fail(err, errlen, "The ROM, disk and auxiliary storage are all needed.");
     atomic_store(&host_stop, 0);
     atomic_store(&sleep_save_enabled, 0);
@@ -542,17 +544,19 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     hv_scroll_trace_setup(&m);
     m.gen_checks = getenv("HV_JIT_POISON") != NULL;
     if (getenv("HV_SLOW_MEM")) m.slow_mem = 1; /* debugging: every load and store through the helper */
-    ncpus = is_linux ? HV_LINUX_CPUS : c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
+    ncpus = c->ncpus < 1 ? 1 : c->ncpus > HV_MAX_CPUS ? HV_MAX_CPUS : c->ncpus;
     m.big_lock_on = ncpus > 1 && getenv("HV_BIG_LOCK"); /* debugging: one CPU in guest code at a time */
     if (is_linux) {
-        HvCfgParams cfg = {.nr_cpus = HV_LINUX_CPUS, .linux_guest = 1, .linux_share = c->linux_share,
+        HvCfgParams cfg = {.nr_cpus = (uint32_t)ncpus, .linux_guest = 1, .linux_share = c->linux_share,
                            .omit_sound_device = c->omit_sound_device};
         const uint8_t mac[6] = {0x02, 0x48, 0x45, 0x4e, 0x47, 0x45};
-        if (hv_vmapple_create(&board, &m, cpus, (uint64_t)HV_LINUX_RAM_MB << 20, &disk, NULL, &cfg, mac) != 0)
-            return fail(err, errlen, "Cannot allocate the Arch Linux machine.");
+        if (hv_vmapple_create(&board, &m, cpus, c->ram_mb << 20, &disk, NULL, &cfg, mac) != 0)
+            return fail(err, errlen, "Cannot allocate the Arch Linux machine. Try reducing its memory in Machines.");
         prefault_pending = dt_fixup_on = dt_fixup_pending = csr_want = 0;
-        if (hv_vmapple_boot_linux(&board, c->linux_image, c->linux_dtb, c->linux_initrd) != 0)
-            return fail(err, errlen, "Cannot load the Arch Linux kernel or device tree.");
+        int boot = hv_vmapple_boot_linux(&board, c->linux_image, c->linux_dtb, c->linux_initrd);
+        if (boot == HV_LINUX_INCOMPATIBLE_TREE)
+            return fail(err, errlen, "This Arch device tree cannot change CPU or memory settings. Choose 2 CPUs and 2 GB in Machines.");
+        if (boot) return fail(err, errlen, "Cannot load the Arch Linux kernel or device tree.");
     } else if (create_mac(c, err, errlen) != 0) {
         return -1;
     }

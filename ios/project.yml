@@ -128,12 +128,13 @@ targets:
           ./tools/build_ios_restore.sh
         basedOnDependencyAnalysis: false
     postBuildScripts:
-      - name: Bundle the Arch Linux manifest, preview and display support
+      - name: Bundle Linux installer manifests, previews and shared display support
         script: |
           set -eu
           SRC="$SRCROOT/../build/arch-wayland/payload"
           DST="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/ArchLinux"
-          rm -rf "$DST"
+          OMARCHY="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/Omarchy"
+          rm -rf "$DST" "$OMARCHY"
           if [ -s "$SRC/installer.json" ]; then
             mkdir -p "$DST"
             for name in installer.json desktop.png; do
@@ -156,6 +157,15 @@ targets:
                 test -s "$file"
                 cp "$file" "$DST/display/"
               done
+              # Omarchy 4.6.1-1 uses the GPU protocol and display overlay
+              # from Henge Arch 1.0.0-2. Keep the 1.2 GB installer external.
+              TREE=e74203ab3939e5ae3f8699097d60b1731d4d84539f84fece6913dd050e201e6a
+              if [ "${revision:-}" = "0xdf686034u" ] && [ -s "$DST/display/$TREE.dtb" ]; then
+                mkdir "$OMARCHY"
+                for name in installer.json desktop.jpg; do
+                  cp "$SRCROOT/../tools/omarchy/$name" "$OMARCHY/$name"
+                done
+              fi
             fi
           fi
         basedOnDependencyAnalysis: false

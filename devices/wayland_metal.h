@@ -16,7 +16,7 @@ int hv_wayland_active(HvWayland *display);
 void hv_wayland_set_layer(HvWayland *display, void *layer);
 /* Call under the same device lock as the MMIO callbacks. */
 void hv_wayland_set_resize_irq(HvWayland *display, void (*irq)(void *, int), void *context);
-void hv_wayland_resize(HvWayland *display, uint32_t width, uint32_t height);
+void hv_wayland_resize(HvWayland *display, uint32_t width, uint32_t height, uint32_t scale);
 int hv_wayland_snapshot(HvWayland *display, uint8_t *bgra, size_t bytes, uint32_t *width, uint32_t *height);
 void hv_wayland_drain(HvWayland *display);
 uint32_t hv_wayland_share_texture(HvWayland *display, void *texture);

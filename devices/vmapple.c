@@ -279,6 +279,8 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     b->ram_fd = -1;
     b->m = m;
     b->cpu = cpu;
+    if (cfg->linux_guest && ((ram_size & 0xfffff) || !hv_linux_resources_valid(ram_size >> 20, cfg->nr_cpus)))
+        return -1;
     b->ncpus = cfg->nr_cpus ? (int)cfg->nr_cpus : 1;
     if (b->ncpus > HV_MAX_CPUS) b->ncpus = HV_MAX_CPUS;
     b->ram_size = ram_size;
@@ -315,7 +317,14 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
         /* QEMU maps the firmware as RAM, and so do we. */
         hv_machine_add_ram(m, VMAPPLE_FIRMWARE, ROM_SIZE, b->rom, 0);
     }
-    hv_machine_add_ram(m, VMAPPLE_MEM, ram_size, b->ram, 0);
+    uint64_t low = b->linux_guest ? HV_LINUX_LOW_SIZE : ram_size;
+    if (hv_machine_add_ram(m, VMAPPLE_MEM, low, b->ram, 0)) return -1;
+    /* Keep a single host allocation and the same offsets for all of the
+       original devices. Only the guest physical address space has a gap. */
+    _Static_assert(VMAPPLE_MEM + HV_LINUX_LOW_SIZE <= HVK_BASE, "low RAM overlaps Vulkan");
+    _Static_assert(HVK_BASE + HVK_CONTROL_SIZE + HVK_MEMORY_SIZE <= HV_LINUX_HIGH_MEM, "high RAM overlaps Vulkan");
+    if (ram_size > low && hv_machine_add_ram(m, HV_LINUX_HIGH_MEM, ram_size - low, b->ram + low, 0))
+        return -1;
 
     b->gic = hv_gicv3_create(m, VMAPPLE_GIC_DIST, VMAPPLE_GIC_REDIST);
     b->uart = hv_pl011_create(m, b->gic, VMAPPLE_UART, 32 + VMAPPLE_IRQ_UART);
@@ -446,7 +455,7 @@ void hv_vmapple_reset_cpu(HvVmapple *b) {
    its matching tree come from the app bundle. */
 int hv_vmapple_boot_linux(HvVmapple *b, const char *image, const char *dtb, const char *initrd) {
     const size_t tree = 64u << 20, limit = 2u << 20;
-    if (!b->linux_guest || b->ram_size != (uint64_t)HV_LINUX_RAM_MB << 20 || b->ncpus != HV_LINUX_CPUS) return -1;
+    if (!b->linux_guest) return -1;
     FILE *f = fopen(image, "rb");
     if (!f) return -1;
     uint8_t header[64];
@@ -477,6 +486,8 @@ int hv_vmapple_boot_linux(HvVmapple *b, const char *image, const char *dtb, cons
     void *seed = memmem(blob, n, placeholder, sizeof placeholder);
     if (!seed) return -1;
     arc4random_buf(seed, sizeof placeholder);
+    if ((b->ram_size != HV_LINUX_LOW_SIZE || b->ncpus != HV_LINUX_CPUS) &&
+        hv_arch_configure_fdt(blob, n, limit, b->ram_size, b->ncpus)) return HV_LINUX_INCOMPATIBLE_TREE;
     if (initrd) {
         /* linux,initrd-start = 0x76000000, separate from Image and DTB.
            The build script sets initrd-end to the exact compressed size. */
