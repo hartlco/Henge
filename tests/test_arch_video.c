@@ -157,5 +157,5 @@ int main(void) {
     test_scale_and_reclaim();
     hv_arch_video_destroy(video);
     free(m);
-    puts("Arch H.264 and HEVC round trips, Metal scaling, lease recovery and invalid request checks passed");
+    puts("Omarchy H.264 and HEVC round trips, Metal scaling, lease recovery and invalid request checks passed");
 }

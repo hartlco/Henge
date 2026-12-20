@@ -23,10 +23,10 @@
 
 Download macOS, install it on the device, and use it.
 
-Builds with the experimental [Arch Linux ARM desktop](docs/arch-wayland.md) also let you choose **Machines → Arch Linux**.
-It boots straight into Wayland and has its own disk. You can try it without installing macOS.
-The optional Arch installer includes experimental Vulkan, OpenGL and OpenGL ES drivers
-that render through Metal. Open **Henge → Check GPU Acceleration** inside Arch to test them.
+On iPad, choose **macOS** or [**Omarchy**](docs/omarchy.md) in **Machines**.
+Omarchy runs Hyprland on Wayland, with experimental Metal acceleration for
+Vulkan, OpenGL and OpenGL ES. You can install either system first. Each has
+its own disk, and you can switch after shutting down the running guest.
 
 - **Own emulator** — iOS gives apps no hypervisor, so Henge runs the Mac's arm64 code through its own JIT, with its own MMU and devices. It doesn't use QEMU or Virtualization.framework.
 - **Installs on the device** — Henge downloads Apple's restore image and restores it the way a Mac does. No Mac needed, and nothing is decrypted or patched.

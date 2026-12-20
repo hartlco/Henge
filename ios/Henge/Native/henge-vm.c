@@ -190,7 +190,7 @@ int henge_vm_prepare_arch(const char *image, const char *dtb, const char *initrd
     if (begin_start(err, errlen)) return -1;
     HengeDualMapping *jit = henge_ios_jit_get_mapping();
     if (!jit || !jit->rw_addr) {
-        snprintf(err, errlen, "Turn on JIT before starting Arch Linux.");
+        snprintf(err, errlen, "Turn on JIT before starting Omarchy.");
         return failed_start();
     }
     /* Reuse the one existing mapping. The block and branch tables scale
@@ -201,7 +201,7 @@ int henge_vm_prepare_arch(const char *image, const char *dtb, const char *initrd
     HvVmConfig config = {.disk = disk, .linux_image = image, .linux_dtb = dtb, .linux_initrd = initrd, .linux_share = shared,
                          .ram_mb = ram_mb, .ncpus = cpus, .omit_sound_device = !audio,
                          .jit_rx = jit->rx_addr, .jit_rw = jit->rw_addr, .jit_bytes = bytes};
-    fprintf(stderr, "henge: preparing Arch Linux with %d CPU%s, %llu MiB RAM, %zu MiB JIT and audio %s\n",
+    fprintf(stderr, "henge: preparing Omarchy with %d CPU%s, %llu MiB RAM, %zu MiB JIT and audio %s\n",
             cpus, cpus == 1 ? "" : "s", (unsigned long long)ram_mb, bytes >> 20,
             audio && !getenv("HV_NO_SOUND") ? "on" : "off");
     if (hv_vm_create(&config, err, errlen)) return failed_start();

@@ -78,18 +78,18 @@ static void write_file(const char *path, const void *data, size_t bytes) {
 /* Act like the panel. No real pasteboard is touched. */
 static void check_arch_mouse(void) {
     HvVirtioInput *mouse = hv_vm_board()->mouse;
-    check("Arch mouse present", mouse && mouse->kind == HV_VINPUT_LINUX_MOUSE);
+    check("Omarchy mouse present", mouse && mouse->kind == HV_VINPUT_LINUX_MOUSE);
     if (!mouse) return;
     HvVirtio *v = &mouse->vio;
     v->config_write(v, 0, 0x11 | (HV_EV_REL << 8), 2);
-    check("Arch mouse keeps relative motion and both wheels",
+    check("Omarchy mouse keeps relative motion and both wheels",
           v->config[2] == 2 && v->config[8] == 0x43 && v->config[9] == 1);
     v->config_write(v, 0, 0x11 | (HV_EV_ABS << 8), 2);
-    check("Arch mouse also advertises absolute X and Y", v->config[2] == 1 && v->config[8] == 3);
+    check("Omarchy mouse also advertises absolute X and Y", v->config[2] == 1 && v->config[8] == 3);
     for (unsigned i = 0; i < 3; i++) {
         const uint32_t axis[] = {0, HV_ABS_MAX, 0, 0, 0};
         v->config_write(v, 0, 0x12 | (i << 8), 2);
-        check("Arch absolute axes have a bounded range", i == 2 ? !v->config[2] :
+        check("Omarchy absolute axes have a bounded range", i == 2 ? !v->config[2] :
               v->config[2] == sizeof axis && !memcmp(v->config + 8, axis, sizeof axis));
     }
 
@@ -126,7 +126,7 @@ static void check_arch_mouse(void) {
         usleep(1000);
     }
     pthread_mutex_lock(&mouse->mu);
-    check("Arch pointer positions, clicks, motion and scroll stay ordered",
+    check("Omarchy pointer positions, clicks, motion and scroll stay ordered",
           !mouse->head && mouse->tail == count && !mouse->dropped && !memcmp(mouse->ring, expected, sizeof expected));
     pthread_mutex_unlock(&mouse->mu);
 }
@@ -246,7 +246,7 @@ static void check_arch_link(void) {
 }
 
 /* A minimal flattened tree, so changing the CPU topology and both RAM banks
-   can be tested without an Arch download or a device tree compiler. */
+   can be tested without an Omarchy download or a device tree compiler. */
 static size_t arch_tree(uint8_t *blob, int cpus, uint64_t ram) {
     uint32_t *words = (uint32_t *)blob;
     size_t i = 14; /* header and empty reservation list */
@@ -314,7 +314,7 @@ static void check_arch_tree(void) {
 }
 
 /* The boot protocol and arbitration can be exercised with a tiny spinning
-   kernel. The graphical smoke test uses the real bundled Arch disk. */
+   kernel. The graphical smoke test uses the installed Omarchy disk. */
 static void check_arch(const char *dir, const char *rom, const char *disk, const char *aux) {
     char image[256], tree[256], linux_disk[256], error[256];
     snprintf(image, sizeof image, "%s/Image", dir);
@@ -329,7 +329,7 @@ static void check_arch(const char *dir, const char *rom, const char *disk, const
     write_file(linux_disk, NULL, 8ull << 30);
     setenv("HV_ARCH_METAL", "0", 1);
     uint64_t ticket = 0, other = 0, generation = henge_vm_generation();
-    check("Arch rejects an unformatted disk", henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, 2048, 2, 1,
+    check("Omarchy rejects an unformatted disk", henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, 2048, 2, 1,
           &ticket, error, sizeof error) != 0 && !ticket && henge_vm_can_start());
     int fd = open(linux_disk, O_WRONLY);
     uint16_t magic = 0xef53;
@@ -340,7 +340,7 @@ static void check_arch(const char *dir, const char *rom, const char *disk, const
         {0, 2}, {1024, 2}, {2560, 2}, {17408, 2}, {UINT64_MAX, 2}, {2048, 0}, {2048, 5}
     };
     for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
-        check("Arch refuses unsupported resources before preparing a VM",
+        check("Omarchy refuses unsupported resources before preparing a VM",
               henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, invalid[i].mb, invalid[i].cpus, 0,
                                     &ticket, error, sizeof error) && !ticket && henge_vm_can_start());
     }
@@ -367,71 +367,71 @@ static void check_arch(const char *dir, const char *rom, const char *disk, const
               henge_vm_can_start() && henge_vm_generation() == generation);
     }
     write_file(tree, blob, sizeof blob);
-    check("Arch rejects malformed device tree", henge_vm_prepare_arch(image, image, NULL, linux_disk, NULL, 2048, 2, 1,
+    check("Omarchy rejects malformed device tree", henge_vm_prepare_arch(image, image, NULL, linux_disk, NULL, 2048, 2, 1,
           &ticket, error, sizeof error) != 0 && henge_vm_can_start());
-    check("Arch rejects a malformed display bundle", henge_vm_prepare_arch(image, tree, image, linux_disk, NULL, 2048, 2, 1,
+    check("Omarchy rejects a malformed display bundle", henge_vm_prepare_arch(image, tree, image, linux_disk, NULL, 2048, 2, 1,
           &ticket, error, sizeof error) != 0 && henge_vm_can_start());
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (!attempt) setenv("HV_NO_ARCH_VULKAN", "1", 1);
         else unsetenv("HV_NO_ARCH_VULKAN");
         int rc = henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, 2048, 2, attempt,
                                        &ticket, error, sizeof error);
-        check("Arch prepares after a Mac", rc == 0 && ticket && henge_vm_state() == 3 && !henge_vm_can_start());
+        check("Omarchy prepares after a Mac", rc == 0 && ticket && henge_vm_state() == 3 && !henge_vm_can_start());
         if (rc) { fprintf(stderr, "%s\n", error); exit(1); }
         HvVmapple *b = hv_vm_board();
-        check("Arch has its own sound setting", attempt ? (b->snd && b->snd->alsa_delay) : !b->snd);
-        check("Arch has no Mac devices or auxiliary storage", b->linux_guest && b->root_blk && !b->aux_blk &&
+        check("Omarchy has its own sound setting", attempt ? (b->snd && b->snd->alsa_delay) : !b->snd);
+        check("Omarchy has no Mac devices or auxiliary storage", b->linux_guest && b->root_blk && !b->aux_blk &&
               !b->pvg && !b->rom && !b->usb && !b->vt && !b->prefault_started);
         HvMachine *m = hv_vm_machine();
-        check("Arch main RAM is separate from graphics", m->main_ram && m->main_ram->host == b->ram &&
+        check("Omarchy main RAM is separate from graphics", m->main_ram && m->main_ram->host == b->ram &&
               m->main_ram->size == (uint64_t)HV_LINUX_RAM_MB << 20);
 #ifdef HENGE_VULKAN
         uint32_t id = 0, active = UINT32_MAX;
-        check("Arch graphics probe works with or without a GPU", !hv_phys_read(m, HVK_MMIO, &id, sizeof id) &&
+        check("Omarchy graphics probe works with or without a GPU", !hv_phys_read(m, HVK_MMIO, &id, sizeof id) &&
               id == (b->arch_vulkan ? HVK_MAGIC : 0));
         check("no graphics clients opened at boot", !hv_phys_read(m, HVK_MMIO + 8, &active, sizeof active) && !active);
-        check("Arch maps just the requested graphics memory", (attempt || !b->arch_vulkan) &&
+        check("Omarchy maps just the requested graphics memory", (attempt || !b->arch_vulkan) &&
               hv_phys_ptr(m, HVK_BASE, HVK_CONTROL_SIZE + HVK_MEMORY_SIZE) == hv_arch_vulkan_shared(b->arch_vulkan) &&
               !hv_phys_ptr(m, HVK_BASE + HVK_CONTROL_SIZE + HVK_MEMORY_SIZE, 1));
 #else
         check("build without Vulkan omits the graphics aperture", !b->arch_vulkan && !hv_ram_lookup(m, HVK_BASE));
 #endif
-        check("Arch receives a fresh seed", memcmp(b->ram + (64u << 20) + 40, blob + 40, 32) != 0);
+        check("Omarchy receives a fresh seed", memcmp(b->ram + (64u << 20) + 40, blob + 40, 32) != 0);
         check("no concurrent Mac", henge_vm_boot(rom, disk, aux, 1, 0, 64, 2, error, sizeof error) != 0);
-        check("no concurrent Arch", henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, 2048, 2, 1,
+        check("no concurrent Omarchy", henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, 2048, 2, 1,
               &other, error, sizeof error) != 0 && !other);
-        check("cancel or run Arch", !henge_vm_finish_start(ticket, attempt, error, sizeof error));
-        if (!attempt) check("cancelled Arch never ran", henge_vm_can_start() && henge_vm_generation() == generation);
+        check("cancel or run Omarchy", !henge_vm_finish_start(ticket, attempt, error, sizeof error));
+        if (!attempt) check("cancelled Omarchy never ran", henge_vm_can_start() && henge_vm_generation() == generation);
     }
-    check("Arch owns the engine", henge_vm_generation() == generation + 1 && !henge_vm_can_start());
+    check("Omarchy owns the engine", henge_vm_generation() == generation + 1 && !henge_vm_can_start());
     check_arch_mouse();
     check_arch_link();
     const uint8_t *pixels = NULL, *extra = NULL;
     int w = 0, h = 0, stride = 0;
-    check("Arch waits for its first visible pixels", henge_vm_arch_frame(NULL, 0,
+    check("Omarchy waits for its first visible pixels", henge_vm_arch_frame(NULL, 0,
           &pixels, &w, &h, &stride) == 1 && !pixels);
     hv_vm_board()->ram[HV_LINUX_FB_OFFSET] = 0xff;
-    check("Arch has a boot console", !henge_vm_arch_frame(NULL, 0, &pixels, &w, &h, &stride) &&
+    check("Omarchy has a boot console", !henge_vm_arch_frame(NULL, 0, &pixels, &w, &h, &stride) &&
           w == HV_LINUX_WIDTH && h == HV_LINUX_HEIGHT && stride == w * 4);
     check("unchanged console skips its copy", henge_vm_arch_frame(pixels, (size_t)stride * h,
           &extra, &w, &h, &stride) == 1 && !extra);
     henge_vm_free_display(pixels);
-    check("Arch can pause", !henge_vm_pause(error, sizeof error) && henge_vm_state() == 4);
-    check("no Mac snapshot for Arch", henge_vm_save(image, "test", error, sizeof error) != 0);
-    check("a paused Arch cannot be replaced", !henge_vm_can_start());
-    check("Arch can continue", !henge_vm_continue());
+    check("Omarchy can pause", !henge_vm_pause(error, sizeof error) && henge_vm_state() == 4);
+    check("no Mac snapshot for Omarchy", henge_vm_save(image, "test", error, sizeof error) != 0);
+    check("a paused Omarchy cannot be replaced", !henge_vm_can_start());
+    check("Omarchy can continue", !henge_vm_continue());
     henge_vm_stop();
     for (int i = 0; i < 3000 && henge_vm_state() != 2; ++i) usleep(1000);
-    check("stopped Arch releases the engine", henge_vm_can_start() && !henge_vm_arch_metal());
-    check("Mac prepares after Arch", !henge_vm_prepare_start(rom, disk, aux, 1, 0, 64, 2, NULL, NULL, NULL,
+    check("stopped Omarchy releases the engine", henge_vm_can_start() && !henge_vm_arch_metal());
+    check("Mac prepares after Omarchy", !henge_vm_prepare_start(rom, disk, aux, 1, 0, 64, 2, NULL, NULL, NULL,
           &ticket, error, sizeof error) && !hv_vm_board()->linux_guest && hv_vm_board()->aux_blk);
     HvVirtio *mouse = &hv_vm_board()->mouse->vio;
     mouse->config_write(mouse, 0, 0x11 | (HV_EV_ABS << 8), 2);
-    check("Mac virtio mouse remains relative-only after Arch",
+    check("Mac virtio mouse remains relative-only after Omarchy",
           hv_vm_board()->mouse->kind == HV_VINPUT_MOUSE && !mouse->config[2]);
     /* This address belongs to a different device on the Mac board. */
     HvMmio *mac_device = hv_mmio_lookup(hv_vm_machine(), VMAPPLE_AES_2);
-    check("Mac restores its own device map after Arch", !hv_vm_board()->arch_vulkan &&
+    check("Mac restores its own device map after Omarchy", !hv_vm_board()->arch_vulkan &&
           mac_device && mac_device->opaque == hv_vm_board()->aes && !strcmp(mac_device->name, "aes2"));
     check("Mac ticket valid after switch", !henge_vm_finish_start(ticket, 0, error, sizeof error));
     unsetenv("HV_ARCH_METAL");

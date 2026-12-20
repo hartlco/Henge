@@ -1,4 +1,4 @@
-/* The released Arch images share the board in tools/arch/henge.dts. Locate
+/* The Omarchy guest uses the board in tools/arch/henge.dts. Locate
    fields by node and property, not by file offsets: the GPU and display
    updates have different structure blocks and string tables. */
 #include "vmapple.h"

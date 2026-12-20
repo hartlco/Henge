@@ -37,7 +37,7 @@ typedef struct HvVmConfig {
     /* JIT memory the host already has (iOS: granted by a debugger), or NULL to map it here. */
     void *jit_rx, *jit_rw;
     size_t jit_bytes;         /* 0: 768 MB */
-    /* Together select the Arch board. ram_mb and ncpus describe this boot.
+    /* Together select the Omarchy board. ram_mb and ncpus describe this boot.
        Only disk is opened, never a Mac ROM or NVRAM. */
     const char *linux_image, *linux_dtb, *linux_initrd, *linux_share;
 } HvVmConfig;

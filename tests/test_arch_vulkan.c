@@ -1,5 +1,5 @@
 /* Real MoltenVK test on Apple Silicon or the iOS simulator. Exercise the Linux wire encoders with
-   an in-process transport, without needing a complete Arch image. */
+   an in-process transport, without needing an Omarchy image. */
 #include "arch_vulkan.h"
 #include "../tools/arch/metal-wire.h"
 #include <TargetConditionals.h>

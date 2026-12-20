@@ -1,6 +1,6 @@
 /* Text moves only in response to a foreground action on the host. A
    guest cannot initiate a pasteboard read or write, even by raising its
-   own completion. The exchange area belongs to this Arch boot alone. */
+   own completion. The exchange area belongs to this Omarchy boot alone. */
 #include "arch_link.h"
 #include "../tools/arch/helper-wire.h"
 #include <stdlib.h>

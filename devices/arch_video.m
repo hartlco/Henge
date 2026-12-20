@@ -1,4 +1,4 @@
-/* Hardware codecs for the Arch VA-API driver. The caller submits one
+/* Hardware codecs for the Omarchy VA-API driver. The caller submits one
    synchronous operation through the dedicated UIO mailbox. All object
    lifetimes, memory limits and hardware selection belong to the host. */
 #import <Foundation/Foundation.h>
@@ -53,7 +53,7 @@ static uint32_t capabilities(void) {
         }
     }
     if (caps && MTLCreateSystemDefaultDevice()) caps |= HVV_VPP;
-    fprintf(stderr, "henge: Arch VA-API VideoToolbox hardware capabilities %#x\n", caps);
+    fprintf(stderr, "henge: Omarchy VA-API VideoToolbox hardware capabilities %#x\n", caps);
     return caps;
 }
 
@@ -96,7 +96,7 @@ static void close_session(HvArchVideo *d, Session *s) {
     if (s->format) CFRelease(s->format);
     for (int i = 0; i < MAX_FRAMES; ++i)
         if (d->frames[i].owner == s->id) drop_frame(d, &d->frames[i]);
-    if (s->count) fprintf(stderr, "henge: Arch video mode %u %ux%u, %lld frames\n", s->mode, s->width, s->height, s->count);
+    if (s->count) fprintf(stderr, "henge: Omarchy video mode %u %ux%u, %lld frames\n", s->mode, s->width, s->height, s->count);
     *s = (Session){0};
 }
 
@@ -188,7 +188,7 @@ static CVPixelBufferRef new_image(Session *s) {
         id<MTLFunction> fn = [lib newFunctionWithName:@"scale_nv12"];
         if (fn) scale = [device newComputePipelineStateWithFunction:fn error:&error];
         if (!scale) {
-            fprintf(stderr, "henge: Arch video scale unavailable: %s\n", error.localizedDescription.UTF8String);
+            fprintf(stderr, "henge: Omarchy video scale unavailable: %s\n", error.localizedDescription.UTF8String);
             return NO;
         }
     }
@@ -259,7 +259,7 @@ static int scale_picture(HvArchVideo *d, Session *s, struct hvv_message *r) {
     if (dst) CVPixelBufferRelease(dst);
     CVPixelBufferRelease(src);
     if (!rc) {
-        if (!s->count) fprintf(stderr, "henge: Arch VA-API Metal scale %ux%u to %ux%u\n", w, h, r->width, r->height);
+        if (!s->count) fprintf(stderr, "henge: Omarchy VA-API Metal scale %ux%u to %ux%u\n", w, h, r->width, r->height);
         ++s->count;
         ++d->scaled;
     }
@@ -380,7 +380,7 @@ static int encode(HvArchVideo *d, Session *s, struct hvv_message *r) {
     if (!rc) rc = failure ?: (result ? annex_b(result, s->mode == HVV_ENC_HEVC, d->exchange->data, r) : -1);
     if (result) CFRelease(result);
     if (!rc) {
-        if (!s->count) fprintf(stderr, "henge: Arch VA-API hardware %s encode %ux%u\n",
+        if (!s->count) fprintf(stderr, "henge: Omarchy VA-API hardware %s encode %ux%u\n",
                                s->mode == HVV_ENC_HEVC ? "HEVC" : "H.264", s->width, s->height);
         ++s->count;
         ++d->encoded;
@@ -480,7 +480,7 @@ static int decode(HvArchVideo *d, Session *s, struct hvv_message *r) {
     if (!rc) rc = keep_frame(d, s, image, r);
     if (image) CVPixelBufferRelease(image);
     if (!rc) {
-        if (!s->count) fprintf(stderr, "henge: Arch VA-API hardware %s decode %ux%u\n",
+        if (!s->count) fprintf(stderr, "henge: Omarchy VA-API hardware %s decode %ux%u\n",
                                s->mode == HVV_DEC_HEVC ? "HEVC" : "H.264", s->width, s->height);
         ++s->count;
         ++d->decoded;
@@ -564,7 +564,7 @@ void hv_arch_video_write(void *opaque, uint64_t off, uint64_t value, unsigned si
         struct hvv_message r;
         memcpy(&r, d->exchange, sizeof r);
         int rc = execute(d, &r);
-        if (rc && rc != -1) fprintf(stderr, "henge: Arch video operation %u returned %d\n", r.operation, rc);
+        if (rc && rc != -1) fprintf(stderr, "henge: Omarchy video operation %u returned %d\n", r.operation, rc);
         r.status = (uint32_t)rc;
         memcpy(d->exchange, &r, sizeof r);
     }
@@ -577,7 +577,7 @@ void hv_arch_video_destroy(HvArchVideo *d) {
         for (unsigned i = 0; i < HVV_MAX_SESSIONS; ++i) close_session(d, &d->sessions[i]);
         if (d->transform) CFRelease(d->transform);
     }
-    if (d->queried) fprintf(stderr, "henge: Arch video encoded=%llu decoded=%llu uploaded=%llu downloaded=%llu scaled=%llu\n",
+    if (d->queried) fprintf(stderr, "henge: Omarchy video encoded=%llu decoded=%llu uploaded=%llu downloaded=%llu scaled=%llu\n",
                             d->encoded, d->decoded, d->uploads, d->downloads, d->scaled);
     pthread_mutex_destroy(&d->lock);
     free(d);

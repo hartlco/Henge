@@ -51,6 +51,6 @@ struct ArchDisplayTests {
                 check(screen, 1210, 834, 1, native: size)
             }
         }
-        print("Arch display sizing, Retina, rotation, Display Zoom, keyboard and limits passed")
+        print("Omarchy display sizing, Retina, rotation, Display Zoom, keyboard and limits passed")
     }
 }

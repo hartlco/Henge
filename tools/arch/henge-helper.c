@@ -1,4 +1,4 @@
-/* A Wayland panel for the Arch and Omarchy guests. Guest counters come from /proc.
+/* A Wayland panel for Omarchy. Guest counters come from /proc.
    The optional helper device supplies host status and clipboard requests. */
 #define _GNU_SOURCE
 #include <gtk/gtk.h>
@@ -56,11 +56,6 @@ static void gpu_reclaim(void) {
 static GtkWidget *menu, *cpu_button, *clock_label, *cpu, *ram, *disk, *uptime, *network, *shared, *terminal, *capture;
 static GtkWidget *display, *graphics, *info, *terminal_button, *files_button, *editor_button, *browser_button;
 static gboolean short_clock;
-static gboolean omarchy;
-
-static const char *guest_name(void) {
-    return omarchy ? "Omarchy" : "Arch Linux";
-}
 
 static const char css[] =
     "* { font-family: 'DejaVu Sans', sans-serif; font-size: 14px; }"
@@ -122,8 +117,7 @@ static gboolean save_capture(gpointer unused) {
     (void)unused;
     if (!share_mounted()) return G_SOURCE_REMOVE;
     GDateTime *now = g_date_time_new_now_local();
-    char *path = g_date_time_format(now, omarchy ? "/home/arch/Shared/Omarchy-%Y-%m-%d-%H%M%S-%f.png"
-                                                 : "/home/arch/Shared/Arch-%Y-%m-%d-%H%M%S-%f.png");
+    char *path = g_date_time_format(now, "/home/arch/Shared/Omarchy-%Y-%m-%d-%H%M%S-%f.png");
     g_date_time_unref(now);
     GError *error = NULL;
     GSubprocess *child = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, &error, "/usr/bin/grim", path, NULL);
@@ -152,7 +146,7 @@ static void power_off_done(GObject *source, GAsyncResult *result, gpointer widge
         !g_subprocess_get_successful(child)) {
         gtk_widget_set_sensitive(widget, TRUE);
         const char *reason = error ? error->message : (message ? g_strstrip(message) : "");
-        char *text = g_strdup_printf("%s couldn’t shut down.\n\n%s", guest_name(),
+        char *text = g_strdup_printf("Omarchy couldn’t shut down.\n\n%s",
             *reason ? reason : "Try Power in Henge’s floating controls.");
         error_message(text);
         g_free(text);
@@ -165,7 +159,7 @@ static void power_off_done(GObject *source, GAsyncResult *result, gpointer widge
 static void power_off(GtkWidget *widget, gpointer data) {
     (void)data;
     GtkWidget *dialog = gtk_message_dialog_new(NULL, GTK_DIALOG_MODAL, GTK_MESSAGE_QUESTION,
-                                               GTK_BUTTONS_NONE, "Shut down %s?", guest_name());
+                                               GTK_BUTTONS_NONE, "Shut down Omarchy?");
     gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),
                                              "Save your work first. This will return you to Henge.");
     gtk_dialog_add_buttons(GTK_DIALOG(dialog), "Cancel", GTK_RESPONSE_CANCEL, "Shut Down", GTK_RESPONSE_ACCEPT, NULL);
@@ -240,7 +234,7 @@ static void toggle_alt_super(GtkCheckMenuItem *item, gpointer path) {
 }
 
 static void add_alt_super(void) {
-    if (!omarchy || !link_registers || !link_registers[HH_ALT_SUPER]) return;
+    if (!link_registers || !link_registers[HH_ALT_SUPER]) return;
     char *path = g_build_filename(g_get_user_config_dir(), "henge-swap-left-alt-super", NULL);
     char *value = NULL;
     gboolean swap = g_file_get_contents(path, &value, NULL, NULL) && !strcmp(value, "1\n");
@@ -345,7 +339,7 @@ static void fit_panel(GdkMonitor *monitor, GParamSpec *property, gpointer unused
     (void)unused;
     GdkRectangle area;
     gdk_monitor_get_geometry(monitor, &area);
-    fit_menu(area.height < (omarchy ? 710 : 670));
+    fit_menu(area.height < 710);
     short_clock = area.width < 840;
     gtk_widget_set_visible(editor_button, area.width >= 700);
     gtk_widget_set_visible(files_button, area.width >= 630);
@@ -374,7 +368,7 @@ static gboolean update(gpointer unused) {
                 if (strcmp(gtk_button_get_label(GTK_BUTTON(cpu_button)), text))
                     gtk_button_set_label(GTK_BUTTON(cpu_button), text);
                 int cores = get_nprocs();
-                label(cpu, "%s CPU    %.0f%%  ·  %d %s", omarchy ? "Omarchy" : "Arch",
+                label(cpu, "Omarchy CPU    %.0f%%  ·  %d %s",
                       MAX(used, 0.0), cores, cores == 1 ? "core" : "cores");
             }
             previous = total;
@@ -412,10 +406,8 @@ int main(int argc, char **argv) {
     }
     gtk_init(&argc, &argv);
     if (!gtk_layer_is_supported()) return 1;
-    /* Henge's Omarchy session also exports OMARCHY_PATH on its recovery
-       desktop. Only Hyprland runs the shell that handles omarchy-menu. */
-    omarchy = !g_strcmp0(g_getenv("OMARCHY_PATH"), "/usr/share/omarchy");
-    gboolean hyprland = omarchy && !g_strcmp0(g_getenv("XDG_CURRENT_DESKTOP"), "Hyprland");
+    /* Only the Hyprland session runs the shell that handles omarchy-menu. */
+    gboolean hyprland = !g_strcmp0(g_getenv("XDG_CURRENT_DESKTOP"), "Hyprland");
     GtkCssProvider *style = gtk_css_provider_new();
     gtk_css_provider_load_from_data(style, css, -1, NULL);
     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(), GTK_STYLE_PROVIDER(style),
@@ -451,8 +443,7 @@ int main(int argc, char **argv) {
     menu = gtk_menu_new();
     gtk_widget_set_name(menu, "helper");
     gtk_menu_attach_to_widget(GTK_MENU(menu), bar, NULL);
-    if (omarchy) item(hyprland ? "Omarchy  ·  Hyprland" : "Omarchy  ·  Recovery", NULL);
-    else item("Arch Linux ARM  ·  Wayland", NULL);
+    item(hyprland ? "Omarchy  ·  Hyprland" : "Omarchy  ·  Recovery", NULL);
     separator();
     shared = item("Open Shared Folder", "/usr/bin/thunar /home/arch/Shared");
     terminal = item("Terminal in Shared", "/usr/bin/foot --working-directory=/home/arch/Shared");
@@ -488,7 +479,7 @@ int main(int argc, char **argv) {
     battery = item("Battery", NULL);
     temperature = item("Thermal state", NULL);
     separator();
-    GtkWidget *power = item(omarchy ? "Shut Down Omarchy…" : "Shut Down Arch Linux…", NULL);
+    GtkWidget *power = item("Shut Down Omarchy…", NULL);
     gtk_widget_set_sensitive(power, TRUE);
     g_signal_connect(power, "activate", G_CALLBACK(power_off), NULL);
     gtk_widget_show_all(menu);

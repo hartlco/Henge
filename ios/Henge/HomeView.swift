@@ -11,7 +11,7 @@ struct HomeView: View {
     @State private var picking = false
     @State private var jitReady = JITBootstrap.ready
     @State private var chosen: UUID?
-    @State private var linux: LinuxGuest?
+    @State private var showOmarchy = false
 
     /// The Mac on show: the one picked, or the one used last.
     private var mac: VirtualMac? {
@@ -23,21 +23,18 @@ struct HomeView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 14) {
-                    if !ArchInstaller.bundled.isEmpty {
-                        Picker("Operating system", selection: $linux) {
-                            Text("macOS").tag(LinuxGuest?.none)
-                            ForEach(ArchInstaller.bundled, id: \.guest) { item in
-                                Text(item.guest.name).tag(Optional(item.guest))
-                            }
+                    if OmarchyInstaller.bundled != nil {
+                        Picker("Operating system", selection: $showOmarchy) {
+                            Text("macOS").tag(false)
+                            Text("Omarchy").tag(true)
                         }
                         .pickerStyle(.segmented)
                     }
                     notices
-                    if let selected = ArchInstaller.bundled.first(where: { $0.guest == linux }) {
-                        ArchCard(installer: selected, jitReady: jitReady,
-                                 jitNote: JITBootstrap.lastFailure ?? jit.automaticDescription,
-                                 start: { running = .linux(selected, $0) }, turnOnJIT: { jit.enable() })
-                            .id(selected.guest)
+                    if showOmarchy, let selected = OmarchyInstaller.bundled {
+                        OmarchyCard(installer: selected, jitReady: jitReady,
+                                    jitNote: JITBootstrap.lastFailure ?? jit.automaticDescription,
+                                    start: { running = .omarchy(selected, $0) }, turnOnJIT: { jit.enable() })
                             .id(running == nil)
                             .disabled(machines.exporting != nil || installer.busy)
                     } else if let mac {

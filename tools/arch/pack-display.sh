@@ -1,6 +1,6 @@
 #!/bin/bash
-# Called in the same arm64 builder as build-wlroots.sh. Make an optional
-# boot-time display bundle for both published installer device trees.
+# Called in the same arm64 builder as build-wlroots.sh. Build the boot
+# overlay for the device tree shipped in the Omarchy installer.
 set -euo pipefail
 src=/work/guest
 out=/out/display
@@ -28,19 +28,11 @@ touch -d @0 . dev newroot init libwlroots-0.20.so henge-helper labwc libgallium.
 find . -print0 | LC_ALL=C sort -z | cpio --null --quiet --reproducible -o -H newc | gzip -n -9 > "$out/display.cpio.gz"
 size=$(stat -c %s "$out/display.cpio.gz")
 (( size <= 8 * 1024 * 1024 ))
-# Base trees remain unchanged on disk. Switch only when the installed tree
-# exactly matches one used to generate this pair. SPI 6 is reserved by Henge.
-for version in 1 2; do
-    if [[ $version == 1 ]]; then
-        sed '/    vulkan@30230000 {/,/^    };/d' "$src/henge.dts" > base.dts
-    else
-        cp "$src/henge.dts" base.dts
-    fi
-    dtc -I dts -O dtb -o base.dtb base.dts
-    hash=$(sha256sum base.dtb | cut -d' ' -f1)
-    tree="$out/$hash.dtb"
-    cp base.dtb "$tree"
-    fdtput -t x "$tree" /chosen linux,initrd-start 0 76000000
-    fdtput -t x "$tree" /chosen linux,initrd-end 0 "$(printf '%x' $((0x76000000 + size)))"
-    fdtput -t i "$tree" /graphics@30200000 interrupts 0 6 4
-done
+# Match only the unmodified board, without rewriting the installed tree.
+dtc -I dts -O dtb -o base.dtb "$src/henge.dts"
+hash=$(sha256sum base.dtb | cut -d' ' -f1)
+tree="$out/$hash.dtb"
+cp base.dtb "$tree"
+fdtput -t x "$tree" /chosen linux,initrd-start 0 76000000
+fdtput -t x "$tree" /chosen linux,initrd-end 0 "$(printf '%x' $((0x76000000 + size)))"
+fdtput -t i "$tree" /graphics@30200000 interrupts 0 6 4

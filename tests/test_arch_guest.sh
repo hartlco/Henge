@@ -1,5 +1,5 @@
 #!/bin/bash
-# Developer smoke test, run manually inside a disposable Arch desktop.
+# Developer smoke test, run manually inside a disposable Omarchy desktop.
 # The build scripts do not install this test. All generated media stays
 # under a private temporary directory and all audio samples are silent.
 set -euo pipefail
@@ -20,7 +20,7 @@ if (( $# )); then
     (( available < requested && available > requested - 512 * 1024 ))
     echo "Booted with $1 CPUs and $available KiB usable of $2 GiB"
 fi
-# The boot-time compatibility mount on the two original images must be
+# The boot-time compatibility mount on the stock Omarchy image must be
 # gone before pacman or any application opens the installed compositor.
 if findmnt -rn --mountpoint /usr/bin/labwc; then
     echo "Temporary labwc mount still active after Wayland startup" >&2
@@ -95,4 +95,4 @@ test "$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of
 cp small.mp4 keep.mp4
 if henge-video hevc.mp4 small.mp4 2>refused; then exit 1; fi
 test "$(sha256sum <small.mp4)" = "$(sha256sum <keep.mp4)"
-echo "Arch desktop, hardware decode, encode, scaling and overwrite protection passed"
+echo "Omarchy desktop, hardware decode, encode, scaling and overwrite protection passed"

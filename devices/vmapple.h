@@ -48,7 +48,7 @@
 #define VMAPPLE_PCIE_MMIO  0x50000000ull
 #define VMAPPLE_MEM        0x70000000ull
 
-/* The released Arch kernels support four CPUs. Keep the original 2 GiB
+/* The Omarchy kernel supports four CPUs. Keep the original 2 GiB
    bank (including the display and helper pages) at its published address.
    Extra RAM starts above the Vulkan device, even when it is disabled. */
 #define HV_LINUX_RAM_MB 2048
@@ -113,7 +113,7 @@ typedef struct HvVmapple {
     int prefault_started;
     void (*poll)(void);      /* extra device work on the CPU thread each tick (Mac PVG) */
 
-    /* Arch-only tail, excluded from the Mac Pause file layout. Keep
+    /* Omarchy-only tail, excluded from the Mac Pause file layout. Keep
        additions to the Mac above this boundary (host/snapshot.c). */
     int linux_guest;
     HvWayland *wayland;

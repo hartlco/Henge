@@ -219,7 +219,7 @@ uint32_t henge_vm_display_hz(void);
 int henge_vm_sound_running(void);
 int henge_vm_shared_file_open(uint64_t device, uint64_t inode);
 int henge_vm_boot_display(const uint8_t **pixels, int *width, int *height, int *stride);
-/* Compare against the last Arch frame while the caller owns its pixels.
+/* Compare against the last Omarchy frame while the caller owns its pixels.
    0 returns a new copy, 1 means unchanged, -1 means no running display. */
 int henge_vm_arch_frame(const uint8_t *previous, size_t bytes, const uint8_t **pixels, int *width, int *height, int *stride);
 void henge_vm_free_display(const uint8_t *pixels);

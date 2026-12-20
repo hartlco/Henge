@@ -1,4 +1,4 @@
-/* Vulkan for Arch Linux ARM. A guest ICD owns Linux presentation and
+/* Vulkan for the Omarchy guest. A guest ICD owns Linux presentation and
    descriptor templates. Only decoded, typed Vulkan calls reach MoltenVK.
    No device is opened until a guest application actually uses the ICD. */
 #import <Foundation/Foundation.h>
@@ -232,7 +232,7 @@ static void close_client(Client *c) {
         }
     }
     if (c->instance) vkDestroyInstance(c->instance, NULL);
-    if (c->calls) fprintf(stderr, "henge: Arch Vulkan%s calls=%llu submits=%llu draws=%llu dispatches=%llu\n",
+    if (c->calls) fprintf(stderr, "henge: Omarchy Vulkan%s calls=%llu submits=%llu draws=%llu dispatches=%llu\n",
                           c->zink ? " (OpenGL/Zink)" : "", c->calls, c->submissions, c->draws, c->dispatches);
     free(c->objects);
     free(c->snapshot);
@@ -301,7 +301,7 @@ static VkResult open_client(Client *c, struct hvk_exchange *mail, bool zink) {
     if (!++c->serial) ++c->serial;
     mail->serial = c->serial;
     atomic_fetch_or(&c->gpu->active, 1u << (unsigned)(c - c->gpu->clients));
-    fprintf(stderr, "henge: Arch %s on Metal (%s), Vulkan %u.%u\n", c->zink ? "OpenGL via Zink" : "Vulkan",
+    fprintf(stderr, "henge: Omarchy %s on Metal (%s), Vulkan %u.%u\n", c->zink ? "OpenGL via Zink" : "Vulkan",
             c->properties.deviceName, VK_VERSION_MAJOR(c->properties.apiVersion), VK_VERSION_MINOR(c->properties.apiVersion));
     return VK_SUCCESS;
 }
@@ -794,7 +794,7 @@ void hv_arch_vulkan_write(void *opaque, uint64_t off, uint64_t value, unsigned s
             if (reap) close_client(c);
             else mail->result = execute(c, mail);
         } @catch (NSException *exception) {
-            fprintf(stderr, "henge: Arch Vulkan device error: %s\n", exception.name.UTF8String);
+            fprintf(stderr, "henge: Omarchy Vulkan device error: %s\n", exception.name.UTF8String);
             c->broken = true;
             mail->result = VK_ERROR_DEVICE_LOST;
         }

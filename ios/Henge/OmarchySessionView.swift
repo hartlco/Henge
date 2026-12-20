@@ -3,31 +3,19 @@ import Metal
 import QuartzCore
 import UniformTypeIdentifiers
 
-struct ArchCard: View {
-    let installer: ArchInstaller
+struct OmarchyCard: View {
+    let installer: OmarchyInstaller
     let jitReady: Bool
     let jitNote: String
-    let start: (ArchInstaller.Source?) -> Void
+    let start: (OmarchyInstaller.Source?) -> Void
     let turnOnJIT: () -> Void
-    private var guest: LinuxGuest { installer.guest }
-    @AppStorage private var soundEnabled: Bool
-    @AppStorage private var retina: Bool
+    @AppStorage(OmarchyResources.soundKey) private var soundEnabled = true
+    @AppStorage(OmarchyResources.retinaKey) private var retina = true
     @State private var picking = false
     @State private var discarding = false
     @State private var problem: String?
     @State private var received: Int64 = 0
     @State private var desktop: UIImage?
-
-    init(installer: ArchInstaller, jitReady: Bool, jitNote: String,
-         start: @escaping (ArchInstaller.Source?) -> Void, turnOnJIT: @escaping () -> Void) {
-        self.installer = installer
-        self.jitReady = jitReady
-        self.jitNote = jitNote
-        self.start = start
-        self.turnOnJIT = turnOnJIT
-        _soundEnabled = AppStorage(wrappedValue: true, installer.guest.soundKey)
-        _retina = AppStorage(wrappedValue: installer.guest.defaultRetina, installer.guest.retinaKey)
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -41,7 +29,7 @@ struct ArchCard: View {
             }
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text(guest == .arch ? "Arch Linux ARM" : "Omarchy").font(.title2.bold()).foregroundStyle(Desk.text)
+                    Text("Omarchy").font(.title2.bold()).foregroundStyle(Desk.text)
                     Spacer()
                     Text("Experimental")
                         .font(.caption.weight(.semibold))
@@ -49,12 +37,12 @@ struct ArchCard: View {
                         .padding(.horizontal, 10).padding(.vertical, 5)
                         .background(Desk.accentLight.opacity(0.13), in: Capsule())
                 }
-                Text(guest == .arch ? "Wayland · Metal" : "Hyprland · Wayland · Metal")
+                Text("Hyprland · Wayland · Metal")
                     .font(.subheadline).foregroundStyle(Desk.dim)
             }
-            ArchResourceSettings(guest: guest)
+            OmarchyResourceSettings()
             if Device.isPad {
-                ArchDisplaySettings(guest: guest, retina: $retina)
+                OmarchyDisplaySettings(retina: $retina)
                     .foregroundStyle(Desk.text)
             }
             Toggle(isOn: $soundEnabled) {
@@ -69,7 +57,7 @@ struct ArchCard: View {
                 Text(jitNote).font(.footnote).foregroundStyle(Desk.dim)
                 Button("Turn On JIT", action: turnOnJIT).buttonStyle(DeskButtonStyle())
             } else {
-                Button { start(nil) } label: { Label("Start \(guest.name)", systemImage: "play.fill") }
+                Button { start(nil) } label: { Label("Start Omarchy", systemImage: "play.fill") }
                     .buttonStyle(DeskButtonStyle())
             }
         }
@@ -84,7 +72,7 @@ struct ArchCard: View {
             catch CocoaError.userCancelled { }
             catch { problem = error.localizedDescription }
         }
-        .alert(guest.name, isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
+        .alert("Omarchy", isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
             Button("OK") { problem = nil }
         } message: { Text(problem ?? "") }
         .confirmationDialog("Remove the downloaded installer data?", isPresented: $discarding, titleVisibility: .visible) {
@@ -96,12 +84,10 @@ struct ArchCard: View {
             }
         }
         VStack(alignment: .leading, spacing: 12) {
-            Label("\(guest.shortName) has its own 8 GiB disk. It grows as you use it.", systemImage: "internaldrive")
+            Label("Omarchy has its own 8 GiB disk. It grows as you use it.", systemImage: "internaldrive")
             Label("Open Shared from the Henge menu or in Files under Henge → Shared.", systemImage: "folder")
-            Label("Shut down \(guest.shortName) to switch machines. A paused Mac stays saved.", systemImage: "power")
-            if guest == .omarchy {
-                Label("Super + Space opens the Omarchy menu. Super + Enter opens Terminal. To use left Option for Super, choose Henge → Swap Left Alt and Super.", systemImage: "keyboard")
-            }
+            Label("Shut down Omarchy to switch machines. A paused Mac stays saved.", systemImage: "power")
+            Label("Super + Space opens the Omarchy menu. Super + Enter opens Terminal. To use left Option for Super, choose Henge → Swap Left Alt and Super.", systemImage: "keyboard")
         }
         .font(.subheadline)
         .foregroundStyle(Desk.dim)
@@ -112,13 +98,13 @@ struct ArchCard: View {
     @ViewBuilder private var setup: some View {
         let size = ByteText.string(installer.manifest.bytes)
         Text(installer.hasDisk
-             ? "Restore the missing \(guest.shortName) startup files. Your existing disk will be kept."
-             : "Allow \(guest.setupGiB) GiB of free space. You can install \(guest.shortName) before turning on JIT.")
+             ? "Restore the missing Omarchy startup files. Your existing disk will be kept."
+             : "Allow \(OmarchyInstaller.setupGiB) GiB of free space. You can install Omarchy before turning on JIT.")
             .font(.footnote).foregroundStyle(Desk.dim)
         if installer.manifest.url != nil {
             Button { start(.download) } label: {
                 if received >= installer.manifest.bytes {
-                    Label("Finish Installing \(guest.name)", systemImage: "internaldrive")
+                    Label("Finish Installing Omarchy", systemImage: "internaldrive")
                 } else if received > 0 {
                     Label("Resume Download", systemImage: "arrow.down.circle")
                 } else {
@@ -143,26 +129,26 @@ struct ArchCard: View {
     }
 }
 
-struct ArchSessionView: View {
-    let source: ArchInstaller.Source?
+struct OmarchySessionView: View {
+    let source: OmarchyInstaller.Source?
     let close: () -> Void
     @Environment(\.scenePhase) private var scenePhase
-    @State private var session: ArchSession
+    @State private var session: OmarchySession
 
-    init(installer: ArchInstaller, source: ArchInstaller.Source?, close: @escaping () -> Void) {
+    init(installer: OmarchyInstaller, source: OmarchyInstaller.Source?, close: @escaping () -> Void) {
         self.source = source
         self.close = close
-        _session = State(initialValue: ArchSession(installer: installer))
+        _session = State(initialValue: OmarchySession(installer: installer))
     }
 
     var body: some View {
         VStack(spacing: 0) {
             switch session.phase {
             case .preparing, .installing, .starting:
-                ArchFirstStart(session: session)
+                OmarchyFirstStart(session: session)
             case .failed(let reason):
                 ContentUnavailableView {
-                    Label(source == nil ? "\(session.guest.name) couldn’t start" : "\(session.guest.name) couldn’t be installed",
+                    Label(source == nil ? "Omarchy couldn’t start" : "Omarchy couldn’t be installed",
                           systemImage: "exclamationmark.triangle")
                 } description: {
                     Text(reason)
@@ -170,7 +156,7 @@ struct ArchSessionView: View {
                     Button("Back to Machines", action: close).buttonStyle(.borderedProminent)
                 }
             case .running, .paused, .stopping:
-                ArchConsole(session: session, active: scenePhase == .active)
+                OmarchyConsole(session: session, active: scenePhase == .active)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -188,16 +174,9 @@ struct ArchSessionView: View {
     }
 }
 
-private struct ArchResourceSettings: View {
-    let guest: LinuxGuest
-    @AppStorage private var memoryGB: Int
-    @AppStorage private var cpus: Int
-
-    init(guest: LinuxGuest) {
-        self.guest = guest
-        _memoryGB = AppStorage(wrappedValue: ArchResources.defaultMemoryGB, guest.memoryKey)
-        _cpus = AppStorage(wrappedValue: ArchResources.defaultCPUs, guest.cpuKey)
-    }
+private struct OmarchyResourceSettings: View {
+    @AppStorage(OmarchyResources.memoryKey) private var memoryGB = OmarchyResources.defaultMemoryGB
+    @AppStorage(OmarchyResources.cpuKey) private var cpus = OmarchyResources.defaultCPUs
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -215,31 +194,31 @@ private struct ArchResourceSettings: View {
             .font(.subheadline)
             .foregroundStyle(Desk.text)
             if memoryGB > Device.suggestedRAMGB {
-                Text("Above \(Device.suggestedRAMGB) GB, this \(Device.name) may close Henge when \(guest.shortName) gets busy.")
+                Text("Above \(Device.suggestedRAMGB) GB, this \(Device.name) may close Henge when Omarchy gets busy.")
                     .font(.footnote)
                     .foregroundStyle(Desk.warn)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
         .onAppear {
-            let settings = ArchResources(memoryGB: memoryGB, cpus: cpus)
+            let settings = OmarchyResources(memoryGB: memoryGB, cpus: cpus)
             if settings.memoryGB != memoryGB { memoryGB = settings.memoryGB }
             if settings.cpus != cpus { cpus = settings.cpus }
         }
     }
 
     private var memory: some View {
-        ArchResourceStepper(title: "Memory", value: $memoryGB, range: ArchResources.memoryChoices,
-                            display: "\(memoryGB) GB", identifier: guest.rawValue + ".memory")
+        OmarchyResourceStepper(title: "Memory", value: $memoryGB, range: OmarchyResources.memoryChoices,
+                            display: "\(memoryGB) GB", identifier: "omarchy.memory")
     }
 
     private var processors: some View {
-        ArchResourceStepper(title: "CPUs", value: $cpus, range: ArchResources.cpuChoices,
-                            display: "\(cpus)", identifier: guest.rawValue + ".cpus")
+        OmarchyResourceStepper(title: "CPUs", value: $cpus, range: OmarchyResources.cpuChoices,
+                            display: "\(cpus)", identifier: "omarchy.cpus")
     }
 }
 
-private struct ArchResourceStepper: View {
+private struct OmarchyResourceStepper: View {
     let title: LocalizedStringKey
     @Binding var value: Int
     let range: ClosedRange<Int>
@@ -259,8 +238,7 @@ private struct ArchResourceStepper: View {
     }
 }
 
-private struct ArchDisplaySettings: View {
-    let guest: LinuxGuest
+private struct OmarchyDisplaySettings: View {
     @Binding var retina: Bool
 
     var body: some View {
@@ -270,7 +248,7 @@ private struct ArchDisplaySettings: View {
                     .font(.subheadline)
             }
             .tint(Desk.accentLight)
-            Text("Render \(guest.shortName) at your iPad’s native resolution. Sharper text uses more memory and power.")
+            Text("Render Omarchy at your iPad’s native resolution. Sharper text uses more memory and power.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -278,8 +256,8 @@ private struct ArchDisplaySettings: View {
     }
 }
 
-private struct ArchConsole: View {
-    let session: ArchSession
+private struct OmarchyConsole: View {
+    let session: OmarchySession
     let active: Bool
     @State private var typing = false
     @State private var confirmingPower = false
@@ -291,18 +269,9 @@ private struct ArchConsole: View {
     @State private var anchor: UnitPoint?
     @State private var manual = false
     @State private var showHint = false
-    private var guest: LinuxGuest { session.guest }
-    @AppStorage private var hintsShown: Int
-    @AppStorage private var capturePointer: Bool
-    @AppStorage private var retina: Bool
-
-    init(session: ArchSession, active: Bool) {
-        self.session = session
-        self.active = active
-        _hintsShown = AppStorage(wrappedValue: 0, session.guest.hintsKey)
-        _capturePointer = AppStorage(wrappedValue: true, session.guest.pointerKey)
-        _retina = AppStorage(wrappedValue: session.guest.defaultRetina, session.guest.retinaKey)
-    }
+    @AppStorage(OmarchyResources.hintsKey) private var hintsShown = 0
+    @AppStorage(OmarchyResources.pointerKey) private var capturePointer = true
+    @AppStorage(OmarchyResources.retinaKey) private var retina = true
 
     private var canHide: Bool { !session.resumeFailed && session.phase != .stopping }
     private var pointerEnabled: Bool {
@@ -314,14 +283,14 @@ private struct ArchConsole: View {
         ZStack {
             if session.resumeFailed {
                 ContentUnavailableView {
-                    Label("\(guest.name) is paused", systemImage: "pause.circle")
+                    Label("Omarchy is paused", systemImage: "pause.circle")
                 } description: {
                     Text("Henge couldn’t resume the guest. Its memory is still available.")
                 } actions: {
                     Button("Try Again") { session.retryResume() }
                 }
             } else {
-                ArchScreen(guest: guest, retina: retina, active: active && session.phase != .paused,
+                OmarchyScreen(retina: retina, active: active && session.phase != .paused,
                            checkControls: checkControls,
                            pointerEnabled: pointerEnabled, capture: capturePointer && hidden && !typing,
                            reveal: { setHidden(false) })
@@ -333,10 +302,10 @@ private struct ArchConsole: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay(alignment: .top) {
             if !hidden || !canHide {
-                ArchFloatingControls(anchor: $anchor) { buttons }
+                OmarchyFloatingControls(anchor: $anchor) { buttons }
                     .transition(.opacity)
             } else if showHint {
-                Text("Open Henge in \(guest.shortName) or tap with four fingers to show controls")
+                Text("Open Henge in Omarchy or tap with four fingers to show controls")
                     .font(.subheadline.weight(.medium))
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 18).padding(.vertical, 10)
@@ -352,13 +321,13 @@ private struct ArchConsole: View {
         .onChange(of: active) { _, value in
             if !value { clipboard = false; displaySettings = false }
         }
-        .alert("Force stop \(guest.name)?", isPresented: $confirmingForce) {
+        .alert("Force stop Omarchy?", isPresented: $confirmingForce) {
             Button("Force Stop", role: .destructive) { session.forceStop() }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Unsaved work will be lost and files being written may be damaged.")
         }
-        .alert("Using \(guest.name)", isPresented: $explainingInput) {
+        .alert("Using Omarchy", isPresented: $explainingInput) {
             if Device.isPad {
                 Button(capturePointer ? "Follow iPad Pointer" : "Capture in Full Screen") {
                     capturePointer.toggle()
@@ -371,16 +340,14 @@ private struct ArchConsole: View {
     }
 
     private var inputHelp: String {
-        var help = "Use the Henge menu in \(guest.shortName) to show or hide these controls. A four-finger tap brings them back. Drag the handle to move them."
+        var help = "Use the Henge menu in Omarchy to show or hide these controls. A four-finger tap brings them back. Drag the handle to move them."
         if Device.isPad {
             help += capturePointer
                 ? "\n\nIn full screen, hiding the controls captures your mouse or trackpad. If the pointer gets stuck, choose Follow iPad Pointer."
-                : "\n\n\(guest.shortName) follows your iPad pointer, even with the controls hidden. Capture keeps the pointer inside \(guest.shortName) in full screen."
+                : "\n\nOmarchy follows your iPad pointer, even with the controls hidden. Capture keeps the pointer inside Omarchy in full screen."
         }
         help += "\n\nSlide one finger to move the pointer. Tap to click, hold to drag, and use two fingers to scroll or tap for a right-click."
-        return help + (guest == .omarchy
-            ? "\n\nClick Omarchy next to Henge or press Super + Space for the menu. Super + Enter opens Terminal. Choose Henge → Swap Left Alt and Super to use left Option for Super and left Command for Alt."
-            : "\n\nPress Control, Alt and T to open a terminal.")
+        return help + "\n\nClick Omarchy next to Henge or press Super + Space for the menu. Super + Enter opens Terminal. Choose Henge → Swap Left Alt and Super to use left Option for Super and left Command for Alt."
     }
 
     // Reuse the screen's existing checks. An explicit choice while Linux
@@ -423,13 +390,13 @@ private struct ArchConsole: View {
             control("Text clipboard", icon: "doc.on.clipboard") { clipboard = true }
                 .disabled(session.phase != .running)
                 .popover(isPresented: $clipboard) {
-                    ArchClipboard(guest: guest)
+                    OmarchyClipboard()
                         .presentationCompactAdaptation(.popover)
                 }
             if Device.isPad {
                 control("Display settings", icon: "display") { displaySettings = true }
                     .popover(isPresented: $displaySettings) {
-                        ArchDisplaySettings(guest: guest, retina: $retina)
+                        OmarchyDisplaySettings(retina: $retina)
                             .labelStyle(.titleAndIcon)
                             .foregroundStyle(.primary)
                             .frame(idealWidth: 280)
@@ -442,14 +409,14 @@ private struct ArchConsole: View {
         }
         control("Power", icon: "power") { confirmingPower = true }
             .foregroundStyle(Desk.bad)
-            .confirmationDialog(guest.name, isPresented: $confirmingPower, titleVisibility: .visible) {
+            .confirmationDialog("Omarchy", isPresented: $confirmingPower, titleVisibility: .visible) {
                 if !session.resumeFailed {
-                    Button("Shut Down \(guest.name)") { session.shutDown() }
+                    Button("Shut Down Omarchy") { session.shutDown() }
                 }
                 Button("Force Stop…", role: .destructive) { confirmingForce = true }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Save your work before shutting down. Henge returns to Machines when \(guest.shortName) finishes.")
+                Text("Save your work before shutting down. Henge returns to Machines when Omarchy finishes.")
             }
     }
 
@@ -462,7 +429,7 @@ private struct ArchConsole: View {
     }
 }
 
-private struct ArchFloatingControls<Content: View>: View {
+private struct OmarchyFloatingControls<Content: View>: View {
     @Binding var anchor: UnitPoint?
     @ViewBuilder let content: () -> Content
     @State private var width: CGFloat = 0
@@ -505,8 +472,7 @@ private struct ArchFloatingControls<Content: View>: View {
 
 /// No background reads. A transfer runs only while this control is visible.
 /// Sending text changes the Wayland selection without typing or pressing Return.
-private struct ArchClipboard: View {
-    let guest: LinuxGuest
+private struct OmarchyClipboard: View {
     @State private var transfer: Task<Void, Never>?
     @State private var message: String?
     @Environment(\.scenePhase) private var scenePhase
@@ -518,7 +484,7 @@ private struct ArchClipboard: View {
                 PasteButton(payloadType: String.self) { values in
                     if let text = values.first { begin(text) }
                 }
-                Button("Copy from \(guest.shortName)") { begin(nil) }
+                Button("Copy from Omarchy") { begin(nil) }
                     .buttonStyle(.bordered)
             }
             .disabled(transfer != nil)
@@ -526,7 +492,7 @@ private struct ArchClipboard: View {
             if transfer != nil {
                 ProgressView().frame(maxWidth: .infinity)
             } else {
-                Text(message ?? "Use Paste to put text on the \(guest.shortName) clipboard.").font(.footnote).foregroundStyle(.primary)
+                Text(message ?? "Use Paste to put text on the Omarchy clipboard.").font(.footnote).foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -546,7 +512,7 @@ private struct ArchClipboard: View {
         }
         let ticket = henge_vm_arch_clipboard_begin(text)
         guard ticket != 0 else {
-            message = "Wait for the Henge menu in \(guest.shortName), then try again."
+            message = "Wait for the Henge menu in Omarchy, then try again."
             return
         }
         transfer = Task { @MainActor in
@@ -564,26 +530,26 @@ private struct ArchClipboard: View {
                 }
                 defer { free(response) }
                 if result == 1, text != nil {
-                    message = "Ready in \(guest.shortName). Press Ctrl‑V, or Ctrl‑Shift‑V in Terminal."
+                    message = "Ready in Omarchy. Press Ctrl‑V, or Ctrl‑Shift‑V in Terminal."
                 } else if result == 1, let response, let value = String(validatingUTF8: response) {
                     UIPasteboard.general.string = value
-                    message = "Copied from \(guest.shortName). You can paste in another app."
+                    message = "Copied from Omarchy. You can paste in another app."
                 } else if result == -2 {
-                    message = "Copy some text in \(guest.shortName) first."
+                    message = "Copy some text in Omarchy first."
                 } else if result == -3 {
                     message = "Choose plain text up to 1 MiB."
                 } else {
-                    message = "Couldn’t transfer text. Try again with the \(guest.shortName) desktop open."
+                    message = "Couldn’t transfer text. Try again with the Omarchy desktop open."
                 }
                 return
             }
-            message = "\(guest.shortName) didn’t respond. Check the Henge menu and try again."
+            message = "Omarchy didn’t respond. Check the Henge menu and try again."
         }
     }
 }
 
-private struct ArchFirstStart: View {
-    let session: ArchSession
+private struct OmarchyFirstStart: View {
+    let session: OmarchySession
 
     var body: some View {
         VStack(spacing: 18) {
@@ -593,7 +559,7 @@ private struct ArchFirstStart: View {
                 Text("Keep Henge open until installation finishes.")
                     .multilineTextAlignment(.center).foregroundStyle(.secondary)
             } else {
-                Text("Starting \(session.guest.name)").font(.title2.bold())
+                Text("Starting Omarchy").font(.title2.bold())
                 ProgressView()
             }
             Button("Cancel") { session.cancel() }
@@ -603,13 +569,13 @@ private struct ArchFirstStart: View {
         .frame(maxWidth: 420)
     }
 
-    @ViewBuilder private func progress(_ update: ArchInstaller.Progress) -> some View {
+    @ViewBuilder private func progress(_ update: OmarchyInstaller.Progress) -> some View {
         switch update {
         case .preparing:
-            Text("Preparing to install \(session.guest.name)").font(.title2.bold())
+            Text("Preparing to install Omarchy").font(.title2.bold())
             ProgressView()
         case let .downloading(received, total):
-            Text("Downloading \(session.guest.name)").font(.title2.bold())
+            Text("Downloading Omarchy").font(.title2.bold())
             ProgressView(value: Double(received), total: Double(total))
             Text("\(ByteText.string(received)) of \(ByteText.string(total))").monospacedDigit()
             Text("You can cancel now and resume the download later.").foregroundStyle(.secondary)
@@ -618,9 +584,9 @@ private struct ArchFirstStart: View {
         case let .verifying(fraction):
             step("Checking the download", fraction)
         case let .extracting(fraction):
-            step("Unpacking \(session.guest.name)", fraction)
+            step("Unpacking Omarchy", fraction)
         case let .disk(fraction):
-            step("Preparing the \(session.guest.shortName) disk", fraction)
+            step("Preparing the Omarchy disk", fraction)
         }
     }
 
@@ -729,8 +695,7 @@ private actor ArchFrameSource {
     }
 }
 
-private struct ArchScreen: View {
-    let guest: LinuxGuest
+private struct OmarchyScreen: View {
     let retina: Bool
     let active: Bool
     let checkControls: () -> Void
@@ -763,11 +728,11 @@ private struct ArchScreen: View {
                 if let image {
                     Image(decorative: image, scale: 1).resizable().interpolation(.medium).scaledToFit()
                 } else {
-                    ProgressView("Starting \(guest.name)…")
+                    ProgressView("Starting Omarchy…")
                 }
             }
         }
-        .accessibilityLabel("\(guest.name) desktop")
+        .accessibilityLabel("Omarchy desktop")
         .overlay { ArchTrackpad(metal: metal, retina: retina, reveal: reveal) }
         .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
         .task(id: focus) {

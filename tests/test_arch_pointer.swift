@@ -53,6 +53,6 @@ struct ArchPointerTests {
         motion = PhysicalMouseMotion()
         let step = motion.move(-5, 2, speed: 2)
         precondition(step?.0 == -10 && step?.1 == -4)
-        print("PASS: Arch pointer lock, screen mapping, edge drags and raw motion")
+        print("PASS: Omarchy pointer lock, screen mapping, edge drags and raw motion")
     }
 }

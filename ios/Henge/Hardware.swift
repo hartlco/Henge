@@ -196,7 +196,7 @@ final class HardwareMouse {
     private var scrollScale: Float = 1
     private var twoFingerScroll = false
     /// nil for macOS. An unlocked iPad uses only the UIKit events over
-    /// the Arch desktop, so a click on the controls stays in Henge.
+    /// the Omarchy desktop, so a click on the controls stays in Henge.
     private(set) var archPointer: ArchPointer?
     private var captureArch = false
     private var archButtons: UIEvent.ButtonMask = []
@@ -272,7 +272,7 @@ final class HardwareMouse {
         guard next != archPointer else { return }
         releaseButtons()
         self.archPointer = next
-        HengeLog.log("input", "Arch pointer \(next.rawValue), capture requested \(captureArch)")
+        HengeLog.log("input", "Omarchy pointer \(next.rawValue), capture requested \(captureArch)")
     }
 
     /// A UIKit press supplies the position and button mask together.

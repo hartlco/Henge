@@ -1,24 +1,19 @@
 import Foundation
 import UIKit
 
-extension ArchInstaller {
+extension OmarchyInstaller {
     static let bundled = available(in: Bundle.main.bundleURL, support: .applicationSupportDirectory)
 
-    var preview: URL {
-        Bundle.main.bundleURL.appendingPathComponent(guest.folder)
-            .appendingPathComponent(guest == .arch ? "desktop.png" : "desktop.jpg")
-    }
+    var preview: URL { assets.appendingPathComponent("desktop.jpg") }
 
-    /// The two guests use the same virtual board. The display overlay is
-    /// selected by the installed device tree's hash, independently of the disk.
-    func prepare(resources: ArchResources) throws -> UInt64 {
-        guard installed else { throw Failure("Install \(guest.name) first.") }
+    func prepare(resources: OmarchyResources) throws -> UInt64 {
+        guard installed else { throw Failure("Install Omarchy first.") }
         try validateDisk()
         try FileManager.default.createDirectory(at: Sharing.folder, withIntermediateDirectories: true)
         var ticket: UInt64 = 0
         var error = [CChar](repeating: 0, count: 512)
-        let sound = UserDefaults.standard.object(forKey: guest.soundKey) as? Bool ?? true
-        let boot = bootFiles(in: Bundle.main.bundleURL.appendingPathComponent("ArchLinux/display"))
+        let sound = UserDefaults.standard.object(forKey: OmarchyResources.soundKey) as? Bool ?? true
+        let boot = bootFiles(in: assets.appendingPathComponent("display"))
         let result = henge_vm_prepare_arch(kernel.path, boot.tree.path, boot.initrd?.path, disk.path,
                                            Sharing.folder.path, resources.ramMB, Int32(resources.cpus),
                                            sound ? 1 : 0, &ticket, &error, error.count)
@@ -28,15 +23,14 @@ extension ArchInstaller {
 }
 
 @MainActor @Observable
-final class ArchSession {
+final class OmarchySession {
     enum Phase: Equatable {
-        case preparing, installing(ArchInstaller.Progress), starting, running, paused, stopping, failed(String)
+        case preparing, installing(OmarchyInstaller.Progress), starting, running, paused, stopping, failed(String)
     }
 
-    let installer: ArchInstaller
-    var guest: LinuxGuest { installer.guest }
+    let installer: OmarchyInstaller
 
-    init(installer: ArchInstaller) { self.installer = installer }
+    init(installer: OmarchyInstaller) { self.installer = installer }
 
     private(set) var phase: Phase = .preparing
     private(set) var resumeFailed = false
@@ -64,7 +58,7 @@ final class ArchSession {
             HardwareMouse.shared.releaseButtons()
             if phase == .running || phase == .stopping {
                 if backgroundTask == .invalid {
-                    backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Pause \(guest.name)") { [weak self] in
+                    backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Pause Omarchy") { [weak self] in
                         Task { @MainActor in self?.endBackgroundTask() }
                     }
                 }
@@ -102,7 +96,7 @@ final class ArchSession {
         monitorSleep?.cancel()
     }
 
-    private func install(_ source: ArchInstaller.Source) async throws {
+    private func install(_ source: OmarchyInstaller.Source) async throws {
         let idle = UIApplication.shared.isIdleTimerDisabled
         UIApplication.shared.isIdleTimerDisabled = true
         defer {
@@ -122,7 +116,7 @@ final class ArchSession {
         try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
     }
 
-    func run(source: ArchInstaller.Source?, close: @MainActor () -> Void) async {
+    func run(source: OmarchyInstaller.Source?, close: @MainActor () -> Void) async {
         defer { endBackgroundTask() }
         do {
             if let source {
@@ -131,10 +125,10 @@ final class ArchSession {
                 return
             }
             guard JITBootstrap.ready, henge_vm_can_start() != 0 else {
-                throw ArchInstaller.Failure("Turn on JIT and finish any running session before starting \(guest.name).")
+                throw OmarchyInstaller.Failure("Turn on JIT and finish any running session before starting Omarchy.")
             }
             // A guest reboot keeps the configuration chosen at Start.
-            let resources = ArchResources.load(for: guest)
+            let resources = OmarchyResources.load()
             repeat {
                 if cancelling || Task.isCancelled { throw CancellationError() }
                 try await start(resources: resources)
@@ -145,7 +139,7 @@ final class ArchSession {
             if outcome == Int32(HENGE_VM_OUTCOME_SHUTDOWN.rawValue) || outcome == Int32(HENGE_VM_OUTCOME_HOST_STOP.rawValue) {
                 close()
             } else {
-                throw ArchInstaller.Failure("\(guest.name) stopped unexpectedly (\(String(cString: henge_vm_exit_reason()))).")
+                throw OmarchyInstaller.Failure("Omarchy stopped unexpectedly (\(String(cString: henge_vm_exit_reason()))).")
             }
         } catch is CancellationError {
             close()
@@ -155,14 +149,14 @@ final class ArchSession {
         }
     }
 
-    private func start(resources: ArchResources) async throws {
+    private func start(resources: OmarchyResources) async throws {
         phase = .starting
         shutdownRequested = false
         guard GuestMemory.prepare(directory: installer.directory, requestedMB: resources.ramMB) >= resources.ramMB else {
-            let advice = resources.memoryGB > ArchResources.memoryChoices.lowerBound
+            let advice = resources.memoryGB > OmarchyResources.memoryChoices.lowerBound
                 ? "Choose less memory in Machines, free up storage or reopen Henge."
                 : "Free up storage or reopen Henge and try again."
-            throw ArchInstaller.Failure("Henge couldn’t reserve \(resources.memoryGB) GB for \(guest.name). \(advice)")
+            throw OmarchyInstaller.Failure("Henge couldn’t reserve \(resources.memoryGB) GB for Omarchy. \(advice)")
         }
         JITBootstrap.releaseLingeringDebugger()
         let ticket = try await Task.detached(priority: .userInitiated) { [installer] in
@@ -177,7 +171,7 @@ final class ArchSession {
         }
         var error = [CChar](repeating: 0, count: 512)
         guard henge_vm_finish_start(ticket, 1, &error, error.count) == 0 else {
-            throw ArchInstaller.Failure(String(cString: error))
+            throw OmarchyInstaller.Failure(String(cString: error))
         }
         phase = .running
         HardwareMouse.shared.start(forLinux: true)
@@ -193,8 +187,8 @@ final class ArchSession {
         let device = UIDevice.current
         let wasMonitoring = device.isBatteryMonitoringEnabled
         device.isBatteryMonitoringEnabled = true
-        var host = ArchHostStatus()
-        HengeLog.logFootprint(guest.rawValue + "-start")
+        var host = OmarchyHostStatus()
+        HengeLog.logFootprint("omarchy-start")
         defer {
             monitorSleep = nil
             device.isBatteryMonitoringEnabled = wasMonitoring
@@ -228,14 +222,14 @@ final class ArchSession {
             if active && phase == .running {
                 host.update(device)
             } else {
-                host = ArchHostStatus()
+                host = OmarchyHostStatus()
             }
             if active && ContinuousClock.now >= nextSample {
                 nextSample = .now.advanced(by: .seconds(30))
-                HengeLog.logFootprint(guest.rawValue)
+                HengeLog.logFootprint("omarchy")
                 let state = ProcessInfo.processInfo.thermalState
                 if thermal != state {
-                    HengeLog.log(guest.rawValue, "Thermal state changed from \(thermal.rawValue) to \(state.rawValue)")
+                    HengeLog.log("omarchy", "Thermal state changed from \(thermal.rawValue) to \(state.rawValue)")
                     thermal = state
                 }
             }
@@ -252,7 +246,7 @@ final class ArchSession {
 
 /// Reuse the session monitor's wakeups. A fresh sample after resume keeps
 /// time spent suspended out of the CPU readout in the Wayland panel.
-private struct ArchHostStatus {
+private struct OmarchyHostStatus {
     private var wall: UInt64 = 0
     private var cpu: UInt64 = 0
 

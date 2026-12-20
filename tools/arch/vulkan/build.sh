@@ -17,12 +17,9 @@ tar xf /work/downloads/Vulkan-Headers-1.4.357.tar.gz -C devel/tmp/gpu --strip-co
 python3 "$src/vulkan/generate.py" devel/tmp/gpu/registry/vk.xml devel/tmp/gpu
 awk '/^#define HVK_REVISION/ {print $3}' devel/tmp/gpu/vk-protocol.inc > devel/tmp/gpu/revision
 test -s devel/tmp/gpu/revision
-if (( DISPLAY_ONLY )); then
-    # Existing disks keep their Vulkan ICD and must speak this exact protocol.
-    cmp /out/graphics-v1 devel/tmp/gpu/revision
-else
-    cp devel/tmp/gpu/revision /out/graphics-v1
-fi
+# The installed Omarchy disk supplies the ICD. Its protocol must match.
+grep -qx '0xdf686034u' devel/tmp/gpu/revision
+cp devel/tmp/gpu/revision /out/graphics-v1
 chroot devel bash -ec '
     cd /tmp/gpu
     gcc -std=gnu11 -Iinclude -O2 -s -fPIC -shared -pthread -fvisibility=hidden -fno-strict-aliasing \

@@ -1,4 +1,4 @@
-/* PID 1 for the optional Arch display initramfs. Mount the compatible
+/* PID 1 for the Omarchy display initramfs. Mount the compatible
    guest components for this boot only. Never replace a file on the disk.
    A customized pair, or an older Henge without this bundle, uses the guest's
    own desktop. No installer, network, or writable update directory required. */
@@ -25,14 +25,14 @@
 static int serial = STDERR_FILENO;
 
 static void fatal(const char *action) {
-    dprintf(serial, "henge: Arch startup failed at %s (errno %d)\n", action, errno);
+    dprintf(serial, "henge: Omarchy startup failed at %s (errno %d)\n", action, errno);
     perror(action);
     sync();
     reboot(RB_POWER_OFF);
     _exit(1);
 }
 
-/* Size and CRC distinguish the two released builds from locally edited
+/* Size and CRC distinguish the released Omarchy image from locally edited
    components. All code loaded over them is part of the signed app. */
 static int matches(const char *path, off_t size, uLong checksum) {
     struct stat st;
@@ -85,8 +85,8 @@ static void window_manager(void) {
     dprintf(serial, "henge: fitting windows to the visible Wayland area\n");
 }
 
-/* Installer 1.0.0-2 has the original private Zink. Leave custom drivers,
-   Arch's system Mesa and software-only images alone. Drop unused files
+/* The Omarchy image inherits the original private Zink. Leave
+   custom drivers and the system Mesa alone. Drop unused files
    from the initramfs before handing the machine over to systemd. */
 static void graphics(void) {
     if (matches(ZINK, 20071536, 0x75de67ab) && overlay("/libgallium.so", ZINK)) {
@@ -99,9 +99,8 @@ static void graphics(void) {
 }
 
 static void display(void) {
-    if (!(matches(PANEL, 68736, 0x4fcd19d4) && matches(COMPOSITOR, 1584768, 0xe161bd0c)) &&
-        !(matches(PANEL, 68720, 0xe46f8827) && matches(COMPOSITOR, 1584656, 0x67441e61))) {
-        dprintf(serial, "henge: using installed Arch desktop\n");
+    if (!matches(PANEL, 68736, 0x4fcd19d4) || !matches(COMPOSITOR, 1584768, 0xe161bd0c)) {
+        dprintf(serial, "henge: using installed Omarchy desktop\n");
         return;
     }
     if (overlay("/libwlroots-0.20.so", COMPOSITOR)) {
@@ -121,7 +120,7 @@ int main(void) {
     if (fd >= 0) serial = fd;
     /* The virtio block device may appear after PID 1 is started. */
     for (unsigned i = 0; access("/dev/vda", F_OK) && i < 500; ++i) usleep(20000);
-    if (mount("/dev/vda", "/newroot", "ext4", 0, NULL)) fatal("mount Arch disk");
+    if (mount("/dev/vda", "/newroot", "ext4", 0, NULL)) fatal("mount Omarchy disk");
     graphics();
     display();
     if (mount("/dev", "/newroot/dev", NULL, MS_MOVE, NULL)) fatal("move /dev");

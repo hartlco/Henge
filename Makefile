@@ -14,8 +14,8 @@ VIDEO_LIBS = -framework VideoToolbox -framework CoreVideo -framework CoreMedia
 METAL_LIBS = $(VIDEO_LIBS) -framework Foundation -framework QuartzCore -framework Metal -framework IOSurface -framework CoreGraphics -framework ImageIO -framework Vision -framework UniformTypeIdentifiers
 
 # No downloads or extra linked frameworks for a Mac-only build. The guest
-# builder installs the marker alongside a Vulkan-capable installer manifest.
-HENGE_VULKAN ?= $(if $(wildcard build/arch-wayland/payload/graphics-v1),1,0)
+# builder installs this marker with the Omarchy display overlay.
+HENGE_VULKAN ?= $(if $(wildcard build/omarchy/payload/graphics-v1),1,0)
 VK_SRC = tools/arch/vulkan
 VK_BUILD = build/arch-gpu
 MVK_MAC = $(VK_BUILD)/native-macos/MoltenVK/MoltenVK
@@ -445,7 +445,7 @@ $(B)/mac-restore/libhengerestore.a: tools/build_ios_restore.sh host/libusb_shim.
 	nice -n 10 tools/build_ios_restore.sh mac
 
 # Test the iOS setup code with the same libzip and XZ decoder as the app.
-$(B)/test_arch_installer: ios/Henge/LinuxGuest.swift ios/Henge/ArchInstaller.swift ios/Henge/RangedDownload.swift tests/test_arch_installer.swift \
+$(B)/test_arch_installer: ios/Henge/OmarchyInstaller.swift ios/Henge/RangedDownload.swift tests/test_arch_installer.swift \
                          host/hvsparse.c host/hvsparse.h host/arch_archive.h $(B)/mac-restore/libhengerestore.a
 	$(CC) $(CFLAGS) -c host/hvsparse.c -o $(B)/arch_sparse_test.o
 	printf '#include "hvsparse.h"\n#include "arch_archive.h"\n' >$(B)/arch_installer_bridge.h
@@ -453,6 +453,7 @@ $(B)/test_arch_installer: ios/Henge/LinuxGuest.swift ios/Henge/ArchInstaller.swi
 	    $(B)/arch_sparse_test.o $(B)/mac-restore/libhengerestore.a -lz -lcompression -o $@
 
 test-arch-installer: $(B)/test_arch_installer
+	bash tests/test_omarchy_bundle.sh
 	python3 -B tests/test_arch_installer.py $(B)/test_arch_installer
 .PHONY: test-arch-installer
 
@@ -492,7 +493,7 @@ test-arch-display: $(B)/test_arch_display $(B)/test_wayland_metal
 	$(B)/test_wayland_metal
 .PHONY: test-arch-display
 
-$(B)/test_arch_resources: ios/Henge/LinuxGuest.swift ios/Henge/ArchResources.swift tests/test_arch_resources.swift | $(B)
+$(B)/test_arch_resources: ios/Henge/OmarchyResources.swift tests/test_arch_resources.swift | $(B)
 	xcrun --sdk macosx swiftc $^ -o $@
 
 test-arch-resources: $(B)/test_arch_resources $(B)/test_vm_lifecycle

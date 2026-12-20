@@ -6,7 +6,7 @@ import Foundation
 @main struct InstallerTests {
     static func main() async throws {
         let args = CommandLine.arguments
-        precondition(args.count == 5 || args.count == 6)
+        precondition(args.count == 5)
         let mode = args[1]
         let index = URL(fileURLWithPath: args[2])
         let archive = URL(fileURLWithPath: args[3])
@@ -17,8 +17,7 @@ import Foundation
             try await testIsolation(bundle: index, support: root)
             return
         }
-        let guest = args.count == 6 ? LinuxGuest(rawValue: args[5])! : .arch
-        let installer = try ArchInstaller(guest: guest, support: root, index: index)
+        let installer = try OmarchyInstaller(support: root, index: index)
         precondition(!installer.installed && installer.received == 0)
         try fm.createDirectory(at: root, withIntermediateDirectories: false)
         let original = try Data(contentsOf: index)
@@ -30,7 +29,7 @@ import Foundation
             do {
                 try await installer.install(from: .file(bad)) { _ in }
                 fatalError("accepted a ZIP with an incorrect checksum")
-            } catch is ArchInstaller.Failure {}
+            } catch is OmarchyInstaller.Failure {}
             precondition(!installer.hasDisk && fm.fileExists(atPath: bad.path))
             let task = Task {
                 try await installer.install(from: .file(archive)) { state in
@@ -106,63 +105,64 @@ import Foundation
             do {
                 try await installer.install(from: .file(archive)) { _ in }
                 fatalError("replaced a malformed disk")
-            } catch is ArchInstaller.Failure {}
+            } catch is OmarchyInstaller.Failure {}
             precondition(RangedDownload.size(of: installer.disk) == 16)
         }
-        print("\(guest.shortName) \(mode) passed, \(installer.manifest.bytes) bytes")
+        print("Omarchy \(mode) passed, \(installer.manifest.bytes) bytes")
     }
 
     static func testIsolation(bundle: URL, support: URL) async throws {
         let fm = FileManager.default
-        let machines = ArchInstaller.available(in: bundle, support: support)
-        precondition(machines.map(\.guest) == [.arch, .omarchy])
-        let arch = machines[0], omarchy = machines[1]
-        precondition(arch.directory.lastPathComponent == "ArchLinux" && omarchy.directory.lastPathComponent == "Omarchy")
+        let oldIndex = bundle.appendingPathComponent("ArchLinux/installer.json")
+        let index = bundle.appendingPathComponent("Omarchy/installer.json")
+        let oldZIP = bundle.appendingPathComponent("ArchLinux/fixture.zip")
+        let zip = bundle.appendingPathComponent("Omarchy/fixture.zip")
+        let savedIndex = try Data(contentsOf: index)
+        // Even a valid, stale Arch bundle cannot enable a second installer.
+        try fm.removeItem(at: index)
+        precondition(OmarchyInstaller.available(in: bundle, support: support) == nil)
+        try Data("invalid".utf8).write(to: index)
+        precondition(OmarchyInstaller.available(in: bundle, support: support) == nil)
+        try savedIndex.write(to: index)
+        guard let installer = OmarchyInstaller.available(in: bundle, support: support) else {
+            fatalError("missing Omarchy installer")
+        }
+        precondition(installer.assets.lastPathComponent == "Omarchy")
+        precondition(installer.directory == support.appendingPathComponent("Omarchy", isDirectory: true))
         precondition(!fm.fileExists(atPath: support.path))
-        let archZIP = bundle.appendingPathComponent("ArchLinux/fixture.zip")
-        let omarchyZIP = bundle.appendingPathComponent("Omarchy/fixture.zip")
-        let mac = support.appendingPathComponent("Machines/test/saved.state")
-        try fm.createDirectory(at: mac.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data("saved".utf8).write(to: mac)
-        for item in machines {
-            let folder = support.appendingPathComponent(item.guest.folder + "-Installer")
-            try fm.createDirectory(at: folder, withIntermediateDirectories: false)
-            try Data(item.guest.rawValue.utf8).write(to: folder.appendingPathComponent(item.manifest.sha256 + ".part"))
+        try fm.removeItem(at: oldIndex)
+        precondition(OmarchyInstaller.available(in: bundle, support: support) != nil)
+
+        let part = installer.manifest.sha256 + ".part"
+        let preserved = ["Machines/test/saved.state", "ArchLinux/disk.img", "ArchLinux/Image",
+                         "ArchLinux/henge.dtb", "ArchLinux-Installer/" + part]
+        for path in preserved {
+            let file = support.appendingPathComponent(path)
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(path.utf8).write(to: file)
         }
-        precondition(arch.received == 4 && omarchy.received == 7)
-        try omarchy.discardDownload()
-        precondition(arch.received == 4 && omarchy.received == 0)
-        for (item, wrong) in [(omarchy, archZIP), (arch, omarchyZIP)] {
-            do {
-                try await item.install(from: .file(wrong)) { _ in }
-                fatalError("accepted the wrong guest ZIP")
-            } catch let error as ArchInstaller.Failure {
-                precondition(error.message.contains(item.guest.name))
-            }
-            precondition(!item.hasDisk && arch.received == 4)
+        let download = support.appendingPathComponent("Omarchy-Installer/" + part)
+        try fm.createDirectory(at: download.deletingLastPathComponent(), withIntermediateDirectories: false)
+        try Data("partial".utf8).write(to: download)
+        precondition(!installer.hasDisk && !installer.installed && installer.received == 7)
+        try installer.discardDownload()
+        precondition(installer.received == 0)
+        do {
+            try await installer.install(from: .file(oldZIP)) { _ in }
+            fatalError("accepted the old Arch ZIP")
+        } catch let error as OmarchyInstaller.Failure {
+            precondition(error.message.contains("Omarchy"))
         }
-        try await omarchy.install(from: .file(omarchyZIP)) { _ in }
-        precondition(omarchy.installed && !arch.hasDisk && arch.received == 4)
-        try await arch.install(from: .file(archZIP)) { _ in }
-        try fm.removeItem(at: omarchy.kernel)
-        try await omarchy.install(from: .file(omarchyZIP)) { _ in }
-        for item in machines {
-            try item.validateDisk()
-            let kernel = try Data(contentsOf: item.kernel)
-            precondition(item.installed && item.received == 0 && kernel == Data(item.guest.rawValue.utf8))
-            try await item.install(from: .download) { _ in fatalError("touched existing disk") }
+        precondition(!installer.hasDisk)
+        try await installer.install(from: .file(zip)) { _ in }
+        try installer.validateDisk()
+        let kernel = try Data(contentsOf: installer.kernel)
+        precondition(installer.installed && kernel == Data("omarchy".utf8))
+        for path in preserved {
+            let data = try Data(contentsOf: support.appendingPathComponent(path))
+            precondition(data == Data(path.utf8))
         }
-        let macState = try Data(contentsOf: mac)
-        precondition(macState == Data("saved".utf8))
-        let archIndex = bundle.appendingPathComponent("ArchLinux/installer.json")
-        let savedIndex = try Data(contentsOf: archIndex)
-        try fm.removeItem(at: archIndex)
-        precondition(ArchInstaller.available(in: bundle, support: support).map(\.guest) == [.omarchy])
-        try Data("invalid".utf8).write(to: bundle.appendingPathComponent("Omarchy/installer.json"))
-        precondition(ArchInstaller.available(in: bundle, support: support).isEmpty)
-        try savedIndex.write(to: archIndex)
-        precondition(ArchInstaller.available(in: bundle, support: support).map(\.guest) == [.arch])
-        print("Arch and Omarchy manifests, partial downloads, disks, boot repair and Mac isolation passed")
+        print("Omarchy discovery, legacy ZIP rejection and preservation of old disks and downloads passed")
     }
 
     /// Drive the same delegate callbacks without a network. An incomplete

@@ -20,7 +20,3 @@ mkdir -p /out/display
 tar --mtime=@0 --sort=name --owner=0 --group=0 -czf /out/display/labwc-source.tar.gz \
     -C /work/downloads labwc-0.20.3.tar.gz -C "$src" .
 install -m644 LICENSE /out/display/labwc.LICENSE
-if (( ! DISPLAY_ONLY )); then
-    install -Dm755 out/labwc /build/root/usr/local/lib/henge/labwc
-    install -Dm644 /work/downloads/labwc-0.20.3.tar.gz /build/root/usr/local/share/henge/source/labwc-0.20.3.tar.gz
-fi

@@ -504,9 +504,9 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     }
     int is_linux = c->linux_image || c->linux_dtb;
     if (is_linux && (!c->linux_image || !c->linux_dtb || !c->disk || c->rom || c->aux || c->installer))
-        return fail(err, errlen, "Arch Linux needs its own disk, kernel and device tree.");
+        return fail(err, errlen, "Omarchy needs its own disk, kernel and device tree.");
     if (is_linux && !hv_linux_resources_valid(c->ram_mb, c->ncpus))
-        return fail(err, errlen, "Choose 1–4 CPUs and 2–16 GB of memory for Arch Linux.");
+        return fail(err, errlen, "Choose 1–4 CPUs and 2–16 GB of memory for Omarchy.");
     if (!is_linux && (!c->rom || !c->disk || !c->aux)) return fail(err, errlen, "The ROM, disk and auxiliary storage are all needed.");
     atomic_store(&host_stop, 0);
     atomic_store(&sleep_save_enabled, 0);
@@ -533,7 +533,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     if (is_linux) {
         uint16_t magic = 0;
         if (disk.size != (8ull << 30) || hv_disk_read(&disk, 1024 + 56, &magic, sizeof magic) || magic != 0xef53)
-            return fail(err, errlen, "The Arch disk has no recognizable ext4 filesystem. The disk was left unchanged.");
+            return fail(err, errlen, "The Omarchy disk has no recognizable ext4 filesystem. The disk was left unchanged.");
     }
     if (!is_linux && hv_disk_open(&aux, c->aux, c->aux_offset ? c->aux_offset : 16384, 0) != 0)
         return fail(err, errlen, "Cannot open the auxiliary storage.");
@@ -551,12 +551,12 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
                            .omit_sound_device = c->omit_sound_device};
         const uint8_t mac[6] = {0x02, 0x48, 0x45, 0x4e, 0x47, 0x45};
         if (hv_vmapple_create(&board, &m, cpus, c->ram_mb << 20, &disk, NULL, &cfg, mac) != 0)
-            return fail(err, errlen, "Cannot allocate the Arch Linux machine. Try reducing its memory in Machines.");
+            return fail(err, errlen, "Cannot allocate the Omarchy machine. Try reducing its memory in Machines.");
         prefault_pending = dt_fixup_on = dt_fixup_pending = csr_want = 0;
         int boot = hv_vmapple_boot_linux(&board, c->linux_image, c->linux_dtb, c->linux_initrd);
         if (boot == HV_LINUX_INCOMPATIBLE_TREE)
-            return fail(err, errlen, "This Arch device tree cannot change CPU or memory settings. Choose 2 CPUs and 2 GB in Machines.");
-        if (boot) return fail(err, errlen, "Cannot load the Arch Linux kernel or device tree.");
+            return fail(err, errlen, "This Omarchy device tree cannot change CPU or memory settings. Choose 2 CPUs and 2 GB in Machines.");
+        if (boot) return fail(err, errlen, "Cannot load the Omarchy kernel or device tree.");
     } else if (create_mac(c, err, errlen) != 0) {
         return -1;
     }
