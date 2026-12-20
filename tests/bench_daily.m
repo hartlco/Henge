@@ -247,8 +247,10 @@ static void editText(BOOL measureEdits) {
 /* Exercise WebKit rendering and its content process without using a browser
    profile, the network, or a changing public site. */
 static void browse(NSMutableArray<NSImage *> *snapshots) {
+    /* Keep the article at x=60 in the 900-point view. Auto margins shift
+       the text and photos when macOS reserves space for the scroll bar. */
     NSMutableString *html = [NSMutableString stringWithString:
-        @"<!doctype html><meta charset=utf-8><style>body{margin:0 auto;width:780px;font:18px system-ui}"
+        @"<!doctype html><meta charset=utf-8><style>body{margin:0 0 0 60px;width:780px;font:18px system-ui}"
          "img{width:100%;display:block}</style><h1>River walk</h1>"];
     for (int i = 0; i < Count; i++) {
         NSData *bytes = [NSData dataWithContentsOfURL:photo(i)];
