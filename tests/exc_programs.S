@@ -108,9 +108,10 @@ PROGRAM p_dabt
     mov x10, x8
 END p_dabt
 
-// Down to EL0 and back up through SVC and an undefined MRS.
+// Down to EL0 and back up through SVC, an undefined MRS and a CPU feature probe.
 PROGRAM p_el0
     SETUP
+    mrs x8, id_aa64isar0_el1
     msr sp_el0, x9
     adr x0, 1f
     msr elr_el1, x0
@@ -126,6 +127,8 @@ PROGRAM p_el0
     mov x17, #0x55
     msr tpidr_el0, x17
     mrs x18, tpidr_el0
+2:  .word 0xce63c004        // sm3partw1 v4.4s, v0.4s, v3.4s
+    adr x11, 2b             // reached after the guest handler skips the probe
 END p_el0
 
 PROGRAM p_sysregs

@@ -100,9 +100,13 @@ int main(void) {
         check("el0", "MRS SCTLR_EL1 at EL0: ESR", c.x[14], 0x02000000);
         check("el0", "MRS SCTLR_EL1 at EL0: vector", c.x[15], 0x400);
         check("el0", "TPIDR_EL0 write/read", c.x[18], 0x55);
+        check("el0", "SM3 and SM4 absent from ISAR0", (c.x[8] >> 36) & 0xff, 0);
+        check("el0", "SM3 probe: undefined instruction", c.x[20], 0x02000000);
+        check("el0", "SM3 probe: faulting PC", c.x[22], c.x[11]);
+        check("el0", "SM3 probe: lower EL vector", c.x[25], 0x400);
         check("el0", "still at EL0", c.el, 0);
         check("el0", "SP_EL1 banked", c.sp_el1, sp1);
-        check("el0", "exceptions", c.x[24], 2);
+        check("el0", "exceptions", c.x[24], 3);
     }
 
     static const TestProgram sr = TEST_PROGRAM(p_sysregs);

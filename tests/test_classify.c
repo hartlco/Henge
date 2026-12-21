@@ -45,7 +45,18 @@ int main(void) {
     static const struct { uint32_t insn; HvInsnKind kind; } more[] = {
         {0xfff4f4f4, HV_INSN_UNDEFINED}, {0xffffffff, HV_INSN_UNDEFINED}, {0xfefefefe, HV_INSN_UNDEFINED},
         {0xfe000000, HV_INSN_UNDEFINED}, {0x4e208400, HV_INSN_COPY} /* add v0.16b */, {0x1e220020, HV_INSN_COPY} /* scvtf */,
-        {0x9e220020, HV_INSN_COPY} /* scvtf s0, x1 */, {0xce608c00, HV_INSN_COPY} /* rax1 */,
+        {0x9e220020, HV_INSN_COPY} /* scvtf s0, x1 */,
+        /* Optional SIMD instructions can be probed even when the guest ID registers omit them. */
+        {0xce63c004, HV_INSN_UNDEFINED} /* sm3partw1, ChatGPT startup probe */,
+        {0xce63c441, HV_INSN_UNDEFINED} /* sm3partw2 */, {0xce431041, HV_INSN_UNDEFINED} /* sm3ss1 */,
+        {0xce438041, HV_INSN_UNDEFINED} /* sm3tt1a */, {0xce439441, HV_INSN_UNDEFINED} /* sm3tt1b */,
+        {0xce43a841, HV_INSN_UNDEFINED} /* sm3tt2a */, {0xce43bc41, HV_INSN_UNDEFINED} /* sm3tt2b */,
+        {0xcec08441, HV_INSN_UNDEFINED} /* sm4e */, {0xce63c841, HV_INSN_UNDEFINED} /* sm4ekey */,
+        {0xceffffff, HV_INSN_UNDEFINED} /* unallocated */,
+        {0xce031041, HV_INSN_COPY} /* eor3 */, {0xce231041, HV_INSN_COPY} /* bcax */,
+        {0xce608c00, HV_INSN_COPY} /* rax1 */, {0xce9fffff, HV_INSN_COPY} /* xar #63 */,
+        {0xce638041, HV_INSN_COPY} /* sha512h */, {0xce638441, HV_INSN_COPY} /* sha512h2 */,
+        {0xcec08041, HV_INSN_COPY} /* sha512su0 */, {0xce638841, HV_INSN_COPY} /* sha512su1 */,
     };
     for (size_t i = 0; i < sizeof more / sizeof more[0]; i++) {
         HvInsnKind got = hv_classify(more[i].insn);
@@ -54,6 +65,6 @@ int main(void) {
             failures++;
         }
     }
-    printf("%zu cases, %d failures\n", count, failures);
+    printf("%zu cases, %d failures\n", count + sizeof more / sizeof more[0], failures);
     return failures != 0;
 }
