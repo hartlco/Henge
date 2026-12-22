@@ -67,6 +67,7 @@ typedef struct HvBlock {
 #define HV_PROF_RING (1 << 16)
 #define HV_MAX_SLOTS (6 << 20)  /* chainable exits: about two per block */
 #define HV_FLUSH_EVICT 2        /* flush_pending: the code cache is full; taking back its oldest segment will do */
+#define HV_FLUSH_STOP 3         /* flush_pending: the CPUs only have to stop together, for counter_jump */
 
 typedef struct HvNativeStats {
     uint64_t calls, handled, bytes, copied, unsupported, unmapped, interrupted, failed, ticks, zlib_ticks;
@@ -491,6 +492,7 @@ typedef struct HvMachine {
        count (days of uptime) macOS 12 took the user as idle for that long and put itself to sleep while
        still starting up: its window server never drew. */
     uint64_t cntvoff;
+    uint64_t counter_jump; /* ticks the guest's counter still has to move on by (hv_machine_jump_counter) */
     char vimage_procs[HV_VIMAGE_GROUPS][24]; /* optional guest process prefixes */
     uint64_t vimage_epoch;
     HvQos qos;           /* efficiency cores: see HvQos */
@@ -687,5 +689,8 @@ void hv_cpu_kick(HvCpu *cpu);
 /* From any thread: device work is waiting for the CPU thread's tick. Makes a
    running block leave and ends a WFI sleep. */
 void hv_machine_wake(HvMachine *m);
+
+/* From any thread, with the CPUs running: move the guest's counter on by ticks, once they have all stopped for it. */
+void hv_machine_jump_counter(HvMachine *m, uint64_t ticks);
 
 #endif

@@ -365,7 +365,7 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
         b->pcie = hv_pcie_create(m, b->gic, VMAPPLE_PCIE_ECAM, 0x100000, VMAPPLE_PCIE_MMIO, 0x10000000,
                                  32 + VMAPPLE_IRQ_PCIE);
         b->root_blk = hv_virtio_blk_create(m, b->pcie, root, HV_VBLK_PLAIN);
-        b->net = hv_virtio_net_create(m, b->pcie, mac);
+        b->net = hv_virtio_net_create(m, b->pcie, mac, 0); /* no MSI doorbell on this board */
         b->keyboard = hv_virtio_input_create(m, b->pcie, HV_VINPUT_KEYBOARD);
         b->mouse = hv_virtio_input_create(m, b->pcie, HV_VINPUT_LINUX_MOUSE);
         if (cfg->linux_share) {
@@ -392,7 +392,7 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     /* Same order as QEMU's documented command line: aux, root, then the NIC. */
     if (aux) b->aux_blk = hv_virtio_blk_create(m, b->pcie, aux, HV_VBLK_AUX);
     if (root) b->root_blk = hv_virtio_blk_create(m, b->pcie, root, HV_VBLK_ROOT);
-    if (mac) b->net = hv_virtio_net_create(m, b->pcie, mac);
+    if (mac) b->net = hv_virtio_net_create(m, b->pcie, mac, 1);
     b->usb = getenv("HV_NO_XHCI") ? NULL : hv_xhci_create(m, b->pcie);
     /* HV_INPUT_ORDER (experiment): "keyboard" = keyboard only, "swap" = mouse first. */
     const char *order = getenv("HV_INPUT_ORDER");

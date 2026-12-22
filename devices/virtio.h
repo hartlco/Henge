@@ -68,6 +68,15 @@ void hv_virtio_interrupt(HvVirtio *v);
    gets INTx as before. macOS's virtio transport hands config changes (a balloon's new target) to a driver only
    with message interrupts: AppleVirtIOPCITransport::setConfigAction does nothing with INTx. */
 void hv_virtio_enable_msix(HvVirtio *v, int n);
+
+/* After a saved Mac's PCI registers are loaded: 1 if its device offered MSI-X (its msix_n to msix_pba follow in the
+   save), 0 if not, and then the device goes on without. For a device that gained MSI-X after Macs were saved. */
+int hv_virtio_loaded_msix(HvVirtio *v);
+
+/* hv_virtio_interrupt for one queue's news. */
+void hv_virtio_interrupt_queue(HvVirtio *v, int q);
+/* 1 if the driver gave config changes a vector of their own. */
+int hv_virtio_config_heard(const HvVirtio *v);
 /* The device's config changed (a new value the driver should read): ISR bit 1 and a new generation. */
 void hv_virtio_config_changed(HvVirtio *v);
 

@@ -11,6 +11,7 @@
 #include "dns_proxy.h"
 #include "machine.h"
 
+#include <ctype.h>
 #include <dns_sd.h>
 #include <poll.h>
 #include <pthread.h>
@@ -42,13 +43,14 @@ typedef struct {
     int edns;
     char name[1025];
     Answer ans[MAX_ANSWERS];
-    int nans, nodata, failed, done;
+    int nans, nodata, failed, done, known; /* known: answered here, nothing to look up */
 } Query;
 
 static atomic_int inflight, unanswered_in_a_row;
 static atomic_ullong answered, handed_back, timed_out;
 #define GIVE_UP 8 /* lookups in a row the resolver took but never answered: back to libslirp for the session */
 static atomic_int stopping;
+static atomic_llong time_names_until;
 static pthread_mutex_t lifecycle_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t lifecycle_cv = PTHREAD_COND_INITIALIZER;
 
@@ -80,6 +82,16 @@ static int64_t now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+void hv_dns_proxy_time_names(int seconds) {
+    atomic_store(&time_names_until, seconds > 0 ? now_ms() + (int64_t)seconds * 1000 : 0);
+}
+
+static int time_server(const char *name) { /* time.apple.com, time-macos, time1, time.euro ..., not timestamp.apple.com */
+    static const char tail[] = ".apple.com.";
+    size_t n = strlen(name), t = sizeof tail - 1;
+    return n > t && !strncasecmp(name, "time", 4) && !isalpha((unsigned char)name[4]) && !strcasecmp(name + n - t, tail);
 }
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
@@ -222,6 +234,12 @@ static void *lookup(void *arg) {
         lookup_finished();
         return NULL;
     }
+    if (q->known) {
+        reply(q, 0);
+        free(q);
+        lookup_finished();
+        return NULL;
+    }
     DNSServiceRef ref = NULL;
     DNSServiceErrorType err = DNSServiceQueryRecord(&ref, kDNSServiceFlagsReturnIntermediates, 0, q->name, q->qtype,
                                                     q->qclass, on_record, q);
@@ -268,7 +286,8 @@ int hv_dns_proxy_on(void) {
 }
 
 int hv_dns_proxy_take(const uint8_t *p, uint32_t len, HvDnsSend send) {
-    if (!hv_dns_proxy_on() || len < 14 + 20 + 8 + 12 || p[12] != 0x08 || p[13] != 0x00) return 0;
+    int on = hv_dns_proxy_on(), times = now_ms() < atomic_load(&time_names_until);
+    if (!(on || times) || len < 14 + 20 + 8 + 12 || p[12] != 0x08 || p[13] != 0x00) return 0;
     const uint8_t *ip = p + 14;
     uint32_t ihl = (uint32_t)(ip[0] & 15) * 4;
     if ((ip[0] >> 4) != 4 || ihl < 20 || ip[9] != 17) return 0;
@@ -305,6 +324,14 @@ int hv_dns_proxy_take(const uint8_t *p, uint32_t len, HvDnsSend send) {
         q->udp_max = (uint16_t)(size < 512 ? 512 : size > 1472 ? 1472 : size); /* one unfragmented frame */
     }
     if (q->qclass != 1 || q->qtype == 0 || q->qtype == 252 || q->qtype == 251) { /* IN only; no zone transfers */
+        free(q);
+        return 0;
+    }
+    if (times && time_server(q->name)) {
+        q->known = 1;
+        if (q->qtype == 1 || q->qtype == 255) /* its address; it has nothing else (IPv6, services) */
+            q->ans[q->nans++] = (Answer){.type = 1, .rclass = 1, .rdlen = 4, .ttl = 30, .rdata = {10, 0, 2, 2}};
+    } else if (!on) {
         free(q);
         return 0;
     }

@@ -822,6 +822,14 @@ void hv_machine_wake(HvMachine *m) {
     if (m->cpu) hv_cpu_wake(m->cpu);
 }
 
+void hv_machine_jump_counter(HvMachine *m, uint64_t ticks) {
+    __atomic_fetch_add(&m->counter_jump, ticks, __ATOMIC_SEQ_CST);
+    int none = 0; /* a flush already asked for stops them too */
+    __atomic_compare_exchange_n(&m->flush_pending, &none, HV_FLUSH_STOP, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    for (int i = 0; i < m->ncpus; i++)
+        if (m->cpus[i]) hv_cpu_wake(m->cpus[i]);
+}
+
 void hv_stats_total(const HvMachine *m, HvStats *out) {
     _Static_assert(sizeof(HvStats) % sizeof(uint64_t) == 0, "HvStats is all counters");
     *out = m->stats;

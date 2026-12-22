@@ -51,8 +51,11 @@ void DNSServiceRefDeallocate(DNSServiceRef ref) {
     close(r->pipe[0]); close(r->pipe[1]); free(r);
     atomic_fetch_sub(&active, 1);
 }
+static uint8_t last[256];
+static uint32_t last_len;
 static void send_frame(const uint8_t *frame, uint32_t len, int to_guest) {
     if (!to_guest || len < 54 || !(frame[44] & 0x80)) exit(1);
+    if (len <= sizeof last) memcpy(last, frame, last_len = len);
     atomic_fetch_add(&sent, 1);
     while (atomic_load(&block_send) && !atomic_load(&release_send)) usleep(1000);
 }
@@ -139,6 +142,37 @@ int main(void) {
     query_reply(packet, 14 + iplen);
     check("resolver falls back after consecutive failures", !hv_dns_proxy_on());
     check("fallback passes queries to libslirp", !hv_dns_proxy_take(packet, 14 + iplen, send_frame));
+    hv_dns_proxy_stop();
+
+    /* Apple's time servers are the host for a moment after a long pause, with the resolver off too. */
+    uint8_t ask[96];
+    memcpy(ask, packet, sizeof ask);
+    const uint8_t apple[] = {4,'t','i','m','e',5,'a','p','p','l','e',3,'c','o','m',0,0,1,0,1};
+    ask[14 + 3] = 20 + 8 + 12 + sizeof apple;
+    ask[14 + 20 + 5] = 8 + 12 + sizeof apple;
+    memcpy(ask + 14 + 28 + 12, apple, sizeof apple);
+    uint32_t asklen = 14 + 28 + 12 + sizeof apple;
+    int looked_up = atomic_load(&started);
+    hv_dns_proxy_start();
+    check("time servers looked up as any name", !hv_dns_proxy_take(ask, asklen, send_frame));
+    hv_dns_proxy_time_names(5);
+    query_reply(ask, asklen);
+    const uint8_t here[] = {10, 0, 2, 2};
+    check("time server is the host", last_len == asklen + 16 && last[14 + 28 + 7] == 1 && !memcmp(last + last_len - 4, here, 4));
+    check("nothing looked up for it", atomic_load(&started) == looked_up);
+    check("other names not taken with the resolver off", !hv_dns_proxy_take(packet, 14 + iplen, send_frame));
+    ask[asklen - 3] = 28; /* AAAA */
+    query_reply(ask, asklen);
+    check("time server has no IPv6 address", last_len == asklen && last[14 + 28 + 7] == 0 && !(last[14 + 28 + 3] & 15));
+    uint8_t sign[96]; /* code signing's server is not one of them */
+    const uint8_t stamp[] = {9,'t','i','m','e','s','t','a','m','p',5,'a','p','p','l','e',3,'c','o','m',0,0,1,0,1};
+    memcpy(sign, ask, sizeof sign);
+    sign[14 + 3] = 20 + 8 + 12 + sizeof stamp;
+    sign[14 + 20 + 5] = 8 + 12 + sizeof stamp;
+    memcpy(sign + 14 + 28 + 12, stamp, sizeof stamp);
+    check("timestamp.apple.com is itself", !hv_dns_proxy_take(sign, 14 + 28 + 12 + sizeof stamp, send_frame));
+    hv_dns_proxy_time_names(0);
+    check("over: as before", !hv_dns_proxy_take(ask, asklen, send_frame));
     hv_dns_proxy_stop();
 
     /* Machine initialization restores the configured knob before network attach. */

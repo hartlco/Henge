@@ -14,6 +14,9 @@ int hv_dns_proxy_on(void);
    The caller keeps its send queues alive until stop returns. */
 void hv_dns_proxy_start(void);
 void hv_dns_proxy_stop(void);
+/* For this many seconds, Apple's time servers (time.apple.com and its kin) are the host itself, 10.0.2.2, which answers
+   time requests (guest_clock.c): with the host offline their names would not resolve and the guest would not ask. */
+void hv_dns_proxy_time_names(int seconds);
 /* A frame the guest sent: 1 if it was a DNS query this took (its answer comes through send), 0 to pass it on. */
 int hv_dns_proxy_take(const uint8_t *frame, uint32_t len, HvDnsSend send);
 void hv_dns_proxy_stats(uint64_t *answered, uint64_t *handed_back, uint64_t *timed_out);

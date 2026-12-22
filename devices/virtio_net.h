@@ -17,11 +17,14 @@ typedef struct HvVirtioNet {
     uint8_t rx_group[14 + 65535]; /* scratch for one negotiated IPv4 receive offload */
 } HvVirtioNet;
 
-HvVirtioNet *hv_virtio_net_create(HvMachine *m, HvPcie *bus, const uint8_t mac[6]);
+/* msix: offer message interrupts (the board needs a doorbell for them). */
+HvVirtioNet *hv_virtio_net_create(HvMachine *m, HvPcie *bus, const uint8_t mac[6], int msix);
 /* Returns 0 if the guest had no receive buffer posted (the caller keeps the frame for later). */
 int hv_virtio_net_receive(HvVirtioNet *n, const uint8_t *frame, uint32_t len);
 int hv_virtio_net_receive_batch(HvVirtioNet *n, const uint8_t *const *frames,
                                 const uint32_t *lens, int count);
 void hv_virtio_net_set_link(HvVirtioNet *n, int up);
+/* 1 if the guest's driver notices hv_virtio_net_set_link. */
+int hv_virtio_net_hears_link(const HvVirtioNet *n);
 
 #endif

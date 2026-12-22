@@ -11,6 +11,7 @@
 #include "net_slirp.h"
 #include "net_wait.h"
 #include "dns_proxy.h"
+#include "guest_clock.h"
 #include "share.h"
 
 #include <arpa/inet.h>
@@ -324,7 +325,8 @@ static void *net_thread(void *unused) {
     return NULL;
 }
 
-/* A DNS lookup's thread (dns_proxy.c): its answer for the guest, or the query back for libslirp. */
+/* A DNS lookup's thread (dns_proxy.c), or the CPU's own for a time request (guest_clock.c): the answer for the guest,
+   or the query back for libslirp. */
 static void dns_send(const uint8_t *frame, uint32_t len, int guest) {
     if (guest) {
         log_frame("rx dns", frame, len);
@@ -338,7 +340,7 @@ static void transmit(void *opaque, const uint8_t *frame, uint32_t len) {
     hv_net_tx_frames++;
     log_frame("tx", frame, len);
     count_internet(frame, len, 1);
-    if (hv_dns_proxy_take(frame, len, dns_send)) return;
+    if (hv_guest_clock_take(frame, len, dns_send) || hv_dns_proxy_take(frame, len, dns_send)) return;
     enqueue_to_host(frame, len);
 }
 

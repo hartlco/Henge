@@ -13,7 +13,7 @@
 #define NOTIFY_MULT 4
 #define MSIX_TABLE 0x3800 /* MSI-X table and pending bits, after the notify area (16 bytes) */
 #define MSIX_PBA 0x3c00
-#define MSIX_CAP 0x80
+#define MSIX_CAP 0x90 /* after the notify capability: that one is 20 bytes, up to 0x84 */
 #define NO_VECTOR 0xffff
 
 #define DESC_F_NEXT 1
@@ -224,6 +224,18 @@ void hv_virtio_interrupt(HvVirtio *v) {
     }
 }
 
+/* As hv_virtio_interrupt, for a device that knows which queue has news: the others' vectors stay quiet. */
+void hv_virtio_interrupt_queue(HvVirtio *v, int q) {
+    if (!msix_on(v)) {
+        hv_virtio_interrupt(v);
+        return;
+    }
+    v->isr |= 1;
+    msix_send(v, v->msix_q[q]);
+}
+
+int hv_virtio_config_heard(const HvVirtio *v) { return msix_on(v) && v->msix_config < v->msix_n; }
+
 void hv_virtio_config_changed(HvVirtio *v) {
     v->config_gen++;
     v->isr |= 2;
@@ -248,6 +260,13 @@ void hv_virtio_enable_msix(HvVirtio *v, int n) {
     uint32_t table = MSIX_TABLE | BAR, pba = MSIX_PBA | BAR;
     memcpy(c + MSIX_CAP + 4, &table, 4);
     memcpy(c + MSIX_CAP + 8, &pba, 4);
+}
+
+int hv_virtio_loaded_msix(HvVirtio *v) {
+    if (v->pci.config[0x71] == MSIX_CAP) return 1;
+    v->msix_n = 0; /* saved before the device offered it: its driver goes on with the line interrupt */
+    v->pci.wmask[MSIX_CAP + 3] = 0;
+    return 0;
 }
 
 int hv_virtq_pop(HvVirtio *v, int qi, HvVirtqElem *e) {

@@ -27,6 +27,7 @@
 #include "dispatch.h"
 #include "dt_fixup.h"
 #include "exception.h"
+#include "guest_clock.h"
 #include "mmu.h"
 #include "legacy_vmm.h"
 #include "net_slirp.h"
@@ -193,6 +194,14 @@ static const char *pause_problem; /* published with pause_state under pause_mu *
 static uint64_t paused_counter; /* the guest's virtual counter when its CPUs stopped */
 static int64_t paused_wall_ns;  /* and the wall clock then */
 static _Atomic int nudge_after_start; /* resumed: tell the guest someone is here as soon as it runs */
+/* The Mac's date after a long pause (hv_vm_resume_counter, clock_fix_step). Under clock_mu: */
+static pthread_mutex_t clock_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t clock_behind_ns; /* how far the Mac's date is behind since its counter went on where it stopped */
+static uint64_t clock_run;      /* a new number ends the steps of an earlier resume */
+static uint64_t clock_from;     /* host uptime (ns) when the CPUs started */
+static int clock_link_down;
+static int64_t clock_fix_cancel(void);
+static void clock_fix_start(void);
 static int wake_display_on_start; /* set while all CPUs and the previous kicker are stopped */
 
 HvMachine *hv_vm_machine(void) { return &m; }
@@ -519,6 +528,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     atomic_store(&nudge_after_start, 0);
     wake_display_on_start = 0;
     hv_psci_take_held_jump(); /* no pending clock adjustment can cross machines */
+    hv_guest_clock_reset();
     machine_created = 1;
     struct sigaction ill = {.sa_flags = SA_SIGINFO | SA_ONSTACK};
     ill.sa_sigaction = on_ill;
@@ -593,6 +603,7 @@ void hv_vm_destroy(void) {
     display_wayland = NULL;
     os_unfair_lock_unlock(&display_lock);
     stop_input(0);
+    clock_fix_cancel();
     hv_net_detach();
     net_on = 0;
     hv_audio_detach();
@@ -764,7 +775,7 @@ static void *secondary_thread(void *arg) {
 
 /* The network cable out for a moment and back in, as a Mac waking from sleep sees its network come back: macOS
    renews its address and lets connections that died while it was saved go at once. */
-void hv_vm_link_flap(void) {
+void hv_vm_link_flap(int down_ms) {
     if (!machine_created || !board.net) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         if (!machine_created || !board.net || hv_vm_paused()) return;
@@ -772,7 +783,7 @@ void hv_vm_link_flap(void) {
         hv_virtio_net_set_link(board.net, 0);
         hv_dev_unlock(&m);
         fprintf(stderr, "hengevm: network link down (after a resume)\n");
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)down_ms * (int64_t)NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             if (!machine_created || !board.net) return;
             hv_dev_lock(&m);
             hv_virtio_net_set_link(board.net, 1);
@@ -1031,10 +1042,12 @@ int hv_vm_finish_pause(void) {
     /* A wake's time asleep the guest has not collected yet (no CPU_ON since): a save keeps it in the counter; another
        guest sleep keeps holding it for the next wake. */
     if (atomic_load(&cpus[0].halted) != HV_HALT_SLEEP) m.cntvoff -= hv_psci_take_held_jump();
+    int64_t behind = clock_fix_cancel();
+    m.cntvoff -= __atomic_exchange_n(&m.counter_jump, 0, __ATOMIC_SEQ_CST);
     paused_counter = hv_counter() - m.cntvoff;
     struct timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
-    paused_wall_ns = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+    paused_wall_ns = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec - behind; /* the Mac's own date, if still behind */
     hv_virtio_blk_stop(board.root_blk);
     hv_virtio_blk_stop(board.aux_blk);
     hv_virtio_fs_stop(board.fs);
@@ -1075,11 +1088,23 @@ const char *hv_vm_save_problem(void) {
 /* Where the guest's counter goes on from after a pause or a restore: as much later as the wall clock moved meanwhile, so
    its clock is right at once (macOS then also checks it with the network) -- the counter on a host (an iPhone asleep)
    stops for longer than the wall clock does. A jump of 10 minutes was seen to do no harm beyond what a Mac left alone
-   that long does (its display goes off for being idle: hv_vm_start nudges the pointer after it). HV_RESUME_CLOCK=
+   that long does (its display goes off for being idle: hv_vm_start nudges the pointer after it).
+
+   A longer one does harm: a Mac's counter stops while it sleeps, so macOS never sees such a jump, and every periodic
+   timer runs once for each period it missed. After 26 hours that was about 80 s of CPU time in the first 30 s, most of
+   it audioclocksyncd's. So after CLOCK_STEADY_S or more the counter goes on where it stopped, as after a sleep, and
+   the date follows a moment later: hv_vm_prepare_wake and clock_fix_step. HV_RESUME_CLOCK=jump: always move the counter;
    continuous: no time passes for the guest at all (its clock is then behind until macOS sets it, which can be hours). */
-uint64_t hv_vm_resume_counter(uint64_t counter, int64_t wall_ns) {
+enum { CLOCK_STEADY_S = 600, CLOCK_DOWN_MS = 300, CLOCK_UP_MS = 1800, CLOCK_STEP_MS = 250, CLOCK_GIVE_UP_S = 20, CLOCK_PART_S = 2700,
+       CLOCK_LAST_S = 30, CLOCK_NEAR_S = 30 };
+
+static int resume_clock_is(const char *what) {
     const char *how = getenv("HV_RESUME_CLOCK");
-    if (how && !strcmp(how, "continuous")) return counter;
+    return how && !strcmp(how, what);
+}
+
+uint64_t hv_vm_resume_counter(uint64_t counter, int64_t wall_ns) {
+    if (resume_clock_is("continuous")) return counter;
     struct timespec now;
     clock_gettime(CLOCK_REALTIME, &now);
     int64_t gone = (int64_t)now.tv_sec * 1000000000 + now.tv_nsec - wall_ns;
@@ -1089,6 +1114,98 @@ uint64_t hv_vm_resume_counter(uint64_t counter, int64_t wall_ns) {
 }
 uint64_t hv_vm_paused_counter(void) { return paused_counter; }
 int64_t hv_vm_paused_wall_ns(void) { return paused_wall_ns; }
+
+/* The steps after the CPUs started with their counter where it stopped. macOS sets its date itself, with no more rights
+   than any Mac's network has: pull the cable and put it back. Then apsd connects to Apple again and passes the time it
+   gets there to timed, and timed asks a time server if its own estimate is old, which guest_clock.c answers (it works
+   offline). Left alone, timed would do either only every 15 minutes or so. In the lab the date was right 2.4 s after
+   the start.
+
+   With the iPad offline neither happens: timed waits for its next check, some 40 minutes away by the Mac's own clock.
+   So after CLOCK_GIVE_UP_S move the counter on by CLOCK_PART_S, which makes that check due and costs little. If the
+   date is still behind at CLOCK_LAST_S (Set time automatically is off, say), move it on by all the rest: late, but no
+   worse than at the start. */
+static int64_t clock_error_ns(void) { /* the Mac's date less the right one; INT64_MIN: cannot tell */
+    int64_t date;
+    if (hv_guest_clock_read(&m, &date)) return INT64_MIN;
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    return date - (int64_t)now.tv_sec * 1000000000 - now.tv_nsec;
+}
+
+static void clock_set_link(int up) { /* clock_mu held */
+    clock_link_down = !up;
+    hv_dev_lock(&m);
+    hv_virtio_net_set_link(board.net, up);
+    hv_dev_unlock(&m);
+}
+
+static void clock_fix_step(uint64_t run, int link) { /* link: 0 not pulled yet, 1 out, 2 back in, 3 and the first part moved on */
+    int jumped = 0;
+    pthread_mutex_lock(&clock_mu);
+    if (run != clock_run || !clock_behind_ns) {
+        pthread_mutex_unlock(&clock_mu);
+        return;
+    }
+    uint64_t ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - clock_from) / NSEC_PER_MSEC;
+    if (link == 0 && ms >= CLOCK_DOWN_MS) clock_set_link(0), link = 1;
+    else if (link == 1 && ms >= CLOCK_UP_MS) clock_set_link(1), link = 2;
+    int64_t off = clock_error_ns(), part = CLOCK_PART_S * (int64_t)NSEC_PER_SEC;
+    int asked = hv_guest_clock_served(), near = off != INT64_MIN && llabs(off) < CLOCK_NEAR_S * (int64_t)NSEC_PER_SEC;
+    int late = ms >= (uint64_t)(link == 3 ? CLOCK_LAST_S : CLOCK_GIVE_UP_S) * 1000;
+    if (near || (late && off == INT64_MIN && asked)) {
+        fprintf(stderr, "hengevm: clock: the Mac's date is right %.1f s after the resume (%d time requests answered here)\n", ms / 1e3, asked);
+        clock_behind_ns = 0;
+    } else if (late) {
+        if (link == 3 || part > clock_behind_ns) part = clock_behind_ns;
+        fprintf(stderr, "hengevm: clock: the Mac did not set its date in %.0f s (%d time requests answered here): moving its counter on by %.2f h\n",
+                ms / 1e3, asked, (double)part / 3.6e12);
+        hv_machine_jump_counter(&m, (uint64_t)part / 125 * 3);
+        clock_behind_ns -= part;
+        link = 3;
+        jumped = 1;
+    }
+    if (clock_behind_ns) {
+        int next = link;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, CLOCK_STEP_MS * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            clock_fix_step(run, next);
+        });
+    }
+    if (!clock_behind_ns && clock_link_down) clock_set_link(1);
+    pthread_mutex_unlock(&clock_mu);
+    if (jumped) { /* as after a start: macOS now takes the user as idle for that long */
+        usleep(200000);
+        hv_vm_mouse_move(1, 0);
+        hv_vm_mouse_move(-1, 0);
+    }
+}
+
+static void clock_fix_start(void) {
+    pthread_mutex_lock(&clock_mu);
+    if (clock_behind_ns) {
+        uint64_t run = ++clock_run;
+        clock_from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        hv_guest_clock_serve(60);
+        fprintf(stderr, "hengevm: clock: away %.1f h: the Mac's counter goes on where it stopped, its date follows\n", (double)clock_behind_ns / 3.6e12);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, CLOCK_DOWN_MS * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            clock_fix_step(run, 0);
+        });
+    }
+    pthread_mutex_unlock(&clock_mu);
+}
+
+/* A pause or the end of the machine: no step runs after this. The cable is back in, and what the Mac's date still lacks
+   is for the next resume (paused_wall_ns). Device lock not held. */
+static int64_t clock_fix_cancel(void) {
+    pthread_mutex_lock(&clock_mu);
+    clock_run++;
+    int64_t behind = clock_behind_ns, off = behind ? clock_error_ns() : INT64_MIN;
+    if (off != INT64_MIN && llabs(off) < CLOCK_NEAR_S * (int64_t)NSEC_PER_SEC) behind = 0; /* set since the last step */
+    clock_behind_ns = 0;
+    if (clock_link_down) clock_set_link(1);
+    pthread_mutex_unlock(&clock_mu);
+    return behind;
+}
 
 int hv_vm_pause(void) {
     pthread_mutex_lock(&pause_mu);
@@ -1155,6 +1272,15 @@ void hv_vm_prepare_wake(uint64_t entry, uint64_t counter, int64_t wall_ns, int u
         hv_psci_hold_counter_jump(resume_at - counter);
         resume_at = counter;
     }
+    pthread_mutex_lock(&clock_mu);
+    clock_run++;
+    clock_behind_ns = 0;
+    if (!entry && resume_at - counter >= CLOCK_STEADY_S * 24000000ull && !resume_clock_is("jump") && net_on &&
+        hv_virtio_net_hears_link(board.net)) { /* a guest's own sleep keeps its own time: macOS reads the RTC */
+        clock_behind_ns = (int64_t)((resume_at - counter) / 3 * 125);
+        resume_at = counter;
+    }
+    pthread_mutex_unlock(&clock_mu);
     m.cntvoff = hv_counter() - resume_at;
     for (int i = 0; i < ncpus; i++) {
         cpus[i].cntvoff = m.cntvoff;
@@ -1291,6 +1417,7 @@ int hv_vm_start(int cpu0, void (*on_exit)(int reason), const char *consume_save)
     }
     atomic_store(&input_stopping, 0);
     start_ok = 1;
+    clock_fix_start();
     pthread_cond_broadcast(&pause_cv);
     pthread_mutex_unlock(&pause_mu);
     pthread_attr_destroy(&attr);

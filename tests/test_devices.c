@@ -1352,6 +1352,66 @@ static void test_tcp_send_offload(int slot, uint64_t bar, uint64_t ring, uint64_
     check("both checksums finished here", board.net->tx_checksums - summed, 2);
 }
 
+/* Every capability stays clear of the next: the message interrupts' once began in the last field of the notify one, and
+   macOS then rang the wrong doorbell for every queue but the first. */
+static uint8_t check_caps(int slot) {
+    uint64_t cfg = VMAPPLE_PCIE_ECAM + ((uint64_t)slot << 15);
+    uint8_t cap = rd8(cfg + 0x34), msix = 0;
+    while (cap) {
+        uint8_t next = rd8(cfg + cap + 1), len = rd8(cfg + cap) == 0x11 ? 12 : rd8(cfg + cap + 2);
+        if (next) check("capability ends before the next", cap + len <= next, 1);
+        if (rd8(cfg + cap) == 0x11) msix = cap;
+        else if (rd8(cfg + cap + 3) == 2) check("notify multiplier", (check("notify capability length", len, 20), rd32(cfg + cap + 16)), 4);
+        cap = next;
+    }
+    return msix;
+}
+
+/* macOS learns that the network went away and came back only through a config vector of its own. */
+static void test_net_msix(int slot, uint64_t bar) {
+    uint64_t cfg = VMAPPLE_PCIE_ECAM + ((uint64_t)slot << 15);
+    uint8_t cap = check_caps(slot);
+    check("network MSI-X capability", cap != 0, 1);
+    check("network MSI-X: three vectors", (rd16(cfg + cap + 2) & 0x7ff) + 1, 3);
+    check("line interrupt: link changes go unheard", hv_virtio_net_hears_link(board.net), 0);
+    uint64_t table = bar + (rd32(cfg + cap + 4) & ~7u);
+    const int first = VMAPPLE_MSI_BASE + 8;
+    for (int i = 0; i < 3; i++) {
+        wr32(table + 16u * (unsigned)i, (uint32_t)(VMAPPLE_GIC_MSI + 0x40));
+        wr32(table + 16u * (unsigned)i + 4, 0);
+        wr32(table + 16u * (unsigned)i + 8, (uint32_t)(first + i));
+        wr32(table + 16u * (unsigned)i + 12, 0);
+        board.gic->latch[first + i] = 0;
+    }
+    wr16(bar + 0x10, 0);
+    for (int q = 0; q < 2; q++) wr16(bar + 0x16, (uint16_t)q), wr16(bar + 0x1a, (uint16_t)(q + 1));
+    wr16(cfg + cap + 2, 0x8000);
+#define SENT(i) (board.gic->latch[first + (i)] ? (board.gic->latch[first + (i)] = 0, 1) : 0)
+    hv_virtio_interrupt_queue(&board.net->vio, 0);
+    check("receive queue's vector alone", SENT(0) << 2 | SENT(1) << 1 | SENT(2), 2);
+    hv_virtio_interrupt_queue(&board.net->vio, 1);
+    check("transmit queue's vector alone", SENT(0) << 2 | SENT(1) << 1 | SENT(2), 1);
+    uint64_t agreed = board.net->vio.driver_features;
+    board.net->vio.driver_features = agreed | 1u << 16; /* VIRTIO_NET_F_STATUS */
+    check("link changes heard", hv_virtio_net_hears_link(board.net), 1);
+    hv_virtio_net_set_link(board.net, 0);
+    check("cable out: status", rd16(bar + 0x2000 + 6), 0);
+    check("cable out: the config vector alone", SENT(0) << 2 | SENT(1) << 1 | SENT(2), 4);
+    hv_virtio_net_set_link(board.net, 1);
+    check("cable in: status", rd16(bar + 0x2000 + 6), 1);
+    check("cable in: the config vector alone", SENT(0) << 2 | SENT(1) << 1 | SENT(2), 4);
+#undef SENT
+    board.net->vio.driver_features = agreed;
+    /* A Mac saved before the network had message interrupts: no such capability in its registers. */
+    HvVirtio old = board.net->vio;
+    check("saved with message interrupts", hv_virtio_loaded_msix(&old), 1);
+    old.pci.config[0x71] = 0;
+    check("saved without", hv_virtio_loaded_msix(&old), 0);
+    check("goes on without", old.msix_n, 0);
+    check("...and hears nothing", hv_virtio_net_hears_link(&(HvVirtioNet){.vio = old}), 0);
+    wr16(cfg + cap + 2, 0);
+}
+
 static void test_virtio_net(void) {
     int slot = (int)find_slot(0x1af4, 0x1041, 0);
     check("virtio-net enumerated", slot >= 0 && slot < 32, 1);
@@ -1395,6 +1455,7 @@ static void test_virtio_net(void) {
     memcpy(&used_len, ram(rxq + 0x2000 + 8), 4);
     check("RX used length", used_len, 76);
     check("RX byte count", board.net->rx_bytes, 64);
+    test_net_msix(slot, bar);
     test_tcp_receive_offload(slot, bar, ring, buf);
     test_tcp_send_offload(slot, bar, ring, buf);
 }
@@ -1548,6 +1609,7 @@ static void test_virtio_balloon(void) {
     }
     check("MSI-X capability", msix != 0, 1);
     check("MSI-X: three vectors", (rd16(cfg + msix + 2) & 0x7ff) + 1, 3);
+    check("capabilities apart", check_caps(slot), msix);
     check("MSI-X table in BAR 4", rd32(cfg + msix + 4) & 7, 4);
     uint64_t table = bar + (rd32(cfg + msix + 4) & ~7u);
     const int intid = VMAPPLE_MSI_BASE + 5;

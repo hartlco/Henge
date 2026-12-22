@@ -1672,15 +1672,23 @@ static void stop_the_world(HvCpu *cpu) {
             if (spins > 100) sched_yield();
         }
         if (m->gen_checks) for (int i = 0; i < m->ncpus; i++) if (m->cpus[i] && m->cpus[i] != cpu && m->cpus[i]->pc_state->active) fprintf(stderr, "hengevm: flush while cpu %d is active\n", i);
-        pthread_mutex_lock(&m->tr_mu);
-        if (kind == HV_FLUSH_EVICT) hv_evict_blocks(m);
-        else hv_flush_blocks(m);
-        pthread_mutex_unlock(&m->tr_mu);
+        uint64_t jump = __atomic_exchange_n(&m->counter_jump, 0, __ATOMIC_SEQ_CST);
+        if (jump) {
+            m->cntvoff -= jump;
+            for (int i = 0; i < m->ncpus; i++) if (m->cpus[i]) m->cpus[i]->cntvoff = m->cntvoff;
+        }
+        if (kind != HV_FLUSH_STOP) {
+            pthread_mutex_lock(&m->tr_mu);
+            if (kind == HV_FLUSH_EVICT) hv_evict_blocks(m);
+            else hv_flush_blocks(m);
+            pthread_mutex_unlock(&m->tr_mu);
+        }
         if (cpu->pc_state) __atomic_store_n(&cpu->pc_state->phase, HV_PHASE_RUN, __ATOMIC_RELAXED);
         pthread_mutex_lock(&m->stw_mu);
         __atomic_store_n(&m->stw_active, 0, __ATOMIC_SEQ_CST);
         pthread_cond_broadcast(&m->stw_cv);
         pthread_mutex_unlock(&m->stw_mu);
+        if (jump) for (int i = 0; i < m->ncpus; i++) if (m->cpus[i]) hv_cpu_wake(m->cpus[i]); /* look at the timers again */
     } else if (m->stw_active) {
         park(cpu);
         while (m->stw_active) pthread_cond_wait(&m->stw_cv, &m->stw_mu);

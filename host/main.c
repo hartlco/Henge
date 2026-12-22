@@ -638,7 +638,7 @@ static void *input_thread(void *unused) {
         else if (!strcmp(line, "sipdump")) hv_dt_fixup_sip_dump(); /* lab: the SIP slot and where boot_args points */
         else if (!strncmp(line, "save ", 5)) save_now(line + 5, 0);
         else if (!strncmp(line, "saveexit ", 9)) save_now(line + 9, 1);
-        else if (!strncmp(line, "linkflap", 8)) hv_vm_link_flap();
+        else if (!strncmp(line, "linkflap", 8)) hv_vm_link_flap(atof(line + 8) > 0 ? (int)(atof(line + 8) * 1000) : 2000); /* "linkflap [SECONDS]" */
         else if (!strncmp(line, "fsadd ", 6)) { /* "fsadd NAME=PATH": another folder in the shared folder, live */
             char *eq = strchr(line + 6, '=');
             if (eq) *eq = 0;

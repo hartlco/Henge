@@ -194,7 +194,7 @@ static void notify(HvVirtio *v, int q) {
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         const uint16_t *flags = hv_phys_ptr(v->m, v->q[TXQ].avail, sizeof *flags);
         if (!flags || !(__atomic_load_n(flags, __ATOMIC_ACQUIRE) & VIRTQ_AVAIL_F_NO_INTERRUPT))
-            hv_virtio_interrupt(v);
+            hv_virtio_interrupt_queue(v, TXQ);
     }
 }
 
@@ -233,7 +233,7 @@ drop:
 int hv_virtio_net_receive(HvVirtioNet *n, const uint8_t *frame, uint32_t len) {
     int notify = 0;
     int ok = push_rx(n, &frame, &len, 1, &notify);
-    if (notify) hv_virtio_interrupt(&n->vio);
+    if (notify) hv_virtio_interrupt_queue(&n->vio, RXQ);
     return ok;
 }
 
@@ -245,11 +245,11 @@ int hv_virtio_net_receive_batch(HvVirtioNet *n, const uint8_t *const *frames,
         if (!used) break;
         sent += used;
     }
-    if (notify) hv_virtio_interrupt(&n->vio);
+    if (notify) hv_virtio_interrupt_queue(&n->vio, RXQ);
     return sent;
 }
 
-HvVirtioNet *hv_virtio_net_create(HvMachine *m, HvPcie *bus, const uint8_t mac[6]) {
+HvVirtioNet *hv_virtio_net_create(HvMachine *m, HvPcie *bus, const uint8_t mac[6], int msix) {
     HvVirtioNet *n = calloc(1, sizeof *n);
     HvVirtio *v = &n->vio;
     /* HV_NET_NO_OFFLOAD=1: the guest checksums and cuts up what it sends itself, as before build 156. */
@@ -262,8 +262,16 @@ HvVirtioNet *hv_virtio_net_create(HvMachine *m, HvPcie *bus, const uint8_t mac[6
     memcpy(v->config + 6, &status, 2);
     memcpy(v->config + 8, &pairs, 2);
     v->config_len = 12;
+    /* Config, receive, transmit. macOS hears of the link going down or up only this way: with a line interrupt its
+       driver never registers for config changes (AppleVirtIOPCITransport::setConfigAction). HV_NET_MSIX=0: as before. */
+    const char *off = getenv("HV_NET_MSIX");
+    if (msix && !(off && !strcmp(off, "0"))) hv_virtio_enable_msix(v, 3);
     hv_pcie_attach(bus, &v->pci);
     return n;
+}
+
+int hv_virtio_net_hears_link(const HvVirtioNet *n) {
+    return n && (n->vio.driver_features & F_STATUS) && hv_virtio_config_heard(&n->vio);
 }
 
 /* The cable out (up = 0) or back in: the guest is told its configuration changed. Device lock held. */

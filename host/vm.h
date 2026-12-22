@@ -132,8 +132,8 @@ uint64_t hv_vm_paused_counter(void); /* the guest's virtual counter when it paus
 /* The counter to go on from after a pause or a restore made at wall_ns (CLOCK_REALTIME): see vm.c. */
 uint64_t hv_vm_resume_counter(uint64_t counter, int64_t wall_ns);
 int64_t hv_vm_paused_wall_ns(void);
-/* After a resume (or a long pause): the network link down for 2 s, 1.5 s from now. */
-void hv_vm_link_flap(void);
+/* Lab: the network link down for down_ms, 1.5 s from now. */
+void hv_vm_link_flap(int down_ms);
 int hv_vm_flush_disks(void);
 /* The CPUs stopped, but a disk flush failed. Never treat this as a clean PSCI restart. */
 enum { HV_VM_EXIT_DISK = -2 };
