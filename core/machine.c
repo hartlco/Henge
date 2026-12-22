@@ -327,6 +327,44 @@ static void proc_sample(HvCpu *cpu, uint64_t w) {
     }
 }
 
+/* CPU thread. Best effort, as hv_guest_process: a walk that fails ends the list of callers. */
+void hv_spike_sample(HvCpu *cpu, int32_t call, uint64_t pc) {
+    HvPerCpu *p = cpu->pc_state;
+    if (!p || ++p->spike_n % HV_SPIKE_EVERY) return;
+    if (!p->spike) {
+        HvSpikeSample *t = calloc(HV_SPIKE_SLOTS, sizeof *t);
+        if (!t) return;
+        __atomic_store_n(&p->spike, t, __ATOMIC_RELEASE);
+    }
+    uint32_t gen = __atomic_load_n(&cpu->m->spike_gen, __ATOMIC_RELAXED);
+    if (p->spike_gen != gen) {
+        for (int i = 0; i < HV_SPIKE_SLOTS; i++) __atomic_store_n(&p->spike[i].n, 0, __ATOMIC_RELAXED);
+        p->spike_gen = gen, p->spike_lost = 0;
+    }
+    HvSpikeSample s = {.call = call, .name = "?"};
+    uint64_t fp = cpu->x[29], fr[2] = {0, cpu->x[30]}, h = (uint32_t)call;
+    s.at[0] = pc;
+    for (int i = 1; i < HV_SPIKE_FRAMES; i++) {
+        s.at[i] = cpu->el ? fr[1] | 0xffff800000000000ull : fr[1] & 0x7fffffffffffull; /* a signed return address: 47 bits are the address */
+        if ((fp & 15) || fp < 4096 || read_kva(cpu, fp, fr, sizeof fr) || fr[0] <= fp) break;
+        fp = fr[0];
+    }
+    hv_guest_process(cpu, s.name);
+    for (int i = 0; i < HV_SPIKE_FRAMES; i++) h = (h ^ s.at[i]) * 0x9e3779b97f4a7c15ull;
+    for (int k = 0; k < HV_SPIKE_SLOTS; k++) {
+        HvSpikeSample *t = &p->spike[((h >> 58) + (uint32_t)k) % HV_SPIKE_SLOTS];
+        uint32_t n = t->n;
+        if (n && (t->call != call || memcmp(t->at, s.at, sizeof s.at) || strncmp(t->name, s.name, sizeof s.name))) continue;
+        if (!n) {
+            s.n = 0;
+            *t = s;
+        }
+        __atomic_store_n(&t->n, n + 1, __ATOMIC_RELEASE);
+        return;
+    }
+    p->spike_lost++;
+}
+
 void hv_proc_sample_all(HvMachine *m) {
     HvQos *q = &m->qos;
     uint64_t now = mach_absolute_time();
@@ -345,6 +383,11 @@ void hv_proc_sample_all(HvMachine *m) {
         __atomic_store_n(&q->top_pm, (uint32_t)(pm > 1000 ? 1000 : pm), __ATOMIC_RELAXED);
         memset(q->thr, 0, sizeof q->thr);
         q->win_start = now;
+        uint64_t irqs = 0; /* and is the guest in an interrupt storm: then its CPUs note what they do */
+        for (int i = 0; i < m->ncpus; i++) irqs += __atomic_load_n(&m->percpu[i].stats.interrupts, __ATOMIC_RELAXED);
+        uint64_t rate = m->spike_at ? (irqs - m->spike_irqs) * 24000000 / (now - m->spike_at) : 0;
+        m->spike_irqs = irqs, m->spike_at = now;
+        __atomic_store_n(&m->spike, m->stats_interval && rate >= HV_SPIKE_IRQS ? (uint32_t)rate : 0, __ATOMIC_RELAXED);
     }
 }
 
@@ -825,6 +868,8 @@ void hv_machine_free(HvMachine *m) {
         m->percpu[i].reg_sites = NULL;
         free(m->percpu[i].procs);
         m->percpu[i].procs = NULL;
+        free(m->percpu[i].spike);
+        m->percpu[i].spike = NULL;
         for (int k = 0; k < HV_STASHES; k++) {
             free(m->percpu[i].stash[k].slot);
             free(m->percpu[i].stash[k].ent);

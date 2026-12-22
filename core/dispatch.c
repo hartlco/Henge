@@ -823,6 +823,8 @@ static void count_reg(HvCpu *cpu, const HvHelperInfo *info) {
         __atomic_store_n(&p->reg_hist, h, __ATOMIC_RELEASE);
     }
     h[(info->insn >> 5) & 0xffff] += info->op == HV_OP_MRS ? 1 : 1ull << 32;
+    if (cpu->m->spike && info->op == HV_OP_MSR && ((info->insn >> 5) & 0xffff) == (3 << 14 | 12 << 7 | 11 << 3 | 5)) /* ICC_SGI1R_EL1 */
+        hv_spike_sample(cpu, HV_SPIKE_SEND, info->pc);
     /* Which guest instruction it was. Only this CPU writes its table, and it starts afresh once print_stats has
        read it: what this CPU counts in between is lost (it is for finding the hot spots, not for totals). */
     HvRegSite *t = p->reg_sites;
@@ -996,6 +998,46 @@ void hv_debug_el0_in_kernel(HvCpu *cpu, const char *what) {
                             (unsigned long long)p->elchg[i].from, (unsigned long long)p->elchg[i].spsr);
             }
         }
+    }
+}
+
+/* What the CPUs noted while interrupts came at HV_SPIKE_IRQS a second or more, most frequent first. The addresses are the
+   guest's own: user code's shared cache slide shows in the system call's own address (its place in the page is known),
+   the kernel's in vbar. */
+static void print_spike(HvMachine *m) {
+    static HvSpikeSample all[HV_MAX_CPUS * HV_SPIKE_SLOTS];
+    int nall = 0;
+    uint32_t total = 0, lost = 0, gen = m->spike_gen;
+    for (int i = 0; i < m->ncpus; i++) {
+        HvPerCpu *p = &m->percpu[i];
+        const HvSpikeSample *t = __atomic_load_n(&p->spike, __ATOMIC_ACQUIRE);
+        if (!t || p->spike_gen != gen) continue;
+        lost += p->spike_lost;
+        for (int k = 0; k < HV_SPIKE_SLOTS; k++) {
+            uint32_t n = __atomic_load_n(&t[k].n, __ATOMIC_ACQUIRE);
+            if (!n) continue;
+            total += n;
+            int j = 0;
+            while (j < nall && (all[j].call != t[k].call || memcmp(all[j].at, t[k].at, sizeof all[j].at) || strncmp(all[j].name, t[k].name, sizeof all[j].name))) j++;
+            if (j == nall) all[nall] = t[k], all[nall++].n = 0;
+            all[j].n += n;
+        }
+    }
+    __atomic_store_n(&m->spike_gen, gen + 1, __ATOMIC_RELAXED);
+    if (!total) return;
+    fprintf(stderr, "   interrupt spike: %u system calls and interrupts sent, 1 in %d noted (%u more not kept); kernel vbar %llx\n", total + lost,
+            HV_SPIKE_EVERY, lost, (unsigned long long)m->cpus[0]->vbar_el1);
+    for (int k = 0; k < 12; k++) {
+        int bi = -1;
+        for (int j = 0; j < nall; j++)
+            if (all[j].n && (bi < 0 || all[j].n > all[bi].n)) bi = j;
+        if (bi < 0) break;
+        fprintf(stderr, "    %4.1f%% %.23s", 100.0 * all[bi].n / (total + lost), all[bi].name);
+        if (all[bi].call == HV_SPIKE_SEND) fprintf(stderr, " wakes another CPU:");
+        else fprintf(stderr, " call %d:", all[bi].call);
+        for (int i = 0; i < HV_SPIKE_FRAMES && all[bi].at[i]; i++) fprintf(stderr, " %llx", (unsigned long long)all[bi].at[i]);
+        fputc('\n', stderr);
+        all[bi].n = 0;
     }
 }
 
@@ -1520,6 +1562,7 @@ static void print_stats(HvCpu *cpu) {
             fputc('\n', stderr);
         }
     }
+    print_spike(m);
     *last = *s;
     m->stats_last = now;
     hv_fp_enter(cpu);

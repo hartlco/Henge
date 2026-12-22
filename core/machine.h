@@ -266,6 +266,8 @@ typedef struct HvPerCpu {
     /* --stats: which guest process this CPU was running at its ticks (hv_proc_sample), started afresh like reg_sites. */
     struct HvProcSample *procs;  /* written by the sampling thread (hv_proc_sample_all), read by print_stats */
     uint32_t proc_gen;
+    struct HvSpikeSample *spike;       /* this CPU's own thread writes it (hv_spike_sample), print_stats reads */
+    uint32_t spike_gen, spike_n, spike_lost;
     int in_wait;                 /* waiting in place for an event (WFE, an empty ISR_EL1 read): the guest is idle */
     HvVImageHistory vimage;
 } HvPerCpu;
@@ -278,6 +280,20 @@ typedef struct HvProcSample {
     uint32_t n, el1, low;
 } HvProcSample;
 #define HV_PROC_SLOTS 32
+/* --stats, only while the guest takes HV_SPIKE_IRQS interrupts a second or more: which loop is behind it. One in
+   HV_SPIKE_EVERY system calls, and of the interrupts CPUs send each other, with the process and its callers. */
+#define HV_SPIKE_IRQS 40000
+#define HV_SPIKE_EVERY 64
+#define HV_SPIKE_SLOTS 64
+#define HV_SPIKE_FRAMES 7
+typedef struct HvSpikeSample {
+    uint64_t at[HV_SPIKE_FRAMES]; /* where it was made, and the return addresses above (PAC bits off) */
+    char name[24];
+    int32_t call;                 /* x16: a BSD call, negative a Mach trap; HV_SPIKE_SEND: an interrupt to other CPUs */
+    uint32_t n;
+} HvSpikeSample;
+#define HV_SPIKE_SEND INT32_MIN
+void hv_spike_sample(HvCpu *cpu, int32_t call, uint64_t pc);
 /* --stats: the kicker, about once a millisecond: which guest process each running CPU has (not one asleep in WFI). */
 void hv_proc_sample_all(struct HvMachine *m);
 /* Best-effort XNU attribution. On failure return 0 and leave name alone. */
@@ -407,6 +423,9 @@ typedef struct HvMachine {
     uint64_t stats_start, stats_last; /* primary CPU's sampling times for this VM */
     uint32_t reg_site_gen;    /* bumped by print_stats once it has read every CPU's reg_sites */
     uint32_t proc_gen;        /* the same for the CPUs' procs */
+    uint32_t spike_gen;       /* and for their spike samples */
+    uint32_t spike;           /* interrupts a second over the last second or so, if HV_SPIKE_IRQS or more (the kicker) */
+    uint64_t spike_irqs, spike_at;
     uint64_t stats_last_busy; /* CPU time in nanoseconds at the previous sample */
     int chain;               /* block chaining and the indirect-branch cache are enabled */
     uint64_t *slots;         /* chainable exits' targets (0: not chained) */

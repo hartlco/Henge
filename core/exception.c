@@ -276,6 +276,7 @@ int hv_exception_insn(HvCpu *cpu, uint32_t insn, uint64_t pc) {
         hv_debug_args(cpu);
     }
     if (opc == 0 && ll == 1) { /* SVC: ELR is the next instruction */
+        if (cpu->m->spike && !cpu->el) hv_spike_sample(cpu, (int32_t)cpu->x[16], pc);
         hv_take_exception(cpu, HV_EXC_SYNC, HV_EC_SVC64 << 26 | 1u << 25 | imm16, 0, 0, pc + 4);
         return 1;
     }
