@@ -2619,6 +2619,38 @@ int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t a
     return -1;
 }
 
+/* macOS's QuartzCore, display_timer_callback() (the same in 15.6.1, 24G90, and 15.8.3, 24H241): works out when one of
+   WindowServer's refresh timers fires next. It steps by the interval the timer was last aligned to the display with
+   (+0xd8). WindowServer aligns its pointer timer on one thread while another may be stopping the refreshes, which marks
+   the timings they share as off: their interval then reads 0. The two timers are half a frame apart, so this only
+   happens when the CPUs were held up for about that long, but the 0 is kept: the timer is always due, about 75,000
+   times a second whenever the screen changes, until the Mac restarts.
+   The interval asked for is one field before (+0xd0): the same on a display with one refresh rate, and never set to 0.
+   Reading that instead also cures a saved Mac that is in that state already. */
+#define TIMER_ALIGNED LDR_X(22, 20, 0xd8)
+#define TIMER_ASKED LDR_X(22, 20, 0xd0)
+static const uint32_t timer_next[] = {
+    TIMER_ALIGNED,
+    0xeb1502e8, 0x540009a4, /* subs x8, x23, x21; b.mi (early) */
+    0xeb16011f, 0x5400096c, /* cmp x8, x22; b.gt (late by more than an interval) */
+    0xf9407688, 0xd342fd08, 0xcb0802a1, /* ldr x8, [x20, #0xe8]; lsr x8, x8, #2; sub x1, x21, x8 */
+    0xf9407a88, 0xa90123ff, 0xf90013f6, /* ldr x8, [x20, #0xf0]; stp xzr, x8, [sp, #16]; str x22, [sp, #32] */
+    0x910043e0, 0xd2800002, /* add x0, sp, #16; mov x2, #0 */
+};
+
+/* The block's code with that load changed, if instruction i starts the sequence. The guest's memory stays as it is. */
+static const uint32_t *fix_display_timer(const HvBlock *b, const uint32_t *code, uint32_t i, uint32_t max, uint32_t avail) {
+    static __thread uint32_t copy[HV_MAX_BLOCK_INSNS];
+    static int told;
+    if (!hv_knob[HV_K_DISPLAY_TIMER] || (b->flags & HV_BLOCK_EL1) || avail - i < sizeof timer_next / 4 ||
+        memcmp(code + i, timer_next, sizeof timer_next)) return NULL;
+    memcpy(copy, code, max * sizeof *copy);
+    copy[i] = TIMER_ASKED;
+    if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED))
+        fprintf(stderr, "hengevm: macOS's display timers keep their interval (at %llx)\n", (unsigned long long)b->va + 4ull * i);
+    return copy;
+}
+
 static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, int nogroup) {
     Emit *e = &E;
     e->n = e->other_n = e->npool = e->nfix = e->nool = e->nsite = e->nrel = 0;
@@ -2657,6 +2689,13 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         e->cur_i = i;
         e->u_prev = e->u_live, e->u_live = 0;
         uint32_t n0 = e->n;
+        if (__builtin_expect(code[i] == TIMER_ALIGNED, 0)) {
+            const uint32_t *fixed = fix_display_timer(b, code, i, max, avail);
+            if (fixed) { /* start over: what was planned and written may depend on the load */
+                hv_translate_discard_slots(m);
+                return translate_emit(m, b, fixed, max, nogroup);
+            }
+        }
         ended = translate_one(e, code[i], pc);
         if (m->stats_interval) {
             HvInsnKind k = hv_classify(code[i]);

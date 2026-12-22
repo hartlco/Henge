@@ -237,6 +237,34 @@ static void check_rows(void) {
     assert(s->formats == 2 && s->bad_format == 1 && !memcmp(ram[10], &f, sizeof f));
 }
 
+/* The interval macOS's display timers step by: the one asked for, not the aligned one, which can be left at 0. */
+static uint64_t timer_interval(int on, uint32_t last) {
+    static const uint32_t next[] = {0xf9406e96, 0xeb1502e8, 0x540009a4, 0xeb16011f, 0x5400096c, 0xf9407688, 0xd342fd08,
+                                    0xcb0802a1, 0xf9407a88, 0xa90123ff, 0xf90013f6, 0x910043e0};
+    enum { AT = 0xaec, WORDS = sizeof next / 4 };
+    uint32_t *insn = (uint32_t *)(ram[CODE] + AT);
+    reset();
+    memcpy(insn, next, sizeof next);
+    insn[WORDS] = last;
+    leaf[LENGTH] = PA(LENGTH) | RW;
+    uint64_t *timer = (uint64_t *)ram[LENGTH];
+    memset(timer, 0, 0x100);
+    timer[0xd0 / 8] = 400000;
+    cpu.pc = VA(CODE) + AT - 4; /* the sequence starts inside the block, as it can in macOS */
+    insn[-1] = 0xd503201f;
+    cpu.x[20] = VA(LENGTH);
+    cpu.x[21] = 1000000, cpu.x[23] = 1000100;
+    cpu.sp_el0 = cpu.sp = VA(LENGTH) + 0x1000;
+    assert(hv_knob_set(&machine, "HV_DISPLAY_TIMER", on)); /* also drops the last case's code */
+    machine.stop_pc = VA(CODE) + AT + 4 * (WORDS + 1);
+    machine.stop_pc2 = VA(CODE) + AT + 4 * 4 + 0x12c; /* late by more than an interval of 0 */
+    assert(hv_run(&cpu) == HV_EXIT_HALT);
+    assert(cpu.pc == (cpu.x[22] ? machine.stop_pc : machine.stop_pc2));
+    assert(insn[0] == next[0]); /* the guest's own code is untouched */
+    machine.stop_pc = machine.stop_pc2 = ~0ull;
+    return cpu.x[22];
+}
+
 int main(void) {
     /* A fresh VM honors the opt-out. Removing it restores the default. */
     assert(!unsetenv("HV_PROFILE_VIMAGE"));
@@ -339,6 +367,10 @@ int main(void) {
     for (int i = 0; i < PAGE; i++) assert(ram[9][i] == 0x5a);
     check_profile();
     check_rows();
+    assert(hv_knob[HV_K_DISPLAY_TIMER] == 1);
+    assert(timer_interval(1, 0xd2800002) == 400000);
+    assert(timer_interval(0, 0xd2800002) == 0);
+    assert(timer_interval(1, 0xd2800022) == 0); /* one other instruction: not that function */
     hv_machine_free(&machine);
     puts("native calls: ok");
     return 0;

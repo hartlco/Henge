@@ -104,6 +104,16 @@ input and output buffers up to 32 KiB use the host's zlib by default.
 The block still contains the original guest instructions for every
 fallback. Set `HV_NATIVE_CALLS=0` to run all calls in the guest.
 
+### WindowServer's refresh timers
+
+WindowServer can lose the interval of its pointer timer when the CPUs are
+held up while the screen stops updating. The timer then fires without a
+pause whenever the screen changes, until the Mac restarts. The translator
+recognizes the instructions that work out the timer's next time (macOS
+15.6.1 and 15.8.3) and reads the interval from a field that keeps it. The
+log says `macOS's display timers keep their interval` when it does. Set
+`HV_DISPLAY_TIMER=0` to turn it off.
+
 ## Device model
 
 The machine follows the memory map and devices of QEMU's open-source `vmapple`
