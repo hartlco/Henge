@@ -265,6 +265,39 @@ static uint64_t timer_interval(int on, uint32_t last) {
     return cpu.x[22];
 }
 
+/* When the display last refreshed, as WindowServer asks at time now. Refreshes come every 400 and told is the last one the
+   display told it about; it never says when a frame was shown. */
+static uint64_t told_refresh;
+static uint64_t last_refresh(int on, uint64_t now, uint32_t running, uint32_t last) {
+    static const uint32_t code[] = {0xf941da80, 0x8b150008, 0xeb13011f, 0x540000a9, 0xf9402e88, 0x528d5e09, 0xb8696908, 0x35000208,
+                                    0xf94007e8, 0xb40001c8, 0xcb130109, 0xeb08026a, 0x9a898149, 0x9ad5092a, 0x9b15a549,
+                                    0xb40000e9, 0xcb09026a, 0xcb15026b, 0x8b090169, 0xeb08027f};
+    enum { AT = 0x29c, WORDS = sizeof code / 4 };
+    uint32_t *insn = (uint32_t *)(ram[CODE] + AT);
+    reset();
+    memcpy(insn, code, sizeof code);
+    insn[WORDS] = last;
+    insn[WORDS + 1] = 0x14000002; /* b out */
+    insn[WORDS + 2] = 0xaa1303e0; /* mov x0, x19: now */
+    leaf[LENGTH] = PA(LENGTH) | RW;
+    memset(ram[LENGTH], 0, PAGE);
+    uint64_t *server = (uint64_t *)ram[LENGTH];
+    server[0x3b0 / 8] = told_refresh;
+    server[0x58 / 8] = VA(LENGTH) + 0x1000 - 0x6af0; /* the display, and whether it is refreshing */
+    server[0x1000 / 8] = running;
+    cpu.pc = VA(CODE) + AT;
+    cpu.x[19] = now, cpu.x[20] = VA(LENGTH), cpu.x[21] = 400;
+    cpu.sp_el0 = cpu.sp = VA(LENGTH) + 0x2000;
+    assert(hv_knob_set(&machine, "HV_LAST_REFRESH", on));
+    machine.stop_pc = VA(CODE) + AT + 4 * (WORDS + 3);
+    assert(hv_run(&cpu) == HV_EXIT_HALT);
+    assert(cpu.pc == machine.stop_pc);
+    assert(!memcmp(insn, code, sizeof code)); /* the guest's own code is untouched */
+    machine.stop_pc = ~0ull;
+    told_refresh = server[0x3b0 / 8];
+    return cpu.x[0];
+}
+
 int main(void) {
     /* A fresh VM honors the opt-out. Removing it restores the default. */
     assert(!unsetenv("HV_PROFILE_VIMAGE"));
@@ -371,6 +404,21 @@ int main(void) {
     assert(timer_interval(1, 0xd2800002) == 400000);
     assert(timer_interval(0, 0xd2800002) == 0);
     assert(timer_interval(1, 0xd2800022) == 0); /* one other instruction: not that function */
+    assert(hv_knob[HV_K_LAST_REFRESH] == 1);
+    enum { SELECT = 0x9a898140 }; /* csel x0, x10, x9, hi */
+    for (int super = 0; super < 2; super++) { /* the changed instructions in several blocks, or in one */
+        assert(hv_knob_set(&machine, "HV_SUPERBLOCKS", super));
+        told_refresh = 1000;
+        assert(last_refresh(0, 9990, 1, SELECT) == 1000 && told_refresh == 1000); /* macOS: overdue, however often it asks */
+        assert(last_refresh(1, 9990, 1, 0x9a898141) == 1000); /* one other instruction: not that function */
+        assert(last_refresh(1, 9990, 1, SELECT) == 9590 && told_refresh == 9990); /* due now ... */
+        assert(last_refresh(1, 9995, 1, SELECT) == 9990); /* ... and then an interval later, refreshing or not */
+        assert(last_refresh(1, 9996, 0, SELECT) == 9990 && told_refresh == 9990);
+        assert(last_refresh(1, 10390, 1, SELECT) == 9990 && told_refresh == 10390);
+        told_refresh = 0; /* no refresh yet */
+        assert(last_refresh(1, 9990, 0, SELECT) == 0 && told_refresh == 0);
+    }
+    assert(hv_knob_set(&machine, "HV_SUPERBLOCKS", 0));
     hv_machine_free(&machine);
     puts("native calls: ok");
     return 0;

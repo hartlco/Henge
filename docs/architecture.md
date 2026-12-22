@@ -114,6 +114,17 @@ recognizes the instructions that work out the timer's next time (macOS
 log says `macOS's display timers keep their interval` when it does. Set
 `HV_DISPLAY_TIMER=0` to turn it off.
 
+WindowServer also asks when the display last refreshed, to draw one
+interval later. Refreshes stop while the screen does not change, and
+Apple's paravirtual display never reports when a frame was shown, so after
+a pause macOS gets the old time back. Its next drawing then stays overdue:
+it tries thousands of times a second and shows next to nothing, for
+seconds. The translator makes the time of asking count as a refresh (also
+15.6.1 and 15.8.3), so the first drawing after a pause is due at once and
+the next one an interval later. The log says `macOS's WindowServer waits
+for the next refresh after a pause`. Set `HV_LAST_REFRESH=0` to turn it
+off.
+
 ## Device model
 
 The machine follows the memory map and devices of QEMU's open-source `vmapple`

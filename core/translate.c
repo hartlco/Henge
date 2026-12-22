@@ -2619,12 +2619,14 @@ int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t a
     return -1;
 }
 
-/* macOS's QuartzCore, display_timer_callback() (the same in 15.6.1, 24G90, and 15.8.3, 24H241): works out when one of
-   WindowServer's refresh timers fires next. It steps by the interval the timer was last aligned to the display with
-   (+0xd8). WindowServer aligns its pointer timer on one thread while another may be stopping the refreshes, which marks
-   the timings they share as off: their interval then reads 0. The two timers are half a frame apart, so this only
-   happens when the CPUs were held up for about that long, but the 0 is kept: the timer is always due, about 75,000
-   times a second whenever the screen changes, until the Mac restarts.
+/* Two places in macOS's QuartzCore where WindowServer loses track of when the display refreshes next. Both are the same
+   in 15.6.1 (24G90) and 15.8.3 (24H241).
+
+   display_timer_callback() works out when one of WindowServer's refresh timers fires next. It steps by the interval the
+   timer was last aligned to the display with (+0xd8). WindowServer aligns its pointer timer on one thread while another
+   may be stopping the refreshes, which marks the timings they share as off: their interval then reads 0. The two timers
+   are half a frame apart, so this only happens when the CPUs were held up for about that long, but the 0 is kept: the
+   timer is always due, about 75,000 times a second whenever the screen changes, until the Mac restarts.
    The interval asked for is one field before (+0xd0): the same on a display with one refresh rate, and never set to 0.
    Reading that instead also cures a saved Mac that is in that state already. */
 #define TIMER_ALIGNED LDR_X(22, 20, 0xd8)
@@ -2637,17 +2639,57 @@ static const uint32_t timer_next[] = {
     0xf9407a88, 0xa90123ff, 0xf90013f6, /* ldr x8, [x20, #0xf0]; stp xzr, x8, [sp, #16]; str x22, [sp, #32] */
     0x910043e0, 0xd2800002, /* add x0, sp, #16; mov x2, #0 */
 };
+/* IOMFBServer::previous_vbl() says when the display last refreshed; WindowServer draws next one interval after that.
+   +0x3b0 is the last refresh the display told it about. If that is more than an interval ago (x19 is now, x21 the
+   interval), it counts on from the time a frame was shown, which real displays report and Apple's paravirtual one never
+   does: that reads 0 and the old time is returned as it is. The refreshes stop while nothing changes, so after a pause
+   the next drawing stays overdue, and WindowServer tries to draw thousands of times a second, showing next to nothing
+   for seconds.
+   Take the time of asking for a refresh instead, and say the last one was an interval before: the first drawing after a
+   pause is due at once, as it was, and the next an interval later. immediate_render() has the same rule. */
+#define SHOWN_TIME LDR_X(8, 31, 8)
+#define SHOWN_AGO 0xcb130109u /* sub x9, x8, x19 */
+enum { SHOWN_AT = 8, STORE_AT = 2, REFRESH_WORDS = 22 }; /* where SHOWN_TIME is, and the store counted from there */
+static const uint32_t last_refresh[REFRESH_WORDS] = {
+    LDR_X(0, 20, 0x3b0), 0x8b150008, 0xeb13011f, 0x540000a9, /* add x8, x0, x21; cmp x8, x19; b.ls (long ago) */
+    0xf9402e88, 0x528d5e09, 0xb8696908, 0x35000208, /* ldr x8, [x20, #0x58]; its w8 at 0x6af0; cbnz w8, out (return x0) */
+    SHOWN_TIME, 0xb40001c8, /* cbz x8, out */
+    SHOWN_AGO, 0xeb08026a, 0x9a898149, /* subs x10, x19, x8; csel x9, x10, x9, hi */
+    0x9ad5092a, 0x9b15a549, 0xb40000e9, /* udiv x10, x9, x21; msub x9, x10, x21, x9; cbz x9 (now) */
+    0xcb09026a, 0xcb15026b, 0x8b090169, /* sub x10, x19, x9; sub x11, x19, x21; add x9, x11, x9 */
+    0xeb08027f, 0x9a898140, 0x14000002, /* cmp x19, x8; csel x0, x10, x9, hi; b out */
+};
+/* From SHOWN_TIME on. x8 is the told time plus an interval if that is long ago, else 0. A block can start at the store:
+   without superblocks one ends at each cbz, and a store that faults is tried again. That one is changed from there on.
+   Any other place to go on from finds macOS's own code, which counts on from x8: a good answer too. */
+static const uint32_t asked_refresh[] = {
+    0xb40001e0, 0xb40001c8,                      /* cbz x0, out (none yet); cbz x8, out */
+    0xf9000000 | 0x3b0 / 8 << 10 | 20 << 5 | 19, /* str x19, [x20, #0x3b0] */
+    0xcb150260, 0x1400000b,                      /* sub x0, x19, x21; b out */
+};
 
-/* The block's code with that load changed, if instruction i starts the sequence. The guest's memory stays as it is. */
+/* The block's code with that load or those instructions changed, if instruction i starts either. The guest's own code
+   stays as it is. */
 static const uint32_t *fix_display_timer(const HvBlock *b, const uint32_t *code, uint32_t i, uint32_t max, uint32_t avail) {
     static __thread uint32_t copy[HV_MAX_BLOCK_INSNS];
-    static int told;
-    if (!hv_knob[HV_K_DISPLAY_TIMER] || (b->flags & HV_BLOCK_EL1) || avail - i < sizeof timer_next / 4 ||
-        memcmp(code + i, timer_next, sizeof timer_next)) return NULL;
+    static int told[2];
+    static const uint32_t asked_interval[] = {TIMER_ASKED};
+    if (b->flags & HV_BLOCK_EL1) return NULL;
+    uint64_t pc = b->va + 4ull * i;
+    int refresh = code[i] != TIMER_ALIGNED;
+    const uint32_t *to = asked_interval;
+    uint32_t n = 1;
+    if (refresh) {
+        uint32_t from = code[i] == SHOWN_AGO ? STORE_AT : 0, before = SHOWN_AT + from; /* instructions of it before this one */
+        to = asked_refresh + from, n = sizeof asked_refresh / 4 - from;
+        if (!hv_knob[HV_K_LAST_REFRESH] || max - i < n || avail - i < REFRESH_WORDS - before ||
+            (pc & ((1u << HV_TLB_PAGE_BITS) - 1)) < 4 * before || memcmp(code + i - before, last_refresh, sizeof last_refresh)) return NULL;
+    } else if (!hv_knob[HV_K_DISPLAY_TIMER] || avail - i < sizeof timer_next / 4 || memcmp(code + i, timer_next, sizeof timer_next)) return NULL;
     memcpy(copy, code, max * sizeof *copy);
-    copy[i] = TIMER_ASKED;
-    if (!__atomic_exchange_n(&told, 1, __ATOMIC_RELAXED))
-        fprintf(stderr, "hengevm: macOS's display timers keep their interval (at %llx)\n", (unsigned long long)b->va + 4ull * i);
+    memcpy(copy + i, to, n * sizeof *copy);
+    if (!__atomic_exchange_n(&told[refresh], 1, __ATOMIC_RELAXED))
+        fprintf(stderr, "hengevm: macOS's %s (at %llx)\n", refresh ? "WindowServer waits for the next refresh after a pause" : "display timers keep their interval",
+                (unsigned long long)pc);
     return copy;
 }
 
@@ -2689,7 +2731,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         e->cur_i = i;
         e->u_prev = e->u_live, e->u_live = 0;
         uint32_t n0 = e->n;
-        if (__builtin_expect(code[i] == TIMER_ALIGNED, 0)) {
+        if (__builtin_expect(code[i] == TIMER_ALIGNED || code[i] == SHOWN_TIME || (!i && code[i] == SHOWN_AGO), 0)) {
             const uint32_t *fixed = fix_display_timer(b, code, i, max, avail);
             if (fixed) { /* start over: what was planned and written may depend on the load */
                 hv_translate_discard_slots(m);
