@@ -1025,8 +1025,8 @@ static void print_spike(HvMachine *m) {
     }
     __atomic_store_n(&m->spike_gen, gen + 1, __ATOMIC_RELAXED);
     if (!total) return;
-    fprintf(stderr, "   interrupt spike: %u system calls and interrupts sent, 1 in %d noted (%u more not kept); kernel vbar %llx\n", total + lost,
-            HV_SPIKE_EVERY, lost, (unsigned long long)m->cpus[0]->vbar_el1);
+    fprintf(stderr, "   interrupt spike: about %llu system calls and interrupts sent (1 in %d noted: %u, %u of them not kept); kernel vbar %llx\n",
+            (unsigned long long)(total + lost) * HV_SPIKE_EVERY, HV_SPIKE_EVERY, total + lost, lost, (unsigned long long)m->cpus[0]->vbar_el1);
     for (int k = 0; k < 12; k++) {
         int bi = -1;
         for (int j = 0; j < nall; j++)
