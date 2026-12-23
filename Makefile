@@ -39,7 +39,7 @@ TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit
         $(B)/test_vt_encoder $(B)/test_vt_host $(B)/test_pvg_hash $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm \
         $(B)/test_guest_sleep $(B)/test_guest_assertions $(B)/test_saved_session $(B)/test_app_switch $(B)/test_session_start \
         $(B)/test_hvsparse $(B)/test_machine_files $(B)/test_photo_export $(B)/test_session_memory $(B)/test_arch_display \
-        $(B)/test_arch_resources
+        $(B)/test_arch_resources $(B)/test_mac_display
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -475,6 +475,9 @@ test-scroll: $(B)/test_scroll_fingers
 	$(B)/test_scroll_fingers
 .PHONY: test-scroll
 
+$(B)/test_mac_display: ios/Henge/VirtualMac.swift ios/Henge/MacDisplayLayout.swift tests/test_mac_display.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
+
 $(B)/test_arch_display: ios/Henge/ArchDisplayLayout.swift tests/test_arch_display.swift | $(B)
 	xcrun --sdk macosx swiftc $^ -o $@
 
@@ -522,7 +525,8 @@ $(B)/test_legacy_external_display: ios/Henge/LegacyExternalDisplay.swift ios/Hen
 $(B)/test_scene_manifest: tests/test_scene_manifest.swift | $(B)
 	xcrun --sdk macosx swiftc -parse-as-library $^ -o $@
 
-test-display-routing: $(B)/test_display_targets $(B)/test_display_router $(B)/test_external_screen_plan $(B)/test_legacy_external_display $(B)/test_scene_manifest
+test-display-routing: $(B)/test_mac_display $(B)/test_display_targets $(B)/test_display_router $(B)/test_external_screen_plan $(B)/test_legacy_external_display $(B)/test_scene_manifest
+	$(B)/test_mac_display
 	$(B)/test_display_targets
 	$(B)/test_display_router
 	$(B)/test_external_screen_plan

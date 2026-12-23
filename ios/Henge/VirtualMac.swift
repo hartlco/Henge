@@ -142,8 +142,9 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     /// The size macOS is told its screen is. Macs made before this was a choice have none: 16:9.
     var screenWidth: Int?
     var screenHeight: Int?
-    /// Use the iPad's native panel resolution and Retina density.
+    /// Old Retina configurations use the native panel unless More Space is selected.
     var retina: Bool?
+    var retinaMoreSpace: Bool?
     /// About This Mac reports the device Henge runs on (its name and chip) instead of the
     /// virtual Mac. nil/false: the vmapple identity. Applied at the next boot.
     var reportHostIdentity: Bool?
@@ -159,8 +160,41 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     var hardwareMLB: String?
     var hardwareMacAddress: String?
 
-    var isRetina: Bool { Device.isPad && (retina ?? false) }
-    var screen: (width: Int, height: Int) { isRetina ? Device.retinaScreen : (screenWidth ?? 1920, screenHeight ?? 1080) }
+    enum ScreenMode { case retina, moreSpace, performance, fit, wide }
+
+    var screenMode: ScreenMode {
+        get {
+            if isRetina { return retinaMoreSpace == true ? .moreSpace : .retina }
+            if Device.isPad, screen == Device.performanceScreen { return .performance }
+            return screen == (1920, 1080) ? .wide : .fit
+        }
+        set {
+            retina = newValue == .retina || newValue == .moreSpace
+            retinaMoreSpace = newValue == .moreSpace ? true : nil
+            // Keep the last non-Retina size as the fallback when moving a Mac to a phone.
+            switch newValue {
+            case .retina, .moreSpace: break
+            case .performance: (screenWidth, screenHeight) = Device.performanceScreen
+            case .fit: (screenWidth, screenHeight) = Device.fittingScreen
+            case .wide: (screenWidth, screenHeight) = (1920, 1080)
+            }
+        }
+    }
+
+    /// Keep a saved Mac's mode independent of iPadOS Display Zoom and window size.
+    /// Round in points before doubling so macOS can draw at exactly 2×.
+    static var moreSpaceScreen: (width: Int, height: Int) {
+        let panel = Device.retinaScreen
+        let width = 1408
+        let height = Int((Double(width * panel.height) / Double(panel.width)).rounded())
+        return (width * 2, height * 2)
+    }
+
+    var isRetina: Bool { Device.isPad && retina == true }
+    var screen: (width: Int, height: Int) {
+        guard isRetina else { return (screenWidth ?? 1920, screenHeight ?? 1080) }
+        return retinaMoreSpace == true ? Self.moreSpaceScreen : Device.retinaScreen
+    }
     var aspect: CGFloat { CGFloat(screen.width) / CGFloat(screen.height) }
 
     var directory: URL { Machines.directory(for: id) }

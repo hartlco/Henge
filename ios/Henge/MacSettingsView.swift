@@ -222,37 +222,9 @@ struct MacSettingsView: View {
 
                 if Device.fittingScreen.height != 1080 {
                     DeskHeading("Screen")
-                    VStack(alignment: .leading, spacing: 12) {
-                        Picker("Screen", selection: Binding(get: {
-                            if mac.isRetina { return "retina" }
-                            if mac.screen.width == Device.performanceScreen.width,
-                               mac.screen.height == Device.performanceScreen.height { return "performance" }
-                            if mac.screen.width == 1920, mac.screen.height == 1080 { return "wide" }
-                            return "fit"
-                        }, set: { choice in
-                            mac.retina = choice == "retina"
-                            switch choice {
-                            case "retina": break
-                            case "performance": (mac.screenWidth, mac.screenHeight) = Device.performanceScreen
-                            case "wide": (mac.screenWidth, mac.screenHeight) = (1920, 1080)
-                            default: (mac.screenWidth, mac.screenHeight) = Device.fittingScreen
-                            }
-                            save()
-                        })) {
-                            if Device.isPad {
-                                Text("Retina").tag("retina")
-                                Text("Performance").tag("performance")
-                            }
-                            Text("Fit this \(Device.name)").tag("fit")
-                            Text("16:9").tag("wide")
-                        }
-                        .pickerStyle(.segmented)
+                    MacScreenSettings(mode: $mac.screenMode, pixels: mac.screen)
                         .disabled(paused)
-                        Text("\(mac.screen.width) × \(mac.screen.height). \(Device.isPad ? "Performance renders about 30% fewer pixels. " : "")Changes apply the next time this Mac starts.")
-                            .font(.system(size: 13)).foregroundStyle(Desk.dim)
-                    }
-                    .padding(17)
-                    .deskCard()
+                        .onChange(of: mac.screenMode) { save() }
                 }
 
                 DeskHeading("Storage")
@@ -393,5 +365,63 @@ struct MacSettingsView: View {
         if mac.name.isEmpty { mac.name = "Mac" }
         machines.update(mac)
         if repairSettings != nil { checkSavedSettings() }
+    }
+}
+
+private struct MacScreenSettings: View {
+    @Binding var mode: VirtualMac.ScreenMode
+    let pixels: (width: Int, height: Int)
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if Device.isPad {
+                let picker = Picker("Resolution", selection: $mode) {
+                    Text("Retina · \(desktop(Device.retinaScreen))").tag(VirtualMac.ScreenMode.retina)
+                    Text("More Space · \(desktop(VirtualMac.moreSpaceScreen))").tag(VirtualMac.ScreenMode.moreSpace)
+                    Text("Performance").tag(VirtualMac.ScreenMode.performance)
+                    Text("Fit this iPad").tag(VirtualMac.ScreenMode.fit)
+                    Text("16:9").tag(VirtualMac.ScreenMode.wide)
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        Text("Resolution").fixedSize()
+                        Spacer()
+                        picker.fixedSize()
+                    }
+                    picker
+                }
+            } else {
+                Picker("Screen", selection: $mode) {
+                    Text("Fit this \(Device.name)").tag(VirtualMac.ScreenMode.fit)
+                    Text("16:9").tag(VirtualMac.ScreenMode.wide)
+                }
+                .pickerStyle(.segmented)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                switch mode {
+                case .retina:
+                    Text("2× at the iPad’s native resolution for the sharpest text.")
+                case .moreSpace:
+                    Text("Fits more on screen at 2×. Text is smaller, and scaling can soften fine details. Uses more power than Retina.")
+                case .performance:
+                    Text("Renders about 30% fewer pixels than Fit this iPad.")
+                case .fit, .wide:
+                    EmptyView()
+                }
+                Text("\(String(pixels.width)) × \(String(pixels.height)) pixels. Changes apply the next time this Mac starts.")
+            }
+            .font(.footnote)
+            .foregroundStyle(Desk.dim)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(17)
+        .deskCard()
+    }
+
+    private func desktop(_ pixels: (width: Int, height: Int)) -> String {
+        "\(pixels.width / 2) × \(pixels.height / 2)"
     }
 }

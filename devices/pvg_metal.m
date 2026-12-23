@@ -2959,7 +2959,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
     dispatch_async(presenter, ^{ [self presentLoop]; });
 }
 
-/* The desktop layer uses resizeAspect. Clip the sprite to the same rectangle and
+/* Match the desktop layer's full-panel or aspect-fit rectangle and
    place its hotspot in guest mode coordinates, including when macOS scales the surface. */
 - (void)updateCursorLayer {
     os_unfair_lock_lock(&screen_lock);
@@ -2986,7 +2986,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         if (cursor_clip.superlayer != target) [target addSublayer:cursor_clip];
         CGRect bounds = target.bounds;
         CGFloat fit = MIN(bounds.size.width / W, bounds.size.height / H);
-        CGSize size = CGSizeMake(W * fit, H * fit);
+        CGSize size = [target.contentsGravity isEqualToString:kCAGravityResize] ? bounds.size : CGSizeMake(W * fit, H * fit);
         cursor_clip.frame = CGRectMake(CGRectGetMidX(bounds) - size.width / 2, CGRectGetMidY(bounds) - size.height / 2, size.width, size.height);
         CGFloat kx = size.width / (mw ?: W), ky = size.height / (mh ?: H), scale = cursor_scale();
         cursor_sprite.frame = CGRectMake(((where & 0xffff) - hx * scale) * kx, ((where >> 16) - hy * scale) * ky,

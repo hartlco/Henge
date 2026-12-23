@@ -11,6 +11,7 @@ struct BootDisplay: View {
     let role: DisplayTargetSelection.Role
     /// The id this view's layer connects to the router under.
     var surface = UUID()
+    var fillsPanel = false
 
     @State private var image: CGImage?
     @State private var gpuLive = false
@@ -36,7 +37,7 @@ struct BootDisplay: View {
                             .foregroundStyle(.white)
                     }
                 }
-                GPUScreen(display: display, role: role, surface: surface,
+                GPUScreen(display: display, role: role, surface: surface, fillsPanel: fillsPanel,
                           matchScreenColors: matchScreenColors, brightness: screenBrightness)
                     .allowsHitTesting(false)
             }
@@ -104,6 +105,7 @@ private struct GPUScreen: UIViewRepresentable {
     let display: DisplayRouter
     let role: DisplayTargetSelection.Role
     let surface: UUID
+    let fillsPanel: Bool
     let matchScreenColors: Bool
     let brightness: Double
     private static let srgb = CGColorSpace(name: CGColorSpace.sRGB)
@@ -124,7 +126,6 @@ private struct GPUScreen: UIViewRepresentable {
             super.init(frame: .zero)
             backgroundColor = .clear
             isOpaque = false
-            layer.contentsGravity = .resizeAspect
             layer.isOpaque = false
         }
 
@@ -163,8 +164,10 @@ private struct GPUScreen: UIViewRepresentable {
         }
     }
 
-    private func setColorSpace(_ view: Screen) {
+    private func configure(_ view: Screen) {
         let metalLayer = view.layer as! CAMetalLayer
+        // A second aspect fit here would undo the full-panel alignment in MacDisplayLayout.
+        metalLayer.contentsGravity = fillsPanel ? .resize : .resizeAspect
         // The guest's display profile is sRGB, and the presenter writes sRGB
         // values. A nil colorspace skips matching on wide-gamut iPad screens.
         metalLayer.colorspace = matchScreenColors ? Self.srgb : nil
@@ -181,9 +184,9 @@ private struct GPUScreen: UIViewRepresentable {
                        + "brightness=\(String(format: "%.2f", s.brightness)) refreshHz=\(s.maximumFramesPerSecond)")
         }
         let view = Screen(display: display, role: role, surface: surface)
-        setColorSpace(view)
+        configure(view)
         return view
     }
-    func updateUIView(_ view: Screen, context: Context) { setColorSpace(view) }
+    func updateUIView(_ view: Screen, context: Context) { configure(view) }
     static func dismantleUIView(_ view: Screen, coordinator: ()) { view.detach() }
 }
