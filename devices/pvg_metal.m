@@ -205,6 +205,7 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     double compile_ms, hit_ms;
     id<MTLTexture> cursor_tex;
     BOOL separate_cursor, cursor_update_queued, cursor_visible;
+    BOOL panel_layer; /* the layer is opaque and fills the panel: the pointer goes into the frame (screen_lock) */
     uint32_t cursor_where, cursor_mode_w, cursor_mode_h;
     id cursor_image; /* immutable CGImage, replaced when macOS changes the glyph */
     CALayer *cursor_clip, *cursor_sprite; /* main queue only */
@@ -2959,6 +2960,12 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
     dispatch_async(presenter, ^{ [self presentLoop]; });
 }
 
+/* The pointer as a layer of its own, except over a layer that fills the panel. iPadOS can show an opaque full-screen
+   layer's pixels as they are, but anything on top makes it composite the screen first. With Display Zoom at More Space
+   that is a 2816 x 1940 image of a 2420 x 1668 frame, scaled back down for the panel, and all text turns soft.
+   screen_lock held. */
+- (BOOL)cursorHasLayer { return separate_cursor && !panel_layer; }
+
 /* Match the desktop layer's full-panel or aspect-fit rectangle and
    place its hotspot in guest mode coordinates, including when macOS scales the surface. */
 - (void)updateCursorLayer {
@@ -3001,7 +3008,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
 /* screen_lock held. Copy the guest state here so delayed UI work never reads guest RAM. */
 - (void)queueCursorLocked:(BOOL)force {
     if (!separate_cursor) return;
-    const uint8_t *page = layer && screen_tex && !atomic_load(&stopping) ? hv_pvg_lite_display_page(lite) : NULL;
+    const uint8_t *page = layer && screen_tex && [self cursorHasLayer] && !atomic_load(&stopping) ? hv_pvg_lite_display_page(lite) : NULL;
     uint32_t where = page ? __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE) : UINT32_MAX;
     BOOL visible = where != UINT32_MAX && (cursor_shown || page[0xe04]);
     uint32_t mw = 0, mh = 0;
@@ -3049,7 +3056,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
 - (void)screenChanged {
     os_unfair_lock_lock(&screen_lock);
     if (screen_tex) {
-        if (separate_cursor) [self queueCursorLocked:YES];
+        if ([self cursorHasLayer]) [self queueCursorLocked:YES];
         else screen_dirty = YES;
         if (screen_dirty) [self kickPresenter:YES];
     }
@@ -3128,6 +3135,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         uint64_t swap_ns = screen_swap_ns;
         cw0 = cursor_w, ch0 = cursor_h, hx = cursor_hot_x, hy = cursor_hot_y;
         BOOL same_target = layer_generation == generation && layer == target;
+        BOOL draw_cursor = ![self cursorHasLayer];
         BOOL same_size = screen_w == W && screen_h == H;
         if (same_target && same_size) {
             screen_dirty = NO;
@@ -3158,7 +3166,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         const uint8_t *page = hv_pvg_lite_display_page(lite);
         uint32_t where = page ? __atomic_load_n((const uint32_t *)(page + 0xe00), __ATOMIC_ACQUIRE) : 0xffffffff;
-        if (!separate_cursor && ctex && where != 0xffffffff && (shown || page[0xe04])) {
+        if (draw_cursor && ctex && where != 0xffffffff && (shown || page[0xe04])) {
             /* The pointer is placed and sized in the display mode's pixels, like a hardware cursor plane; with a scaled
                resolution chosen in macOS the surface is another size, and both go by the ratio (else the pointer
                drifts away from where macOS has it, more the further from the top left corner). */
@@ -3469,10 +3477,12 @@ void hv_pvg_metal_set_layer(HvPvgMetal *m, void *layer) {
     if (!m) return;
     HvReplay *r = (__bridge HvReplay *)m;
     CAMetalLayer *l = (__bridge CAMetalLayer *)layer;
+    BOOL panel = l.opaque; /* BootDisplay sets it only while the Mac fills the panel */
     // Invalidate immediately, even when the guest GPU worker has a backlog.
     os_unfair_lock_lock(&r->screen_lock);
     r->layer_generation++; /* reattaching the same layer also wakes a stopped presenter */
     r->layer = l;
+    r->panel_layer = panel;
     [r queueCursorLocked:YES];
     r->drawable_retry_pending = NO;
     r->drawable_retry_deadline = r->drawable_retry_cooldown = 0;

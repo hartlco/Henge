@@ -37,7 +37,8 @@ struct BootDisplay: View {
                             .foregroundStyle(.white)
                     }
                 }
-                GPUScreen(display: display, role: role, surface: surface, fillsPanel: fillsPanel,
+                // The boot picture is behind this layer, so it stays see-through until macOS draws.
+                GPUScreen(display: display, role: role, surface: surface, fillsPanel: fillsPanel, opaque: fillsPanel && gpuLive,
                           matchScreenColors: matchScreenColors, brightness: screenBrightness)
                     .allowsHitTesting(false)
             }
@@ -106,6 +107,7 @@ private struct GPUScreen: UIViewRepresentable {
     let role: DisplayTargetSelection.Role
     let surface: UUID
     let fillsPanel: Bool
+    let opaque: Bool
     let matchScreenColors: Bool
     let brightness: Double
     private static let srgb = CGColorSpace(name: CGColorSpace.sRGB)
@@ -157,6 +159,17 @@ private struct GPUScreen: UIViewRepresentable {
             }
         }
 
+        /// An opaque layer that fills the panel, with nothing on top, can reach the screen without iPadOS scaling it.
+        /// The engine reads this when it is handed the layer, and then draws the pointer into the frame.
+        func setOpaque(_ opaque: Bool) {
+            guard layer.isOpaque != opaque else { return }
+            isOpaque = opaque
+            layer.isOpaque = opaque
+            if attached { display.refresh(id) }
+            // SwiftUI sets the new frame after this, so bounds here is still the old one.
+            HengeLog.log("display", "Mac's layer \(opaque ? "opaque on the whole panel, pointer in the frame" : "see-through, pointer on top"), brightness \(alpha)")
+        }
+
         func detach() {
             guard attached else { return }
             attached = false
@@ -172,6 +185,7 @@ private struct GPUScreen: UIViewRepresentable {
         // values. A nil colorspace skips matching on wide-gamut iPad screens.
         metalLayer.colorspace = matchScreenColors ? Self.srgb : nil
         view.alpha = CGFloat(min(max(brightness, 0.4), 1))
+        view.setOpaque(opaque)
     }
 
     func makeUIView(context: Context) -> Screen {
