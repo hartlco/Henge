@@ -37,6 +37,10 @@ ask it to [build and sign the app for your device](#building).
 - **iPad display and input.** Choose **Retina** for native pixels or **More Space**
   for a 1408-point-wide desktop at 2×. Map Magic Keyboard shortcuts to macOS and
   choose between wheel steps and two-finger scrolling.
+- **[Shared folders and menu bar helper](#sharing-with-the-mac).** Open folders
+  from Files, iCloud Drive or an external drive directly in Finder. Use
+  **henge-ngx Helper** in the Mac’s menu bar to open shared files, sync the
+  clipboard or pause the Mac.
 - **Performance and battery life.** The fork reduces duplicate disk caching
   and lets an idle Mac sleep to save power. It saves a recovery copy so you can
   resume the Mac if iPadOS closes the app.
@@ -52,7 +56,6 @@ ask it to [build and sign the app for your device](#building).
 - **Touch** — The screen is a Magic Trackpad 2: two fingers to scroll, and the Mac's own gestures work on it — three-finger swipes for Spaces and Mission Control and more. The volume buttons are its buttons: up clicks, down right-clicks, hold to drag. Esc, Tab, Control, Option and Command sit above the keyboard.
 - **Keyboard and mouse** — On iPad, a Magic Keyboard or a Bluetooth keyboard and mouse drive the Mac directly. In Settings → Keyboard, opt in to Control-Tab for the Mac app switcher, Control-Q to quit the current Mac app, or Control-Space for Spotlight.
 - **External display** — During a Mac session, connect a display with a video-capable USB-C cable or a USB-C/HDMI dock. The mode activates automatically: the monitor shows the Mac, while the iPhone or iPad keeps its trackpad and keyboard controls. Disconnect to return the image to the device. The existing guest resolution is preserved. On iOS 17–26 the same happens through an older iOS route, not yet tried on hardware; outside a Mac session the display mirrors the device. USB-C video is user-confirmed on an iPhone 17 Pro running iOS 27 (development build 0.1/2).
-- **Sharing** — Copy and paste between macOS and the device, and a shared folder that shows up in Files and on the Mac.
 
 In the original project’s iPhone 17 Pro tests, macOS reached the lock screen in
 about 15 seconds. Discord took about 15 seconds to open and could log in and send messages.
@@ -94,9 +97,41 @@ When henge-ngx opens LocalDevVPN for built-in StikJIT, it remembers whether Tail
 
 ## Sharing with the Mac
 
-Do this once for each Mac: open Terminal on the Mac, then in henge-ngx open Details and tap **Type the Set Up Command**. Press Return on the Mac, and choose Allow when macOS asks about henge-ngx Helper and local networks. It needs the Mac's keyboard layout to be U.S.
+### Shared folders
 
-Then a Henge folder in the Mac's home folder is the same folder as Files › henge-ngx › Shared. What you copy on the Mac is copied on the device too, and the paste button pastes from the device into the Mac.
+Open **Finder → Locations → My Shared Files** to see the contents of
+**Files → On My iPad → henge-ngx → Shared**. macOS mounts the folder directly
+using virtio-fs, even before you install the helper.
+
+To share another folder while the Mac is running, open **Details → Shared Folders**
+in henge-ngx and tap **Share a Folder from Files**. Pick a folder on your iPad,
+in iCloud Drive or on a connected drive or SD card. It appears inside
+**My Shared Files**. Edits in macOS change the original files.
+
+henge-ngx remembers these folders across Mac sessions. After reconnecting a
+drive, open **Details** again. Swipe left on a folder there to stop sharing it.
+Omarchy sees only the default **Shared** folder.
+
+### henge-ngx Helper
+
+Install the menu bar app once per Mac.
+
+1. In macOS, select the U.S. keyboard layout and open Terminal.
+2. In henge-ngx, open **Details → henge-ngx Helper** and tap **Type the Set Up Command**.
+   If you have the older clipboard helper, tap **Type the Update Command** instead.
+3. Press Return in Terminal and choose **Allow** when macOS asks for local network access.
+
+The helper updates automatically with henge-ngx. Its controls live in the Mac’s menu bar.
+
+- Choose **Open Shared Folder** to jump to your files. The helper also links
+  `~/Henge` to **My Shared Files** if that path is available.
+- Use **Sync Clipboard with iPad** to share text, links and images. Enable
+  **Send iPad Copies to the Mac** in **Details** to paste what you copied on
+  the iPad into macOS when you return to henge-ngx.
+- Check the iPad’s thermal status, show or hide the floating controls, or
+  choose **Pause Mac…**.
+- Use **Lighter macOS** to reduce animations or **Quiet Mac** to stop automatic
+  macOS and App Store downloads.
 
 ## Known limits
 
