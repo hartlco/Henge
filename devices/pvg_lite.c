@@ -434,14 +434,6 @@ void hv_pvg_lite_barrier_stats(HvPvgLite *p, uint64_t out[4]) {
     out[0] = p->barriers, out[1] = p->barrier_drains, out[2] = p->barrier_retries, out[3] = p->barrier_timeouts;
 }
 
-void hv_pvg_lite_show_again(HvPvgLite *p) {
-    if (p) hv_pvg_metal_show_again(atomic_load_explicit(&p->metal, memory_order_acquire));
-}
-
-uint32_t hv_pvg_lite_shown(HvPvgLite *p, double ms[3]) {
-    return hv_pvg_metal_shown(p ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL, ms);
-}
-
 uint64_t hv_pvg_lite_gpu_frames(HvPvgLite *p) {
     return p && p->metal ? hv_pvg_metal_gpu_frames(p->metal) : 0;
 }

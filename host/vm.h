@@ -56,8 +56,6 @@ void hv_vm_set_display_layer(void *layer);
 void hv_vm_set_arch_layer(void *layer);
 int hv_vm_arch_metal(void);
 uint64_t hv_vm_gpu_frames(void);
-void hv_vm_show_again(void);
-uint32_t hv_vm_shown(double ms[3]);
 /* Whether the Mac has turned its display off (after some idle minutes; input from here turns it on again). */
 int hv_vm_display_off(void);
 int hv_vm_ncpus(void);

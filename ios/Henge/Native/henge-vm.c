@@ -828,14 +828,6 @@ void henge_vm_set_display_layer(void *layer) {
        Main-thread layer detachment need not wait for disk/GPU teardown. */
     hv_vm_set_display_layer(layer);
 }
-/* These two leave the lifecycle lock alone for the same reason. */
-void henge_vm_show_again(void) { hv_vm_show_again(); }
-uint32_t henge_vm_shown(double *least, double *middle, double *most) {
-    double ms[3];
-    uint32_t n = hv_vm_shown(ms);
-    *least = ms[0], *middle = ms[1], *most = ms[2];
-    return n;
-}
 void henge_vm_set_arch_layer(void *layer) { hv_vm_set_arch_layer(layer); }
 int henge_vm_arch_metal(void) { return hv_vm_arch_metal(); }
 uint32_t henge_vm_display_hz(void) {
