@@ -1,6 +1,6 @@
 # Where macOS uses vImage conversion
 
-The [native library investigation](https://github.com/hartlco/Henge/issues/55)
+The [native library investigation](https://github.com/hartlco/henge-ngx/issues/55)
 started with zlib. For Accelerate, the most useful next test is a document
 with color images. In the PDF workload the converter appeared frequently
 in the sampled stacks, and the same inputs also exercised the integer
@@ -15,7 +15,7 @@ cannot identify a color transform. Build 235 on Frontpage is unchanged.
 ## Everyday tasks
 
 We ran two passes in each of two logged-in macOS guests. The M5 iPad Pro
-ran 15.8.3 (24H241) with six virtual CPUs, 8 GiB and Henge's normal
+ran 15.8.3 (24H241) with six virtual CPUs, 8 GiB and henge-ngx's normal
 scheduling. A disposable Mac-hosted guest ran 15.6.1 (24G90) with four
 virtual CPUs and 4 GiB. The tests used the same deterministic inputs,
 including twelve 1,536 × 1,024 JPEGs alternating between sRGB and Display P3.
@@ -138,14 +138,14 @@ export HV_VIMAGE_PROCS='daily,com.apple.WebKit,QuickLook,quicklook,com.apple.qui
 ```
 
 The reporter expects this order. The first matching process-name prefix
-wins. This uses Henge's existing best-effort XNU process attribution.
+wins. This uses henge-ngx's existing best-effort XNU process attribution.
 Group zero includes the whole guest. Groups 1–12 are optional. Missing
 process names contribute to the global unknown count. The counter lines
 contain group numbers and aggregate counts only. The separate
 [format samples](vimage-rows.md#what-we-know-about-the-formats) record
 pixel layouts for the selected groups.
 
-On the Mac host, start Henge with a shared directory, an existing
+On the Mac host, start henge-ngx with a shared directory, an existing
 `HV_INPUT_FILE` and stderr redirected to a fresh log. For a VM using
 `--share "$SHARE"`, run this in another host terminal.
 

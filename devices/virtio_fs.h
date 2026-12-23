@@ -54,10 +54,6 @@ const char *hv_virtio_fs_folder(void);
 /* Another folder of the device's (an SD card, a drive, another app's folder), shown at the top of the shared folder as
    name. Added and taken away at any time, also while the Mac runs; a name already there is replaced. 0, or -errno. */
 int hv_virtio_fs_add_folder(const char *name, const char *path);
-/* An independent descriptor for a shared folder, or -errno (including -ENOENT). */
-int hv_virtio_fs_dup_folder(const char *name);
-/* Snapshot of the added names, NUL-separated with an empty name at the end. Caller frees it. */
-char *hv_virtio_fs_folder_names(void);
 void hv_virtio_fs_remove_folder(const char *name);
 
 /* NULL if the folder can't be opened. tag: what the guest knows it by (HV_VFS_TAG: macOS mounts it by itself). */

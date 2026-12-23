@@ -1,12 +1,12 @@
 # Native zlib calls from a macOS guest
 
-[Issue #55](https://github.com/hartlco/Henge/issues/55) asks whether a Mac
+[Issue #55](https://github.com/hartlco/henge-ngx/issues/55) asks whether a Mac
 app can spend less time in translated library code. The bridge uses
 Darwin's arm64 `uncompress` from the host's public zlib. It needs no guest
-agent, modified app, library injection or copy of macOS code in Henge.
+agent, modified app, library injection or copy of macOS code in henge-ngx.
 Starting with build 235, the bridge is enabled by default. Set
 `HV_NATIVE_CALLS=0` before starting a VM to disable it. On iPad, add
-that line to `henge-env.txt` in Henge's Documents folder. Remove the line
+that line to `henge-env.txt` in henge-ngx's Documents folder. Remove the line
 to restore the default. A faster decompressor helps only if the app
 actually calls that function.
 
@@ -106,7 +106,7 @@ to the bridge.
 
 A preliminary Mac-hosted experiment intercepted Adler-32 and CRC32.
 Calling into the host for short checksums was slower than the translated
-loops. Henge leaves both on the normal path.
+loops. henge-ngx leaves both on the normal path.
 
 The first iPad build (234.55.1) allowed up to 128 KiB per buffer. It ran
 eight alternating 26-second trials with the usual CPU scheduling. At
@@ -140,7 +140,7 @@ guest application folders. Export and browser profiles remain open.
 
 The second build (234.55.2) used the final 32 KiB limit, a macOS 15.8.3
 guest, six virtual CPUs, 8 GiB guest RAM and a 512 MiB JIT cache. It
-used `HV_EFFICIENCY=off` for this launch to hold Henge's scheduling policy
+used `HV_EFFICIENCY=off` for this launch to hold henge-ngx's scheduling policy
 constant. Each arm ran a single 180-round job. The round trip now uses
 32 KiB blocks. Compare arms within this build only. The first experiment
 used different scheduling, job sizes and a different time budget.
@@ -163,7 +163,7 @@ compression plus decompression section alone improved 4.4% (5.668 to
 | 8 | On | 5.00 | 6.92 | 34.8 |
 
 Elapsed time is the guest's wall clock for the job. CPU and energy are
-Henge process deltas across two consecutive performance-log intervals
+henge-ngx process deltas across two consecutive performance-log intervals
 covering one job each (20.4–20.7 seconds including idle time, polling and
 other guest activity). Median CPU time rose from 8.65 to 9.38 seconds.
 Median estimated process CPU energy fell from 45.73 to 38.62 J. The

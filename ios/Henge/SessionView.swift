@@ -32,7 +32,7 @@ struct SessionView: View {
     @State private var bootRAM: UInt64 = 0 /* what the Mac was started with, which a save is for */
     @State private var bootCPUs = 0
     @State private var pausing = false
-    @State private var pauseWanted = false /* the Home Screen's Pause Mac, until Henge is in the foreground */
+    @State private var pauseWanted = false /* the Home Screen's Pause Mac, until henge-ngx is in the foreground */
     @State private var pauseError: String?
     @AppStorage("henge.cpus") private var cpus = 4
     @AppStorage("henge.matchScreenColors") private var matchScreenColors = true
@@ -58,7 +58,7 @@ struct SessionView: View {
     @State private var showWallpaperTip = false
     @State private var confirmStop = false
     @State private var shutDownAsked: Date? /* Shut Down: macOS was asked to shut down, and the session waits for it */
-    @State private var shutDownByHelper = false /* asked through Henge Helper, else with the power button */
+    @State private var shutDownByHelper = false /* asked through henge-ngx Helper, else with the power button */
     @State private var shutDownSlow = false /* still running a while later */
     @State private var zoomCentre = CGPoint(x: 0.5, y: 0.5) // where the zoomed view is, 0...1 of the Mac's screen
     @State private var map: UIImage?
@@ -361,7 +361,7 @@ struct SessionView: View {
         if guestAsleep {
             switch recovery {
             case .saving: return "Saving the sleeping Mac…"
-            case .failed: return "Couldn't save this Mac. It’s only in memory. Wake it and save your work before leaving Henge."
+            case .failed: return "Couldn't save this Mac. It’s only in memory. Wake it and save your work before leaving henge-ngx."
             default: return nil
             }
         }
@@ -371,7 +371,7 @@ struct SessionView: View {
         switch autoSleep.blocker {
         case .system: return "The Mac is busy. An app is keeping it awake."
         case .display: return "The Mac is busy. An app is keeping the display on."
-        case .unknown: return "Auto-sleep is waiting for Henge Helper. Check its status in Details."
+        case .unknown: return "Auto-sleep is waiting for henge-ngx Helper. Check its status in Details."
         default: return nil
         }
     }
@@ -735,7 +735,7 @@ struct SessionView: View {
         return VStack(alignment: .leading, spacing: 10) {
             Text("This Mac could not start").font(.system(size: 17, weight: .semibold))
             Text(text).font(.system(size: 14)).foregroundStyle(Desk.dim)
-            if hasSave { Text("Henge kept your saved session.").font(.footnote) }
+            if hasSave { Text("henge-ngx kept your saved session.").font(.footnote) }
             HStack(spacing: 20) {
                 Button("Retry") { bootAttempt += 1 }
                 Button("Back to Macs", action: close)
@@ -787,13 +787,13 @@ struct SessionView: View {
     @ViewBuilder private var memoryNote: some View {
         if Device.isPad && memory.repeated && !memoryNoteDismissed {
             Section("Scrolling and Memory") {
-                Text("Henge recorded \(memory.windows) recent pauses while scrolling and recovering memory. The longest wait for a frame was \(memory.waitMS) ms.")
-                LabeledContent("Henge read from swap", value: "\(memory.readMB) MB")
-                LabeledContent("Henge decompressed", value: "\(memory.decompressedMB) MB")
+                Text("henge-ngx recorded \(memory.windows) recent pauses while scrolling and recovering memory. The longest wait for a frame was \(memory.waitMS) ms.")
+                LabeledContent("henge-ngx read from swap", value: "\(memory.readMB) MB")
+                LabeledContent("henge-ngx decompressed", value: "\(memory.decompressedMB) MB")
                 if let gb = memory.suggestion(runningMB: bootRAM, suggestedGB: Device.suggestedRAMGB) {
                     Text("To compare, shut down macOS, set Memory to \(gb) GB in this Mac’s settings and repeat the same work. Keep the current setting if the Mac slows down.")
                 } else if memory.guestPressure == 0 {
-                    Text("Check Memory Pressure in the Mac’s Activity Monitor before changing RAM. Henge Helper can show the Mac’s current pressure here.")
+                    Text("Check Memory Pressure in the Mac’s Activity Monitor before changing RAM. henge-ngx Helper can show the Mac’s current pressure here.")
                 } else if memory.guestPressure != 1 || memory.guestSwapMB >= 256 {
                     Text("macOS is also under memory pressure or using swap. Try closing unused apps before reducing the Mac’s RAM.")
                 }
@@ -840,7 +840,7 @@ struct SessionView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 Section("Shared Folders") {
-                    LabeledContent("Shared", value: "Henge in Files")
+                    LabeledContent("Shared", value: "henge-ngx in Files")
                     ForEach(sharedFolders) { folder in
                         LabeledContent(folder.name, value: SharedFolders.isShared(folder.name) ? "" : "Not connected")
                     }
@@ -856,7 +856,7 @@ struct SessionView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 PhotoExportSection(macName: mac.name)
-                Section("Henge Helper") {
+                Section("henge-ngx Helper") {
                     LabeledContent("Menu bar helper", value: helperVersion != nil ? "On" : helperRunning ? "Clipboard only" : "Not set up")
                     if let helperVersion {
                         LabeledContent("Version", value: helperVersion)
@@ -871,15 +871,15 @@ struct SessionView: View {
                         }
                     }
                     Text(helperVersion != nil
-                         ? "Henge Helper is in the Mac's menu bar: this iPad's battery and temperature, clipboard sync, the shared folder (Files, Henge, Shared here; the Henge folder in the Mac's home folder), Lighter macOS, Quiet Mac (no automatic macOS downloads), removing downloaded updates and Pause Mac. It updates itself with Henge."
+                         ? "henge-ngx Helper is in the Mac's menu bar: this iPad's battery and temperature, clipboard sync, the shared folder (Files, henge-ngx, Shared here; the Henge folder in the Mac's home folder), Lighter macOS, Quiet Mac (no automatic macOS downloads), removing downloaded updates and Pause Mac. It updates itself with henge-ngx."
                          : (helperRunning ? "This Mac has the first, clipboard-only helper. " : "Once for each Mac. ")
-                           + "Open Terminal on the Mac, tap this, then press Return: Henge Helper goes in the Mac's menu bar, with this iPad's battery and temperature, clipboard sync, the shared folder, Lighter macOS, Quiet Mac (no automatic macOS downloads), removing downloaded updates and Pause Mac. When macOS asks about Henge Helper and local networks, choose Allow. It types \(Sharing.setUpCommand) and needs the Mac's keyboard layout to be U.S.")
+                           + "Open Terminal on the Mac, tap this, then press Return: henge-ngx Helper goes in the Mac's menu bar, with this iPad's battery and temperature, clipboard sync, the shared folder, Lighter macOS, Quiet Mac (no automatic macOS downloads), removing downloaded updates and Pause Mac. When macOS asks about henge-ngx Helper and local networks, choose Allow. It types \(Sharing.setUpCommand) and needs the Mac's keyboard layout to be U.S.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Toggle("Send iPad Copies to the Mac", isOn: $sendCopies)
-                    Text("What you copy on this iPad goes to the Mac's clipboard too, as soon as you're back in Henge; what you copy on the Mac always comes here. iPadOS asks each time Henge reads what another app copied. To skip the question, set Paste from Other Apps to Allow in Settings, Apps, Henge.")
+                    Text("What you copy on this iPad goes to the Mac's clipboard too, as soon as you're back in henge-ngx; what you copy on the Mac always comes here. iPadOS asks each time henge-ngx reads what another app copied. To skip the question, set Paste from Other Apps to Allow in Settings, Apps, henge-ngx.")
                         .font(.footnote).foregroundStyle(.secondary)
-                    Toggle("Hide Controls While Henge Helper Runs", isOn: $autoHideControls)
-                    Text("Henge's floating controls stay hidden while the Mac's menu bar has Henge Helper, which can show and hide them too. Four fingers on the screen bring them back.")
+                    Toggle("Hide Controls While henge-ngx Helper Runs", isOn: $autoHideControls)
+                    Text("henge-ngx's floating controls stay hidden while the Mac's menu bar has henge-ngx Helper, which can show and hide them too. Four fingers on the screen bring them back.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Open Settings") {
                         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
@@ -1093,7 +1093,7 @@ struct SessionView: View {
                 }
                 updateAutoSleep()
             }
-            if state == 3 || state == 4 { /* starting, stopping, or paused while Henge is in the background */
+            if state == 3 || state == 4 { /* starting, stopping, or paused while henge-ngx is in the background */
                 try? await Task.sleep(for: .milliseconds(state == 4 && !pausing ? 1000 : 100))
                 continue
             }
@@ -1133,7 +1133,7 @@ struct SessionView: View {
                 }
                 HengeLog.log("session", "showing stopped Mac: \(String(cString: henge_vm_exit_reason()))")
                 if henge_vm_exit_outcome() == Int32(HENGE_VM_OUTCOME_ERROR.rawValue), SavedSession.hasSave(for: mac) {
-                    error = "Henge couldn’t resume the Mac safely. Check access to the Mac’s folder and try again."
+                    error = "henge-ngx couldn’t resume the Mac safely. Check access to the Mac’s folder and try again."
                 } else if henge_vm_exit_outcome() == Int32(HENGE_VM_OUTCOME_RESTART.rawValue) && henge_vm_can_start() != 0 {
                     bootAttempt += 1
                 }

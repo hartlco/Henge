@@ -1246,9 +1246,7 @@ int main(int argc, char **argv) {
     if (share_folder) {
         char sock[256];
         snprintf(sock, sizeof sock, "%s.sock", share_folder);
-        if (hv_share_start(share_folder, sock, getenv("HV_AGENT"), getenv("HV_AUDIO_TOOL"),
-                           hv_virtio_fs_dup_folder, hv_virtio_fs_folder_names) == 0)
-            hv_net_set_share_socket(sock);
+        if (hv_share_start(share_folder, sock, getenv("HV_AGENT"), getenv("HV_AUDIO_TOOL")) == 0) hv_net_set_share_socket(sock);
         hv_virtio_fs_set_folder(share_folder); /* the Mac also gets the folder as a disk of its own (devices/virtio_fs.c) */
         /* HV_FS_EXTRA="NAME=PATH;NAME=PATH": more folders at the top of that disk, as the iPad's Share a Folder does. */
         if (getenv("HV_FS_EXTRA")) {

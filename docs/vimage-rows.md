@@ -1,4 +1,4 @@
-# Can Henge batch vImage calls across rows?
+# Can henge-ngx batch vImage calls across rows?
 
 **Keep each call synchronous.** The M5 iPad guest reused the same input
 address in all 81,735 matching pairs observed during PDF and web use.
@@ -6,7 +6,7 @@ The caller can fill that buffer with new pixels after every return. A
 host helper would have to guess at future input or return before the
 current output was ready. Neither preserves the guest API.
 
-This follow-up to [issue 55](https://github.com/hartlco/Henge/issues/55)
+This follow-up to [issue 55](https://github.com/hartlco/henge-ngx/issues/55)
 leaves the observer opt-in and all real vImage calls in macOS. No changes
 to build 235 or its native zlib setting are needed.
 

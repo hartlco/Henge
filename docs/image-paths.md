@@ -1,45 +1,17 @@
-# JPEG, channel permutations and reading text in Henge
+# JPEG and channel permutations in henge-ngx
 
-This follow-up to the [framework measurements](frameworks.md) covers three
-parts of [issue 55](https://github.com/hartlco/Henge/issues/55). The JPEG
+This follow-up to the [framework measurements](frameworks.md) covers two
+parts of [issue 55](https://github.com/hartlco/henge-ngx/issues/55). The JPEG
 and vImage experiments leave the Mac's decoder, color management and vector
-instructions in place. The text command explicitly requests Vision on a
-shared image.
-
-## Reading a document or screenshot
-
-Open **Henge Helper → Recognize Text in Image…** in the Mac menu bar.
-Choose one JPEG, HEIC or PNG in **My Shared Files** or an added folder.
-Select text in the result or use **Copy Text** for the whole page. The
-command creates no output files. Closing the window discards the result
-even if recognition finishes later.
-
-Fast recognition is the default. For hard-to-read text, try **Use accurate
-recognition (slower)** in the picker. **Recognize on Mac** keeps the job
-in the guest. The panel reports which side produced the text. An older
-Henge host, unavailable connection or busy host can fall back to the Mac.
-The preview renderer preference remains independent.
-
-The Helper sends a relative path, file version and quality to the existing
-private share service. Each side uses the [preview renderer's file
-checks](shared-image-previews.md). It checks the input again after Vision
-returns and refuses a changed version. The input limit is 64 MiB and
-110 megapixels, with each side at most 20,000 pixels. Image I/O applies
-orientation and limits the longest side to 2,560 pixels. The response is
-plain text encoded as JSON, limited to 64 KiB including its terminator.
-Oversize replies fail in full. No recognized text goes to diagnostics.
-
-This command uses Vision's text recognition request. It makes no change
-to Core ML predictions made by other Mac applications. Model selection
-and compute placement remain with the system.
+instructions in place.
 
 ## Image loop optimizations
 
-Starting with iPad build 237, Henge enables both optimizations by default.
+Starting with iPad build 237, henge-ngx enables both optimizations by default.
 Build 236 and the Mac command-line host default to both off.
 
 To compare on iPad, shut down the virtual Mac. In **Files → On My iPad →
-Henge**, edit `henge-env.txt` one level above **Shared**. Add either or
+henge-ngx**, edit `henge-env.txt` one level above **Shared**. Add either or
 both lines below, then start the Mac again.
 
 ```text
@@ -78,7 +50,7 @@ an OS build or a particular channel map.
 
 ### M5 iPad Pro
 
-The paired 11-inch M5 ran Henge test build 235.55.11 (8567457) on
+The paired 11-inch M5 ran henge-ngx test build 235.55.11 (8567457) on
 iPadOS 27.3. Its macOS 15.8.3 guest used six virtual CPUs and 8 GiB
 of RAM. A host controller alternated both switches together during
 one boot, in the order off, on, on, off, on, off, off, on. Each
@@ -158,39 +130,7 @@ and four web snapshots matched in every trial. The first run of the
 PDF client was unusually slow and remains in the data. Treat differences
 in these broader tasks as exploratory.
 
-### Recognizing text
-
-The AppKit test chooses a generated 1,400 × 1,000 PNG with 12 distinct
-English lines. It times the full operation through the Helper panel,
-including the shared disk, the host round trip for remote requests and
-waiting for the UI to show the result. The test pumps the run loop at
-roughly 30 ms intervals. It reports the first request separately from
-the median of four later requests on each side.
-
-| M5 path | First request in ms | Later median in ms |
-| --- | ---: | ---: |
-| Fast on iPad | 387 | 65 |
-| Fast in the Mac guest | 599 | 98 |
-| Accurate on iPad | 676 | 127 |
-| Accurate in the Mac guest | 6,323 | 473 |
-
-All 20 requests on the M5 returned all 12 lines exactly. Every host
-request received HTTP 200. The iPad's warm accurate requests used
-about 73% less time than the guest's. Fast mode ran first, so the first
-accurate request on iPad may have benefited from shared Vision startup.
-The result describes one clean English page. Photos, handwriting,
-columns, small print and other languages still need separate testing.
-
-Startup matters. On separate fresh M4 VM processes the first remote
-requests took 11.7 s in fast mode and 29.6 s in accurate mode. The
-guest took 6.3 s and 6.5 s respectively. Later accurate requests took
-184 ms on the host versus 594 ms in the guest. The full fast path took
-217 ms on the host versus 180 ms locally. A repeat with both modes in
-one boot also favored the guest for fast and the host for accurate.
-The direct native Vision call alone would have overstated the benefit.
-
-[Per-request data](image-ocr.csv) includes both fresh M4 runs, the
-combined M4 repeat and the M5 run. In the [trial data](image-paths.csv),
+In the [trial data](image-paths.csv),
 `ab` and `reverse` are the two paired Mac runs, `daily` is the four-way
 comparison and `ipad` is the physical M5. Blank fields mean a task was
 omitted in that run.
@@ -200,9 +140,8 @@ omitted in that run.
 Build the clients on the host.
 
 ```sh
-make build/bench_jpeg build/bench_daily build/test_guest_previews build/test_stream
+make build/bench_jpeg build/bench_daily build/test_stream
 build/test_stream
-build/test_guest_previews
 ```
 
 For the independent-switch comparison, start a disposable guest with
@@ -230,17 +169,3 @@ the hashes of both JPEG draws, three channel permutations, 18 PDF
 renders and four web snapshots before printing each verification line.
 For an individual client run, use `bench_jpeg draw photo.jpg 11`,
 `bench_jpeg thumb photo.jpg 11` or `bench_jpeg permute - 17`.
-
-To compare Vision processors in a Henge guest with **My Shared Files**
-mounted, run these separately. Start a fresh VM process for each first
-request measurement.
-
-```sh
-./test_guest_previews --compare-ocr fast
-./test_guest_previews --compare-ocr accurate
-```
-
-Each comparison creates a uniquely named test page in the share and
-removes it after the run. The fields are request number, requested
-processor, HTTP status (zero for a local call), elapsed milliseconds,
-matching lines and character count. A host fallback fails the comparison.

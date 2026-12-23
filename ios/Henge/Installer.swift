@@ -16,7 +16,7 @@ struct MacOSRelease: Identifiable, Hashable {
     /// these are the same images from Apple's CDN, and Apple still signs them for virtual Macs.
     static let all: [MacOSRelease] = [
         /* macOS Monterey 12.6 (21G115, 2022FallFCS/fullrestores/012-40537/0EC7C669-13E9-49FB-BD64-9EECC1D174B2) installs and boots,
-           but its GPU driver (protocol 0x1f) never starts WindowServer's GPU work under Henge yet: not offered until it does. */
+           but its GPU driver (protocol 0x1f) never starts WindowServer's GPU work under henge-ngx yet: not offered until it does. */
         MacOSRelease(id: "22G120", name: "macOS Ventura 13.6",
                      url: URL(string: "https://updates.cdn-apple.com/2023FallFCS/fullrestores/042-55833/C0830847-A2F8-458F-B680-967991820931/UniversalMac_13.6_22G120_Restore.ipsw")!,
                      bytes: 12_297 << 20, note: "The smallest download (and about 35 GB in all), for devices short on storage.", macBytes: 23 << 30),
@@ -25,7 +25,7 @@ struct MacOSRelease: Identifiable, Hashable {
                      bytes: 14_106 << 20, note: "A smaller download than Sequoia (and about 40 GB in all).", macBytes: 26 << 30),
         MacOSRelease(id: "24G90", name: "macOS Sequoia 15.6.1",
                      url: URL(string: "https://updates.cdn-apple.com/2025SummerFCS/fullrestores/093-10809/CFD6DD38-DAF0-40DA-854F-31AAD1294C6F/UniversalMac_15.6.1_24G90_Restore.ipsw")!,
-                     bytes: 16_035 << 20, note: "Recommended: the version Henge is tested with."),
+                     bytes: 16_035 << 20, note: "Recommended: the version henge-ngx is tested with."),
         MacOSRelease(id: "25G83", name: "macOS Tahoe 26.6.2",
                      url: URL(string: "https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw")!,
                      bytes: 18_856 << 20, note: "Installs and runs on iPhone. Its first setup is slow: creating the account can take 10 minutes."),
@@ -111,7 +111,7 @@ final class Installer: NSObject, ObservableObject {
     func start(_ release: MacOSRelease, name: String, ramMB: Int, cpus: Int, keepImage: Bool) {
         guard !busy else { return }
         guard !Machines.shared.listUnreadable else {
-            phase = .failed("Unlock the device and reopen Henge so it can read the list of Macs.")
+            phase = .failed("Unlock the device and reopen henge-ngx so it can read the list of Macs.")
             return
         }
         guard Machines.shared.exporting == nil, Machines.shared.importing == nil else {
@@ -141,7 +141,7 @@ final class Installer: NSObject, ObservableObject {
                 try finish(mac)
                 if !keepImage { try? FileManager.default.removeItem(at: ipsw) }
                 HengeLog.log("install", "\(name): installed \(release.name)")
-                phase = .done("\(release.name) is installed on \(name). Quit Henge (swipe it away) and open it again, then tap Start.")
+                phase = .done("\(release.name) is installed on \(name). Quit henge-ngx (swipe it away) and open it again, then tap Start.")
             } catch {
                 HengeLog.log("install", "failed: \(error.localizedDescription)")
                 // A half-installed Mac is no use, and its disk can be many gigabytes. The download stays.
@@ -272,7 +272,7 @@ final class Installer: NSObject, ObservableObject {
             try? FileManager.default.removeItem(at: mac.directory.appendingPathComponent("restore"))
         }
         do { try Machines.shared.add(mac) }
-        catch { throw message("macOS installed, but Henge couldn’t update its list. Free some space and reopen Henge. The Mac is still on this device.") }
+        catch { throw message("macOS installed, but henge-ngx couldn’t update its list. Free some space and reopen henge-ngx. The Mac is still on this device.") }
         HengeLog.log("install", "\(mac.name): restore finished, added to the Macs")
     }
 

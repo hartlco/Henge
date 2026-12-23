@@ -86,7 +86,7 @@ struct OmarchyInstaller: Sendable {
     func validateDisk() throws {
         let info = try disk.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
         guard info.isRegularFile == true, info.isSymbolicLink != true, info.fileSize == Int(Self.diskBytes) else {
-            throw Failure("The existing Omarchy disk has an unexpected size or type. Henge has kept it unchanged.")
+            throw Failure("The existing Omarchy disk has an unexpected size or type. henge-ngx has kept it unchanged.")
         }
     }
 
@@ -97,7 +97,7 @@ struct OmarchyInstaller: Sendable {
                         progress: @escaping @Sendable (Progress) -> Void) throws {
         let info = try input.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
         guard info.isRegularFile == true, info.fileSize == Int(manifest.bytes) else {
-            throw Failure("The ZIP has the wrong size. Select the complete Omarchy installer for this version of Henge.")
+            throw Failure("The ZIP has the wrong size. Select the complete Omarchy installer for this version of henge-ngx.")
         }
         let source = try FileHandle(forReadingFrom: input)
         defer { try? source.close() }
@@ -136,7 +136,7 @@ struct OmarchyInstaller: Sendable {
             read = Result { try verify(local, copyingTo: copy, progress: progress) }
         }
         if let error { throw error }
-        guard let read else { throw Failure("Henge couldn’t read the file. Try downloading it in Files first.") }
+        guard let read else { throw Failure("henge-ngx couldn’t read the file. Try downloading it in Files first.") }
         try read.get()
     }
 
@@ -175,7 +175,7 @@ struct OmarchyInstaller: Sendable {
             try validateDisk()
             if installed { return }
         } else if fm.fileExists(atPath: directory.path) {
-            throw Failure("The existing Omarchy folder contains no usable disk. Henge kept the folder unchanged.")
+            throw Failure("The existing Omarchy folder contains no usable disk. henge-ngx kept the folder unchanged.")
         }
         try fm.createDirectory(at: workspace, withIntermediateDirectories: true)
         var folder = workspace
@@ -229,7 +229,7 @@ struct OmarchyInstaller: Sendable {
             return 0
         }
         try Task.checkCancellation()
-        guard extracted == 0 else { throw Failure("Henge couldn’t extract the installer. Check free space and try again.") }
+        guard extracted == 0 else { throw Failure("henge-ngx couldn’t extract the installer. Check free space and try again.") }
         if repair {
             for target in [kernel, tree] where !fm.fileExists(atPath: target.path) {
                 try fm.moveItem(at: stage.appendingPathComponent(target.lastPathComponent), to: target)
@@ -243,7 +243,7 @@ struct OmarchyInstaller: Sendable {
                 return 0
             }
             try Task.checkCancellation()
-            guard result == 0 else { throw Failure("Henge couldn’t prepare the Omarchy disk. Check free space and try again.") }
+            guard result == 0 else { throw Failure("henge-ngx couldn’t prepare the Omarchy disk. Check free space and try again.") }
             try fm.removeItem(at: seed)
             try fm.moveItem(at: stage, to: directory)
         }

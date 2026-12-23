@@ -17,9 +17,9 @@ enum AccountCompatibility {
     /// The wording the person accepts. It has to name the account-ban risk: that is the
     /// consequence, and it belongs where the choice is made rather than in a footnote.
     static let warning = """
-    A Mac made by Henge reports itself to Apple as a virtual machine. Apple's account \
+    A Mac made by henge-ngx reports itself to Apple as a virtual machine. Apple's account \
     services refuse to sign in from one, so to use iCloud, the App Store or Family Sharing \
-    inside this Mac, Henge has to answer those services as if it were a real Mac.
+    inside this Mac, henge-ngx has to answer those services as if it were a real Mac.
 
     That answer is a deliberate override of a signal macOS relies on. It is matched to three \
     specific macOS versions and will stop working without warning on any other one.

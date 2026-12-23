@@ -6,15 +6,15 @@ Before starting a new experiment, check the results below and follow the same pr
 2. Change one thing. Run both orders, for example A–B–B–A and B–A–A–B. Let a hot iPad cool before the next pair.
 3. Measure ten minutes after login and ten more idle on the same desktop. Record which guest processes ran, host CPU seconds, energy and wakeups. Separate display sleep and full guest sleep from an idle desktop.
 4. Repeat a fixed job. Check that the output, scroll distance and number of inputs match. Record total CPU and energy for the job, time to completion, median and 95th-percentile input delay, and how often the delay exceeded 250 ms.
-5. On the iPad, measure battery change over a long enough unplugged session for the percentage to move several points. Check the first interaction after reading, switching apps and waking. An offscreen Metal submission only establishes when Henge submitted the frame. Use presentation timestamps on a physical screen to measure the rest.
+5. On the iPad, measure battery change over a long enough unplugged session for the percentage to move several points. Check the first interaction after reading, switching apps and waking. An offscreen Metal submission only establishes when henge-ngx submitted the frame. Use presentation timestamps on a physical screen to measure the rest.
 
 ## Input priority on iPad
 
-Typing, clicking and scrolling renew the same three-second CPU priority boost. Moving the pointer alone still uses a separate priority. The [M5 iPad test for #38](https://github.com/hartlco/Henge/issues/38#issuecomment-7703139689) tried shorter holds for typing and scrolling. Battery savings varied with the workload, and the 95th-percentile delay from a key press to its visible result increased in all seven comparable pairs. We removed the battery option and kept the standard hold.
+Typing, clicking and scrolling renew the same three-second CPU priority boost. Moving the pointer alone still uses a separate priority. The [M5 iPad test for #38](https://github.com/hartlco/henge-ngx/issues/38#issuecomment-7703139689) tried shorter holds for typing and scrolling. Battery savings varied with the workload, and the 95th-percentile delay from a key press to its visible result increased in all seven comparable pairs. We removed the battery option and kept the standard hold.
 
 ## What earlier tests ruled out
 
-The figures below come from controlled Mac runs. Power is the host OS estimate for the Henge process. It excludes the iPad display and other device costs. The linked local reports live under the ignored `build/ipad-efficiency` directory. The numbers here are sufficient to interpret the results without those files.
+The figures below come from controlled Mac runs. Power is the host OS estimate for the henge-ngx process. It excludes the iPad display and other device costs. The linked local reports live under the ignored `build/ipad-efficiency` directory. The numbers here are sufficient to interpret the results without those files.
 
 | Experiment | Measured result | Consequence |
 |---|---|---|

@@ -7,8 +7,7 @@
    /.henge/ is not part of the folder. It has the clipboard, where the helper inside macOS (tools/henge-helper.m, the
    menu bar app; tools/henge-agent.m before it) waits for the device's clipboard and sends the guest's; the device's
    status (battery, heat, the emulation) for the helper's menu; requests from the helper (pause the Mac); and what it
-   takes to install and update the helper. The read-only Henge Photos disk uses /.henge/photos/ so macOS can read
-   creation dates, which the fast disk's AppleVirtIOFS driver doesn't request.
+   takes to install and update the helper.
 
    Locks are accepted but not enforced: macOS only writes to a server that offers them, and there is one client. */
 #include "share.h"
@@ -39,8 +38,6 @@
 #define TEMP_PREFIX ".henge-put-"
 
 static char root[PATH_MAX];
-static HvPreviewFolder extra_folder;
-static HvShareFolderNames folder_names;
 static char agent_path[PATH_MAX];
 static char audio_tool_path[PATH_MAX];
 static char helper_path[PATH_MAX];
@@ -560,55 +557,15 @@ static int local_path(const char *path, char *out, size_t cap) {
     return 0;
 }
 
-static int photo_path(const char *path) {
-    size_t n = sizeof HV_PHOTO_PATH - 1;
-    return !strncmp(path, HV_PHOTO_PATH, n) && (!path[n] || path[n] == '/');
-}
-
-/* The photo disk mirrors the fast disk's top level, including folders selected in Files. Stay relative to
-   the shared directory or an independent descriptor for the selected folder. Never follow links, open
-   hidden metadata (including AppleDouble companions), or keep a card open between requests. */
-static int photo_open(const char *path) {
-    const char *part = path + sizeof HV_PHOTO_PATH - 1;
-    if (*part == '/') part++;
-    for (const char *p = part; *p;) {
-        if (*p == '.' || *p == '/') return -1;
-        const char *slash = strchr(p, '/');
-        if (!slash) break;
-        p = slash + 1;
-    }
-    int base = -ENOENT;
-    if (*part && extra_folder) {
-        char name[NAME_MAX + 1];
-        size_t len = strcspn(part, "/");
-        if (len >= sizeof name) return -1;
-        memcpy(name, part, len);
-        name[len] = 0;
-        base = extra_folder(name);
-        if (base >= 0) part += len + (part[len] == '/');
-    }
-    if (base == -ENOENT) base = open(root, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW_ANY);
-    if (base < 0) return -1;
-    /* Open "." again for a listing. A dup would share its directory position with later requests. */
-    int fd = openat(base, *part ? part : ".", O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY);
-    close(base);
-    return fd;
-}
-
 /* ---- the folder ---- */
 
 static void add_entry(Text *t, const char *url_path, const char *name, const struct stat *st, int is_root) {
     int dir = S_ISDIR(st->st_mode);
-    int photo = photo_path(url_path);
     char modified[64], created[64];
     struct tm tm;
     gmtime_r(&st->st_mtimespec.tv_sec, &tm);
     strftime(modified, sizeof modified, "%a, %d %b %Y %H:%M:%S GMT", &tm);
-    /* Some file providers only know the modification time. This fallback affects the read-only view's
-       filesystem date only. No image, EXIF field or original file date is changed. */
-    time_t birth = st->st_birthtimespec.tv_sec;
-    if (photo && birth <= 0) birth = st->st_mtimespec.tv_sec;
-    gmtime_r(&birth, &tm);
+    gmtime_r(&st->st_birthtimespec.tv_sec, &tm);
     strftime(created, sizeof created, "%Y-%m-%dT%H:%M:%SZ", &tm);
     adds(t, "<D:response><D:href>");
     add_url(t, url_path);
@@ -623,10 +580,9 @@ static void add_entry(Text *t, const char *url_path, const char *name, const str
                 "<D:getetag>\"%llx-%llx\"</D:getetag>",
              (long long)st->st_size, (unsigned long long)st->st_size, (unsigned long long)st->st_mtimespec.tv_sec);
     }
-    if (!photo)
-        adds(t, "<D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock>"
-                "<D:lockdiscovery/>");
-    if (is_root && !photo) {
+    adds(t, "<D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock>"
+            "<D:lockdiscovery/>");
+    if (is_root) {
         struct statfs fs;
         if (statfs(root, &fs) == 0) {
             addf(t, "<D:quota-available-bytes>%llu</D:quota-available-bytes><D:quota-used-bytes>%llu</D:quota-used-bytes>",
@@ -642,82 +598,8 @@ static void add_child(Text *t, const char *path, const char *name, const struct 
         add_entry(t, url, name, st, 0);
 }
 
-/* Keep a large card's directory listing bounded. Small listings keep the ordinary Content-Length reply. */
-static int photo_chunk(Conn *c, Text *t, int *started) {
-    if (!*started) {
-        const char header[] = "HTTP/1.1 207 Multi-Status\r\nServer: Henge\r\nContent-Type: application/xml; charset=utf-8\r\n"
-                              "Transfer-Encoding: chunked\r\n\r\n";
-        if (send_all(c->fd, header, sizeof header - 1)) return -1;
-        *started = 1;
-    }
-    char size[32];
-    int len = snprintf(size, sizeof size, "%zx\r\n", t->len);
-    if (send_all(c->fd, size, (size_t)len) || send_all(c->fd, t->s, t->len) || send_all(c->fd, "\r\n", 2)) return -1;
-    t->len = 0;
-    return 0;
-}
-
-static int photo_listing(Conn *c, Request *r) {
-    int fd = photo_open(r->path);
-    struct stat st;
-    if (fd < 0 || fstat(fd, &st) || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
-        if (fd >= 0) close(fd);
-        return respond_empty(c, r, 404, "Not Found");
-    }
-    const char *relative = r->path + sizeof HV_PHOTO_PATH - 1;
-    int top = !*relative || !strcmp(relative, "/");
-    DIR *dir = NULL;
-    if (S_ISDIR(st.st_mode) && r->depth) {
-        dir = fdopendir(fd);
-        if (!dir) {
-            close(fd);
-            return respond_empty(c, r, 403, "Forbidden");
-        }
-    } else close(fd);
-
-    char path[PATH_MAX];
-    snprintf(path, sizeof path, "%s", r->path);
-    size_t len = strlen(path);
-    if (path[len - 1] == '/') path[len - 1] = 0;
-    Text t = {0};
-    adds(&t, "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:multistatus xmlns:D=\"DAV:\">");
-    add_entry(&t, path, top ? HV_PHOTO_DISK : strrchr(path, '/') + 1, &st, top);
-    int streamed = 0, rc = 0;
-    if (dir) {
-        char *names = top && folder_names && extra_folder ? folder_names() : NULL;
-        for (const char *p = names; p && *p; p += strlen(p) + 1) {
-            if (*p == '.') continue;
-            int card = extra_folder(p);
-            if (card < 0) continue;
-            if (!fstat(card, &st) && S_ISDIR(st.st_mode)) add_child(&t, path, p, &st);
-            close(card);
-        }
-        struct dirent *e;
-        while ((e = readdir(dir))) {
-            const char *name = e->d_name;
-            if (*name == '.') continue;
-            const char *p = names;
-            while (p && *p && strcmp(p, name)) p += strlen(p) + 1;
-            if (p && *p) continue; /* an added folder takes precedence over a local name */
-            if (fstatat(dirfd(dir), name, &st, AT_SYMLINK_NOFOLLOW) || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) continue;
-            add_child(&t, path, name, &st);
-            if (t.len >= 64 * 1024 && (rc = photo_chunk(c, &t, &streamed)) != 0) break;
-        }
-        free(names);
-        closedir(dir);
-    }
-    adds(&t, "</D:multistatus>");
-    if (!rc && streamed) {
-        rc = photo_chunk(c, &t, &streamed);
-        if (!rc) rc = send_all(c->fd, "0\r\n\r\n", 5);
-    } else if (!rc) rc = respond(c, r, 207, "Multi-Status", "Content-Type: application/xml; charset=utf-8\r\n", t.s, t.len);
-    free(t.s);
-    return rc;
-}
-
 static int do_propfind(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
-    if (photo_path(r->path)) return photo_listing(c, r);
     char local[PATH_MAX];
     struct stat st;
     if (local_path(r->path, local, sizeof local) != 0 || stat(local, &st) != 0) return respond_empty(c, r, 404, "Not Found");
@@ -760,12 +642,8 @@ static int do_get(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
     char local[PATH_MAX];
     struct stat st;
-    int fd;
-    if (photo_path(r->path)) fd = photo_open(r->path);
-    else {
-        if (local_path(r->path, local, sizeof local) != 0) return respond_empty(c, r, 404, "Not Found");
-        fd = open(local, O_RDONLY | O_NOFOLLOW);
-    }
+    if (local_path(r->path, local, sizeof local) != 0) return respond_empty(c, r, 404, "Not Found");
+    int fd = open(local, O_RDONLY | O_NOFOLLOW);
     if (fd < 0 || fstat(fd, &st) != 0 || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
         if (fd >= 0) close(fd);
         return respond_empty(c, r, 404, "Not Found");
@@ -969,12 +847,12 @@ static const char install_script[] =
     "T=$(mktemp -d) || exit 1\n"
     "trap 'rm -rf \"$T\"' 0\n"
     "if curl -fsS http://" HV_SHARE_ADDR "/.henge/helper -o \"$T/h.tgz\" 2>/dev/null && tar -xzf \"$T/h.tgz\" -C \"$T\"; then\n"
-    "  A=\"$HOME/Applications/Henge Helper.app\"\n"
+    "  A=\"$HOME/Applications/henge-ngx Helper.app\"\n" /* macOS names it in its dialogs by this file name */
     "  P=\"$LA/com.henge.helper.plist\"\n"
     "  launchctl bootout \"gui/$U/com.henge.agent\" 2>/dev/null\n"
     "  rm -f \"$LA/com.henge.agent.plist\" \"$HOME/Library/Application Support/Henge/henge-agent\"\n"
     "  launchctl bootout \"gui/$U/com.henge.helper\" 2>/dev/null\n"
-    "  rm -rf \"$A\" && mv \"$T/Henge Helper.app\" \"$A\" || { echo 'Could not install Henge Helper.'; exit 1; }\n"
+    "  rm -rf \"$A\" \"$HOME/Applications/Henge Helper.app\" && mv \"$T/Henge Helper.app\" \"$A\" || { echo 'Could not install henge-ngx Helper.'; exit 1; }\n"
     "  cat > \"$P\" <<EOF\n"
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -988,14 +866,14 @@ static const char install_script[] =
     "</dict></plist>\n"
     "EOF\n"
     "  launchctl bootstrap \"gui/$U\" \"$P\"\n"
-    "  echo 'Henge Helper is in the menu bar. You can close this window.'\n"
+    "  echo 'henge-ngx Helper is in the menu bar. You can close this window.'\n"
     "  exit 0\n"
     "fi\n"
     "D=\"$HOME/Library/Application Support/Henge\"\n"
     "P=\"$LA/com.henge.agent.plist\"\n"
     "mkdir -p \"$D\"\n"
     "launchctl bootout \"gui/$U/com.henge.agent\" 2>/dev/null\n"
-    "curl -fsS http://" HV_SHARE_ADDR "/.henge/agent | gunzip > \"$D/henge-agent\" || { echo 'Could not reach Henge.'; exit 1; }\n"
+    "curl -fsS http://" HV_SHARE_ADDR "/.henge/agent | gunzip > \"$D/henge-agent\" || { echo 'Could not reach henge-ngx.'; exit 1; }\n"
     "chmod 755 \"$D/henge-agent\"\n"
     "cat > \"$P\" <<EOF\n"
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -1009,7 +887,7 @@ static const char install_script[] =
     "</dict></plist>\n"
     "EOF\n"
     "launchctl bootstrap \"gui/$U\" \"$P\"\n"
-    "echo 'Henge is set up. You can close this window.'\n";
+    "echo 'henge-ngx is set up. You can close this window.'\n";
 
 /* What "curl -s http://10.0.2.4/.henge/lighten | sh" runs in macOS: less background work and drawing, for a Mac
    whose CPUs are emulated: less animation and drawing, and the system part (update checks, Time Machine) with the
@@ -1023,7 +901,7 @@ static const char install_script[] =
    Nothing reads the script's own stdin (sh is reading the script from it). */
 static const char lighten_script[] =
     "#!/bin/sh\n"
-    "echo 'Making macOS lighter for Henge...'\n"
+    "echo 'Making macOS lighter for henge-ngx...'\n"
     "ua=1\n" /* the ones it turns on are noted, so unlighten leaves ones set by hand alone */
     "for k in reduceMotion reduceTransparency; do\n"
     "  [ \"$(defaults read com.apple.universalaccess $k 2>/dev/null </dev/null)\" = 1 ] && continue\n"
@@ -1070,7 +948,7 @@ static const char lighten_script[] =
     "killall Dock 2>/dev/null\n"
     "echo 'Reduced window and Dock effects. Desktop widgets, the screen saver and moving wallpaper are off.'\n"
     "if [ $ua = 1 ]; then echo 'Reduce Motion and Reduce Transparency are on too.'\n"
-    "else echo 'Also turn on Reduce Motion and Reduce Transparency: System Settings, Accessibility (Henge sets them itself only "
+    "else echo 'Also turn on Reduce Motion and Reduce Transparency: System Settings, Accessibility (henge-ngx sets them itself only "
     "with its System Integrity Protection setting off).'; fi\n"
     "echo 'Log out and back in for all of it to take effect. To undo: curl -s http://" HV_SHARE_ADDR "/.henge/unlighten | sh'\n";
 
@@ -1324,27 +1202,6 @@ static int serve_henge(Conn *c, Request *r) {
         if (!helper_version[0]) return respond_empty(c, r, 404, "Not Found");
         return respond(c, r, 200, "OK", "Content-Type: text/plain\r\n", helper_version, strlen(helper_version));
     }
-    if (!strcmp(what, "preview") && !strcmp(r->method, "POST")) {
-        if (!r->helper[0] || r->query[0] || r->chunked || r->length <= 0 || r->length > HV_PREVIEW_BODY) {
-            r->close = 1;
-            return respond_empty(c, r, 400, "Bad Request");
-        }
-        size_t length;
-        char *body = body_small(c, r, &length);
-        if (!body) return -1;
-        char *reply = malloc(HV_PREVIEW_REPLY);
-        int status = reply ? hv_preview_handle(root, extra_folder, body, length, reply, HV_PREVIEW_REPLY) : 503;
-        free(body);
-        if (status == 200) {
-            int rc = respond(c, r, 200, "OK", "Content-Type: application/json\r\n", reply, strlen(reply));
-            free(reply);
-            return rc;
-        }
-        free(reply);
-        if (status == 204) return respond_empty(c, r, 204, "No Content");
-        fprintf(stderr, "henge: preview unavailable (%d)\n", status);
-        return respond_empty(c, r, status, "Preview unavailable");
-    }
     if (!strcmp(what, "status") && !strcmp(r->method, "GET")) return status_get(c, r);
     if (!strcmp(what, "sleep") && !strcmp(r->method, "POST")) return sleep_post(c, r);
     if (!strcmp(what, "pause") && (!strcmp(r->method, "POST") || !strcmp(r->method, "PUT"))) return request_post(c, r, HV_SHARE_PAUSE);
@@ -1445,16 +1302,6 @@ static int read_request(Conn *c, Request *r) {
 
 static int handle(Conn *c, Request *r) {
     const char *m = r->method;
-    if (photo_path(r->path) || photo_path(r->destination)) {
-        if (photo_path(r->path)) {
-            if (!strcmp(m, "PROPFIND")) return do_propfind(c, r);
-            if (!strcmp(m, "GET") || !strcmp(m, "HEAD")) return do_get(c, r);
-        }
-        if (body_discard(c, r) != 0) return -1;
-        int options = !strcmp(m, "OPTIONS");
-        return respond(c, r, options ? 200 : 405, options ? "OK" : "Method Not Allowed",
-                       "DAV: 1\r\nMS-Author-Via: DAV\r\nAllow: OPTIONS, GET, HEAD, PROPFIND\r\n", NULL, 0);
-    }
     if (!strncmp(r->path, "/.henge/", 8)) return serve_henge(c, r);
     if (!strcmp(m, "OPTIONS")) {
         if (body_discard(c, r) != 0) return -1;
@@ -1534,14 +1381,10 @@ static void *listener(void *arg) {
     return NULL;
 }
 
-int hv_share_start(const char *folder, const char *socket_path, const char *agent, const char *audio_tool,
-                   HvPreviewFolder extra, HvShareFolderNames names) {
+int hv_share_start(const char *folder, const char *socket_path, const char *agent, const char *audio_tool) {
     static int started;
     if (started) return 0;
     if (!realpath(folder, root)) return -1;
-    extra_folder = extra;
-    folder_names = names;
-    hv_preview_monitor();
     snprintf(agent_path, sizeof agent_path, "%s", agent ? agent : "");
     snprintf(audio_tool_path, sizeof audio_tool_path, "%s", audio_tool ? audio_tool : "");
     struct sockaddr_un addr = {.sun_family = AF_UNIX};

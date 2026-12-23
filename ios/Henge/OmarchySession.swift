@@ -154,9 +154,9 @@ final class OmarchySession {
         shutdownRequested = false
         guard GuestMemory.prepare(directory: installer.directory, requestedMB: resources.ramMB) >= resources.ramMB else {
             let advice = resources.memoryGB > OmarchyResources.memoryChoices.lowerBound
-                ? "Choose less memory in Machines, free up storage or reopen Henge."
-                : "Free up storage or reopen Henge and try again."
-            throw OmarchyInstaller.Failure("Henge couldn’t reserve \(resources.memoryGB) GB for Omarchy. \(advice)")
+                ? "Choose less memory in Machines, free up storage or reopen henge-ngx."
+                : "Free up storage or reopen henge-ngx and try again."
+            throw OmarchyInstaller.Failure("henge-ngx couldn’t reserve \(resources.memoryGB) GB for Omarchy. \(advice)")
         }
         JITBootstrap.releaseLingeringDebugger()
         let ticket = try await Task.detached(priority: .userInitiated) { [installer] in

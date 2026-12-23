@@ -13,7 +13,7 @@ Measures the display path stage by stage, so a colour complaint is settled by nu
 1. **Launch** with `probe.sh launch`. Relaunching ends a running guest abruptly: ask the user to shut macOS down from the Apple menu first. Done when `probe.sh follow` shows `event=probe_start` and `event=color_mode`.
 2. **Show known colours.** Serve `tools/colorprobe/testpage/` on the LAN (`python3 -m http.server --bind <LAN ip> --directory tools/colorprobe/testpage`, after the user agrees to the open port) and have the user open it in Safari at 100% zoom. Done when the user has named the display profile in use.
 3. **Capture** with `probe.sh capture`. Done when the files are pulled and the log holds a `post_check` line for that capture.
-4. **Judge** with `python3 -I tools/colorprobe/swatches.py <pull dir>`. Done when it states what the guest wrote (encoded or linear) and what Henge did (pass-through or encode), and both match the mode in force. A mismatch names the faulty stage; for A/B, `probe.sh mode linear|encoded` switches live.
+4. **Judge** with `python3 -I tools/colorprobe/swatches.py <pull dir>`. Done when it states what the guest wrote (encoded or linear) and what henge-ngx did (pass-through or encode), and both match the mode in force. A mismatch names the faulty stage; for A/B, `probe.sh mode linear|encoded` switches live.
 
 ## Gotchas
 

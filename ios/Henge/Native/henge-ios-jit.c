@@ -747,7 +747,7 @@ static HengeDualMapping henge_ios_jit_allocate_real(size_t bytes)
     if (rx != NULL && (uint64_t)(uintptr_t)rx + bytes > HENGE_JIT_LOW_LIMIT) {
         /* Calling into it would hang the app with the debugger still attached. */
         HENGE_LOG("#%llu: the JIT region came back at %p, above %#llx where generated code does not run; "
-                  "giving it back. Quit Henge and open it again.", (unsigned long long)n, rx, HENGE_JIT_LOW_LIMIT);
+                  "giving it back. Quit henge-ngx and open it again.", (unsigned long long)n, rx, HENGE_JIT_LOW_LIMIT);
         vm_deallocate(mach_task_self(), (vm_address_t)rx, bytes);
         return region;
     }

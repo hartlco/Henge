@@ -145,11 +145,11 @@ enum MachineFiles {
         /// Only after the new disk and catalog have been published. A Finder
         /// folder can also hold unrelated files. rmdir only removes an empty one.
         func consume() throws {
-            guard unchanged else { throw Problem("The original folder changed. Henge kept it in Files.") }
+            guard unchanged else { throw Problem("The original folder changed. henge-ngx kept it in Files.") }
             for name in [disk] + required {
                 let path = folder.appendingPathComponent(name)
                 guard (try? Stamp(path)) == files[name], unlink(path.path) == 0 else {
-                    throw Problem("Henge imported the Mac but could not remove \(name) from the original folder.")
+                    throw Problem("henge-ngx imported the Mac but could not remove \(name) from the original folder.")
                 }
             }
             _ = rmdir(folder.path)

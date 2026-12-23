@@ -6,8 +6,6 @@
 // itself when the Henge app brings a newer version. Installed by "curl -s http://10.0.2.4/.henge/install | sh".
 #import <AppKit/AppKit.h>
 #import "guest-sleep.h"
-#import "guest-preview.h"
-#import "guest-photo-disk.h"
 #import "guest-request.h"
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -70,21 +68,18 @@ static void shutDown(void) {
         err = AESendMessage(&event, &reply, kAENoReply, kAEDefaultTimeout);
         AEDisposeDesc(&event);
     }
-    NSLog(@"Henge asked to shut down: %d", (int)err);
+    NSLog(@"henge-ngx asked to shut down: %d", (int)err);
 }
 
 // ---- the app ----
 
 @interface Helper : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @property(strong) NSStatusItem *item;
-@property(strong) HengePreviews *previews;
-@property(strong) HengeTextRecognition *recognition;
 @property(strong) NSDictionary *status;
 @property(strong) NSDate *statusAt, *syncedAt;
 @property NSInteger lastChange;
 @property BOOL audioSaving, audioKnown, quietOn, quietKnown, busy;
 @property BOOL checkingServices;
-@property BOOL openingPhotoDisk;
 @property BOOL sipKnown;      /* csr_get_active_config answered */
 @property uint32_t sipConfig; /* ...with this (0: SIP fully on) */
 @property NSInteger downloadedMB; /* macOS updates downloaded and kept, -1 unknown */
@@ -410,7 +405,7 @@ static NSString *serviceScript(NSDictionary *group, BOOL on) {
         if (!failed.count) return;
         NSString *what = failed.count == groups.count ? @"Nothing was changed"
                                                       : [NSString stringWithFormat:@"Not changed: %@", [failed componentsJoinedByString:@", "]];
-        [self alert:what text:off ? @"launchctl refused it. If System Integrity Protection is still on for this Mac, set it to Off in Henge's settings and start the Mac again."
+        [self alert:what text:off ? @"launchctl refused it. If System Integrity Protection is still on for this Mac, set it to Off in henge-ngx's settings and start the Mac again."
                                   : @"launchctl refused it. Try again in a moment."
             buttons:@[ @"OK" ]];
     }];
@@ -427,18 +422,18 @@ static NSString *serviceScript(NSDictionary *group, BOOL on) {
                                                         @"System Integrity Protection off as well, malware that does get in can change macOS itself. "
                                                         @"Turn this off only if everything you install comes from sources you trust.\n\nThe scans stay "
                                                         @"off across restarts until you turn them back on here, or with Restore Background Services. "
-                                                        @"Henge Helper asks for your password.",
+                                                        @"henge-ngx Helper asks for your password.",
                                                         group[@"note"]]
                    : turnOff ? [NSString stringWithFormat:@"%@\n\nThe job is disabled and stopped now, and stays off across restarts while SIP is off "
-                                                          @"(Henge's System Integrity Protection setting). Henge Helper asks for your password.",
+                                                          @"(henge-ngx's System Integrity Protection setting). henge-ngx Helper asks for your password.",
                                                           group[@"note"]]
-                             : [NSString stringWithFormat:@"%@\n\nThe job is enabled and loaded again. Henge Helper asks for your password.",
+                             : [NSString stringWithFormat:@"%@\n\nThe job is enabled and loaded again. henge-ngx Helper asks for your password.",
                                                           group[@"note"]];
     if ([self alert:title text:text buttons:@[ risky ? @"Turn Off Anyway" : turnOff ? @"Turn Off" : @"Turn On", @"Cancel" ] critical:risky] !=
         NSAlertFirstButtonReturn)
         return;
     [self setServices:@[ group ] off:turnOff
-               prompt:[NSString stringWithFormat:@"Henge Helper wants to turn %@ %@.", turnOff ? @"off" : @"on", group[@"title"]]];
+               prompt:[NSString stringWithFormat:@"henge-ngx Helper wants to turn %@ %@.", turnOff ? @"off" : @"on", group[@"title"]]];
 }
 
 // Everything but the opt-in groups off in one password prompt.
@@ -453,25 +448,25 @@ static NSString *serviceScript(NSDictionary *group, BOOL on) {
         [groups addObject:g];
         [titles addObject:g[@"title"]];
     }
-    NSString *text = [NSString stringWithFormat:@"Turns off %@: the same as each item in this menu.%@ Henge Helper asks for your password.",
+    NSString *text = [NSString stringWithFormat:@"Turns off %@: the same as each item in this menu.%@ henge-ngx Helper asks for your password.",
                                                 [titles componentsJoinedByString:@", "],
                                                 left.count ? [NSString stringWithFormat:@" %@ stays as it is: it makes the Mac less safe, so it has "
                                                                                         @"its own item.",
                                                                                         [left componentsJoinedByString:@" and "]]
                                                            : @""];
     if ([self alert:@"Reduce Background Work?" text:text buttons:@[ @"Turn All Off", @"Cancel" ]] != NSAlertFirstButtonReturn) return;
-    [self setServices:groups off:YES prompt:@"Henge Helper wants to reduce the Mac's background work."];
+    [self setServices:groups off:YES prompt:@"henge-ngx Helper wants to reduce the Mac's background work."];
 }
 
 // Everything this helper turned off, back on.
 - (void)restoreServices:(id)sender {
     (void)sender;
-    if ([self alert:@"Restore Background Services?" text:@"Enables and loads every service this menu turned off, and turns Spotlight indexing back on if it was turned off here. Henge Helper asks for your password."
+    if ([self alert:@"Restore Background Services?" text:@"Enables and loads every service this menu turned off, and turns Spotlight indexing back on if it was turned off here. henge-ngx Helper asks for your password."
              buttons:@[ @"Turn Back On", @"Cancel" ]] != NSAlertFirstButtonReturn) return;
     NSMutableArray *groups = [NSMutableArray array];
     for (NSDictionary *g in serviceGroups())
         if (serviceTurnedOff(g)) [groups addObject:g]; /* under any rev: enabling a job that was never disabled is harmless */
-    [self setServices:groups off:NO prompt:@"Henge Helper wants to restore the Mac's background services."];
+    [self setServices:groups off:NO prompt:@"henge-ngx Helper wants to restore the Mac's background services."];
 }
 
 - (NSString *)heat { return [self.status[@"thermal"] isKindOfClass:NSString.class] ? self.status[@"thermal"] : @"nominal"; }
@@ -489,14 +484,14 @@ static NSString *serviceScript(NSDictionary *group, BOOL on) {
     NSColor *tint = [h isEqual:@"critical"] ? NSColor.systemRedColor : [h isEqual:@"serious"] ? NSColor.systemOrangeColor : nil;
     NSColor *sipMark = [self sipMarkColor]; // yellow: filesystem protections off, red: off or custom
     NSString *sip = [self sipTrailer];
-    NSString *tip = self.connected ? [NSString stringWithFormat:@"Henge: iPad temperature %@%@", self.heatLabel.lowercaseString, sip]
-                                   : [@"Henge" stringByAppendingString:sip];
+    NSString *tip = self.connected ? [NSString stringWithFormat:@"henge-ngx: iPad temperature %@%@", self.heatLabel.lowercaseString, sip]
+                                   : [@"henge-ngx" stringByAppendingString:sip];
     // Each new image redraws the menu bar in WindowServer: only when something shown changed.
     NSString *mark = [NSString stringWithFormat:@"%@|%@|%@", h, sipMark ? sipMark.description : @"-", tip];
     if (button.image && [mark isEqual:self.shownMark]) return;
     self.shownMark = mark;
     // Just a mark: the Mac shows the iPad's battery as its own, in its own battery menu.
-    NSImage *image = [NSImage imageWithSystemSymbolName:@"ipad.landscape" accessibilityDescription:@"Henge"];
+    NSImage *image = [NSImage imageWithSystemSymbolName:@"ipad.landscape" accessibilityDescription:@"henge-ngx"];
     if (image && (tint || sipMark)) { // with a dot the image shows its own colors: the glyph takes the menu bar's
         image = [image imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:tint ?: NSColor.labelColor]];
         image.template = NO;
@@ -506,7 +501,7 @@ static NSString *serviceScript(NSDictionary *group, BOOL on) {
     }
     button.image = image;
     button.imagePosition = image ? NSImageOnly : NSNoImage;
-    button.title = image ? @"" : @"Henge";
+    button.title = image ? @"" : @"henge-ngx";
     button.toolTip = tip;
 }
 
@@ -564,7 +559,7 @@ static NSMenuItem *info(NSString *title) {
         [menu addItem:info([NSString stringWithFormat:@"iPad temperature: %@", self.heatLabel])];
         [menu addItem:NSMenuItem.separatorItem];
         NSString *henge = self.status[@"henge"];
-        if ([henge isKindOfClass:NSString.class]) [menu addItem:info([NSString stringWithFormat:@"Henge %@", henge])];
+        if ([henge isKindOfClass:NSString.class]) [menu addItem:info([NSString stringWithFormat:@"henge-ngx %@", henge])];
         NSMenuItem *jit = info([self jitLine]);
         [menu addItem:jit];
         self.jitItem = jit;
@@ -573,7 +568,7 @@ static NSMenuItem *info(NSString *title) {
         if (busyItem) [menu addItem:busyItem];
         self.busyItem = busyItem;
     } else {
-        [menu addItem:info(@"Henge is not answering")];
+        [menu addItem:info(@"henge-ngx is not answering")];
     }
     NSString *sipLine = [self sipLabel];
     if (sipLine) [menu addItem:info(sipLine)];
@@ -583,14 +578,6 @@ static NSMenuItem *info(NSString *title) {
     if (sync && self.syncedAt)
         [menu addItem:info([NSString stringWithFormat:@"Last synced %@", [NSDateFormatter localizedStringFromDate:self.syncedAt dateStyle:NSDateFormatterNoStyle timeStyle:NSDateFormatterShortStyle]])];
     [menu addItem:[self action:@"Open Shared Folder" selector:@selector(openFolder:) on:NO]];
-    NSMenuItem *photos = [self action:self.openingPhotoDisk ? @"Opening Photo Import Disk…" : @"Open Photo Import Disk"
-                             selector:@selector(openPhotoDisk:) on:NO];
-    photos.enabled = !self.openingPhotoDisk;
-    photos.toolTip = @"Open Henge Photos, a read-only view of Shared and added folders with file creation dates. Use it as your import source.";
-    [menu addItem:photos];
-    [menu addItem:[self action:@"Preview Shared Images…" selector:@selector(previewImages:) on:NO]];
-    [menu addItem:[self action:@"Use iPad for Previews" selector:@selector(toggleIPadPreviews:) on:HengePreviews.useIPadByDefault]];
-    [menu addItem:[self action:@"Recognize Text in Image…" selector:@selector(recognizeText:) on:NO]];
     [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *lighter = [self action:@"Lighter macOS" selector:@selector(toggleLighter:) on:self.lighter];
     lighter.enabled = !self.busy;
@@ -663,14 +650,14 @@ static NSMenuItem *info(NSString *title) {
     NSString *controls = self.status[@"controls"];
     if (self.connected && [controls isKindOfClass:NSString.class]) { // a Henge that can show and hide them for us
         BOOL hidden = [controls isEqual:@"hidden"];
-        [menu addItem:[self action:hidden ? @"Show Henge Controls on iPad" : @"Hide Henge Controls on iPad" selector:@selector(toggleControls:) on:NO]];
+        [menu addItem:[self action:hidden ? @"Show henge-ngx Controls on iPad" : @"Hide henge-ngx Controls on iPad" selector:@selector(toggleControls:) on:NO]];
         NSNumber *autoHide = self.status[@"autoHide"];
         [menu addItem:[self action:@"Hide Controls While Helper Runs" selector:@selector(toggleAutoHide:)
                                 on:[autoHide isKindOfClass:NSNumber.class] && autoHide.boolValue]];
     }
     [menu addItem:NSMenuItem.separatorItem];
-    [menu addItem:info(@"Henge Helper " HENGE_HELPER_VERSION)];
-    [menu addItem:[[NSMenuItem alloc] initWithTitle:@"Quit Henge Helper" action:@selector(terminate:) keyEquivalent:@""]];
+    [menu addItem:info(@"henge-ngx Helper " HENGE_HELPER_VERSION)];
+    [menu addItem:[[NSMenuItem alloc] initWithTitle:@"Quit henge-ngx Helper" action:@selector(terminate:) keyEquivalent:@""]];
     [self refreshAudio];
     [self refreshQuiet];
 }
@@ -701,7 +688,7 @@ static NSMenuItem *info(NSString *title) {
 
 - (void)pauseMac:(id)sender {
     (void)sender;
-    if ([self alert:@"Pause this Mac?" text:@"Henge saves the Mac as it is and closes it. Resume it from Henge on the iPad to carry on where you left off."
+    if ([self alert:@"Pause this Mac?" text:@"henge-ngx saves the Mac as it is and closes it. Resume it from henge-ngx on the iPad to carry on where you left off."
             buttons:@[ @"Pause Mac", @"Cancel" ]] == NSAlertFirstButtonReturn)
         [self askToPause];
 }
@@ -719,7 +706,7 @@ static NSMenuItem *info(NSString *title) {
     BOOL critical = [h isEqual:@"critical"];
     NSString *title = critical ? @"Your iPad is very hot" : @"Your iPad is getting hot";
     NSString *text = critical ? @"iPadOS is slowing everything down to cool it. Pausing the Mac stops the emulation until you resume it."
-                              : @"Pausing the Mac lets it cool down. Henge saves the Mac as it is; resume it from Henge to carry on.";
+                              : @"Pausing the Mac lets it cool down. henge-ngx saves the Mac as it is; resume it from henge-ngx to carry on.";
     if ([self alert:title text:text buttons:@[ @"Pause Mac", @"Not Now" ]] == NSAlertFirstButtonReturn) [self askToPause];
 }
 
@@ -892,60 +879,12 @@ static NSString *const FastFolder = @"/Volumes/My Shared Files";
     [task launchAndReturnError:NULL];
 }
 
-- (void)toggleIPadPreviews:(id)sender {
-    (void)sender;
-    HengePreviews.useIPadByDefault = !HengePreviews.useIPadByDefault;
-}
-
-- (void)previewImages:(id)sender {
-    (void)sender;
-    [self chooseImagesForText:NO];
-}
-
-- (void)recognizeText:(id)sender {
-    (void)sender;
-    [self chooseImagesForText:YES];
-}
-
-- (void)chooseImagesForText:(BOOL)recognize {
-    if (!self.fastFolder) {
-        [self alert:@"Shared disk unavailable" text:@"This action needs the My Shared Files disk. You can still open images in macOS Preview." buttons:@[@"OK"]];
-        return;
-    }
-    HengePreviewRequest post = ^NSData *(NSData *body, int *status) {
-        return request(@"POST", @HV_PREVIEW_PATH, @"application/json", body, status, NULL);
-    };
-    if (recognize) {
-        if (!self.recognition) self.recognition = [HengeTextRecognition new];
-        [self.recognition chooseFrom:FastFolder request:post];
-    } else {
-        if (!self.previews) self.previews = [HengePreviews new];
-        [self.previews chooseFrom:FastFolder request:post];
-    }
-}
-
 - (void)openFolder:(id)sender {
     (void)sender;
     [self keepMounted];
     BOOL fast = self.fastFolder;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, fast ? 0 : NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:fast ? FastFolder : self.mountPoint isDirectory:YES]];
-    });
-}
-
-- (void)openPhotoDisk:(id)sender {
-    (void)sender;
-    if (self.openingPhotoDisk) return;
-    self.openingPhotoDisk = YES;
-    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@HV_PHOTO_DISK];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString *failure = mountPhotoDisk(path);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self.openingPhotoDisk = NO;
-            if (failure) [self alert:@"Couldn’t open Henge Photos" text:failure buttons:@[@"OK"]];
-            else if (![NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:path isDirectory:YES]])
-                [self alert:@"Henge Photos is mounted" text:@"Choose Henge Photos in your home folder as the import source." buttons:@[@"OK"]];
-        });
     });
 }
 
@@ -979,19 +918,19 @@ static NSString *run(NSString *command) {
     [self refreshSIP];
     // macOS lets the script write Reduce Motion and Reduce Transparency only with SIP off (host/share.c, lighten_script).
     BOOL access = [self serviceAllowed];
-    NSString *effects = on ? @"Window animations, desktop widgets and the screen saver come back. Henge restores the minimize, Launchpad and "
+    NSString *effects = on ? @"Window animations, desktop widgets and the screen saver come back. henge-ngx restores the minimize, Launchpad and "
                              @"Quick Look effects unless you changed them again. The wallpaper stays as it is."
-                           : @"Henge switches Genie to Scale and shortens the default animations for closing Quick Look and using Launchpad "
+                           : @"henge-ngx switches Genie to Scale and shortens the default animations for closing Quick Look and using Launchpad "
                              @"where available. It reduces other window animations, hides desktop widgets, turns off the screen saver "
                              @"and sets a still wallpaper.";
     NSString *motion;
     if (on) {
-        motion = access ? @"Reduce Motion and Reduce Transparency turn off if Henge turned them on."
+        motion = access ? @"Reduce Motion and Reduce Transparency turn off if henge-ngx turned them on."
                         : @"Reduce Motion and Reduce Transparency stay as they are.";
     } else {
-        motion = access ? @"Henge also turns on Reduce Motion and Reduce Transparency."
+        motion = access ? @"henge-ngx also turns on Reduce Motion and Reduce Transparency."
                         : @"You can turn on Reduce Motion and Reduce Transparency in System Settings under Accessibility. "
-                          @"System Integrity Protection prevents Henge from setting them here.";
+                          @"System Integrity Protection prevents henge-ngx from setting them here.";
     }
     NSString *text = [NSString stringWithFormat:@"%@\n\n%@ Log out and back in for all changes to take effect.", effects, motion];
     if ([self alert:on ? @"Turn off Lighter macOS?" : @"Turn on Lighter macOS?" text:text buttons:@[ on ? @"Turn Off" : @"Turn On", @"Cancel" ]] !=
@@ -1002,7 +941,7 @@ static NSString *run(NSString *command) {
         NSString *out = run([NSString stringWithFormat:@"curl --noproxy '*' -fsS http://" HOST "/.henge/%@ | /bin/sh", on ? @"unlighten" : @"lighten"]);
         dispatch_async(dispatch_get_main_queue(), ^{
             self.busy = NO;
-            if (!out) [self alert:@"Henge is not answering" text:@"Lighter macOS was not changed. Try again in a moment." buttons:@[ @"OK" ]];
+            if (!out) [self alert:@"henge-ngx is not answering" text:@"Lighter macOS was not changed. Try again in a moment." buttons:@[ @"OK" ]];
         });
     });
 }
@@ -1061,7 +1000,7 @@ static NSString *const AudioTool = @"f=$(mktemp) || exit 1; curl --noproxy '*' -
     });
 }
 
-static NSString *const AudioOffText = @"It makes Safari's video crash, and it saves no power that Henge can measure. Sequoia's audio routing comes back "
+static NSString *const AudioOffText = @"It makes Safari's video crash, and it saves no power that henge-ngx can measure. Sequoia's audio routing comes back "
                                       @"as it was. macOS asks for your password, and the change takes effect when the Mac restarts.";
 static NSString *const AudioOfferedKey = @"AudioSavingOffOffered";
 
@@ -1082,11 +1021,11 @@ static NSString *const AudioOfferedKey = @"AudioSavingOffOffered";
 
 - (void)toggleAudioOff {
     NSString *command = [NSString stringWithFormat:AudioTool, @"restore"];
-    [self asAdmin:command prompt:@"Henge Helper wants to change how Sequoia routes audio." done:^(BOOL ok, BOOL cancelled) {
+    [self asAdmin:command prompt:@"henge-ngx Helper wants to change how Sequoia routes audio." done:^(BOOL ok, BOOL cancelled) {
         [self refreshAudio];
         if (ok) [self alert:@"Restart the Mac to finish" text:@"Sequoia reads this setting when it starts." buttons:@[ @"OK" ]];
         else if (!cancelled)
-            [self alert:@"Audio Power Saving was not changed" text:@"Henge did not answer, or the change failed. Try again in a moment." buttons:@[ @"OK" ]];
+            [self alert:@"Audio Power Saving was not changed" text:@"henge-ngx did not answer, or the change failed. Try again in a moment." buttons:@[ @"OK" ]];
     }];
 }
 
@@ -1121,12 +1060,12 @@ static NSString *toolOutput(NSString *tool, NSString *action) {
                                   : @"System Integrity Protection: active configuration unavailable";
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSString *report = toolOutput([NSBundle.mainBundle pathForResource:@"check-services" ofType:@"sh"], nil);
-        if (report.length) report = [NSString stringWithFormat:@"Henge Helper at report start — %@\n%@", sip, report];
+        if (report.length) report = [NSString stringWithFormat:@"henge-ngx Helper at report start — %@\n%@", sip, report];
         NSString *folder = self.fastFolder ? FastFolder : (self.mounted ? self.mountPoint : nil);
         NSDateFormatter *stamp = [NSDateFormatter new];
         stamp.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
         stamp.dateFormat = @"yyyy-MM-dd-HHmmss";
-        NSString *name = [NSString stringWithFormat:@"Henge-services-%@.txt", [stamp stringFromDate:NSDate.date]];
+        NSString *name = [NSString stringWithFormat:@"henge-ngx-services-%@.txt", [stamp stringFromDate:NSDate.date]];
         NSError *error = nil;
         BOOL saved = report.length && folder && [[report dataUsingEncoding:NSUTF8StringEncoding]
             writeToFile:[folder stringByAppendingPathComponent:name] options:NSDataWritingWithoutOverwriting error:&error];
@@ -1136,7 +1075,7 @@ static NSString *toolOutput(NSString *tool, NSString *action) {
                 [self alert:@"Couldn’t read service information" text:@"Try again in a moment." buttons:@[ @"OK" ]];
             } else if (saved) {
                 [self alert:@"Service report saved"
-                       text:[NSString stringWithFormat:@"On your iPad, open Files → On My iPad → Henge → Shared → %@.", name]
+                       text:[NSString stringWithFormat:@"On your iPad, open Files → On My iPad → henge-ngx → Shared → %@.", name]
                     buttons:@[ @"OK" ]];
             } else if ([self alert:@"Couldn’t save to Shared" text:error.localizedDescription ?: @"The shared folder isn’t mounted."
                            buttons:@[ @"Copy Report", @"Cancel" ]] == NSAlertFirstButtonReturn) {
@@ -1171,7 +1110,7 @@ static NSString *toolOutput(NSString *tool, NSString *action) {
 
 static NSString *const QuietText = @"macOS downloads updates by itself, whole new versions of macOS among them (13 GB and more), and "
                                    @"unpacking them keeps the emulated CPUs busy for a long time, at a cost in the iPad's battery and storage. A "
-                                   @"new macOS may also not run on this version of Henge.\n\nQuiet Mac turns off automatic update downloads and "
+                                   @"new macOS may also not run on this version of henge-ngx.\n\nQuiet Mac turns off automatic update downloads and "
                                    @"installs, App Store ones too. You can still update from System Settings. macOS asks for your password.";
 
 - (void)setQuiet:(BOOL)on {
@@ -1179,7 +1118,7 @@ static NSString *const QuietText = @"macOS downloads updates by itself, whole ne
     if (!tool) return;
     NSString *command = [NSString stringWithFormat:@"/bin/sh '%@' %@", [tool stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"],
                                                    on ? @"apply" : @"restore"];
-    [self asAdmin:command prompt:on ? @"Henge Helper wants to turn off automatic updates." : @"Henge Helper wants to turn automatic updates back on."
+    [self asAdmin:command prompt:on ? @"henge-ngx Helper wants to turn off automatic updates." : @"henge-ngx Helper wants to turn automatic updates back on."
              done:^(BOOL ok, BOOL cancelled) {
                  [self refreshQuiet];
                  if (ok && on)
@@ -1211,14 +1150,14 @@ static NSString *const QuietText = @"macOS downloads updates by itself, whole ne
     (void)sender;
     NSString *tool = self.quietTool;
     if (!tool) return;
-    NSString *text = [NSString stringWithFormat:@"macOS keeps %@ of updates it downloaded until they are installed. Henge Helper turns on Quiet Mac "
+    NSString *text = [NSString stringWithFormat:@"macOS keeps %@ of updates it downloaded until they are installed. henge-ngx Helper turns on Quiet Mac "
                                                 @"and restarts the Mac; macOS deletes the downloads as it restarts, and the space goes back to your "
                                                 @"iPad. Save your work first. You can still update from System Settings. macOS asks for your password.",
                                                 self.downloadedMB > 0 ? sizeText(self.downloadedMB) : @"the space"];
     if ([self alert:@"Remove downloaded updates?" text:text buttons:@[ @"Remove and Restart", @"Cancel" ]] != NSAlertFirstButtonReturn) return;
     [NSUserDefaults.standardUserDefaults setBool:YES forKey:QuietOfferedKey];
     NSString *command = [NSString stringWithFormat:@"/bin/sh '%@' remove-updates", [tool stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]];
-    [self asAdmin:command prompt:@"Henge Helper wants to remove downloaded macOS updates and restart the Mac." done:^(BOOL ok, BOOL cancelled) {
+    [self asAdmin:command prompt:@"henge-ngx Helper wants to remove downloaded macOS updates and restart the Mac." done:^(BOOL ok, BOOL cancelled) {
         [self refreshQuiet];
         if (!ok && !cancelled) [self alert:@"Nothing was changed" text:@"The change failed. Try again in a moment." buttons:@[ @"OK" ]];
     }];
@@ -1228,7 +1167,7 @@ static NSString *const QuietText = @"macOS downloads updates by itself, whole ne
 - (void)offerQuietOnce {
     if (!self.quietKnown || self.quietOn || self.busy || [NSUserDefaults.standardUserDefaults boolForKey:QuietOfferedKey]) return;
     [NSUserDefaults.standardUserDefaults setBool:YES forKey:QuietOfferedKey];
-    if ([self alert:@"Turn on Quiet Mac?" text:[QuietText stringByAppendingString:@" You can change this later in the Henge Helper menu."]
+    if ([self alert:@"Turn on Quiet Mac?" text:[QuietText stringByAppendingString:@" You can change this later in the henge-ngx Helper menu."]
             buttons:@[ @"Turn On", @"Not Now" ]] == NSAlertFirstButtonReturn)
         [self setQuiet:YES];
 }
@@ -1253,7 +1192,7 @@ static NSString *const MLFlagFile = @"/Library/Preferences/FeatureFlags/Domain/C
     NSString *text = on ? @"Core ML goes back to its newer engine, which runs on the emulated CPU here. macOS asks for your password; restart the Mac "
                           @"to finish."
                         : @"Apps that use Core ML, Capture One's Enhanced Denoise among them, run their models on the GPU instead of the emulated "
-                          @"CPU: several times faster in Henge's tests. A model an app keeps on the CPU gets slower; if an app does, turn this off "
+                          @"CPU: several times faster in henge-ngx's tests. A model an app keeps on the CPU gets slower; if an app does, turn this off "
                           @"again. macOS asks for your password. Restart the Mac to finish, and wait about two minutes after it starts before "
                           @"opening such an app.";
     if ([self alert:on ? @"Turn off Machine Learning on the GPU?" : @"Turn on Machine Learning on the GPU?" text:text
@@ -1265,7 +1204,7 @@ static NSString *const MLFlagFile = @"/Library/Preferences/FeatureFlags/Domain/C
     NSString *command = on ? [NSString stringWithFormat:@"rm -f '%@'", MLFlagFile]
                            : [NSString stringWithFormat:@"mkdir -p '%@' && printf '%%s' '%@' > '%@' && chmod 644 '%@'",
                                                         MLFlagFile.stringByDeletingLastPathComponent, plist, MLFlagFile, MLFlagFile];
-    [self asAdmin:command prompt:on ? @"Henge Helper wants to put Core ML back on its newer engine." : @"Henge Helper wants to let Core ML use the GPU."
+    [self asAdmin:command prompt:on ? @"henge-ngx Helper wants to put Core ML back on its newer engine." : @"henge-ngx Helper wants to let Core ML use the GPU."
              done:^(BOOL ok, BOOL cancelled) {
                  if (ok) [self alert:@"Restart the Mac to finish" text:@"macOS reads this setting when it starts." buttons:@[ @"OK" ]];
                  else if (!cancelled) [self alert:@"Nothing was changed" text:@"The change failed. Try again in a moment." buttons:@[ @"OK" ]];

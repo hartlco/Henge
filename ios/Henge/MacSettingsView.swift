@@ -80,12 +80,12 @@ struct MacSettingsView: View {
                     if let tool = Bundle.main.url(forResource: "guest-audio-routing", withExtension: "sh") {
                         DisclosureGroup("Undo Audio Power Saving") {
                             VStack(alignment: .leading, spacing: 10) {
-                                Text("Audio Power Saving from earlier Henge builds makes Safari’s video crash and saves no power Henge can measure. Henge Helper offers to turn it off. Without it, open Terminal in the running Mac and choose Details → Sequoia audio to type the restore command, or copy the tool below.")
+                                Text("Audio Power Saving from earlier henge-ngx builds makes Safari’s video crash and saves no power henge-ngx can measure. henge-ngx Helper offers to turn it off. Without it, open Terminal in the running Mac and choose Details → Sequoia audio to type the restore command, or copy the tool below.")
                                 Button("Copy audio tool to Shared") { copyAudioTool(tool) }
                                 if let audioToolMessage {
                                     Text(audioToolMessage)
                                 }
-                                Text("With Henge file sharing set up, run this in the virtual Mac’s Terminal and restart macOS.")
+                                Text("With henge-ngx file sharing set up, run this in the virtual Mac’s Terminal and restart macOS.")
                                 Text("sudo /bin/sh ~/Henge/guest-audio-routing.sh restore")
                                     .font(.system(.caption, design: .monospaced))
                                     .textSelection(.enabled)
@@ -319,7 +319,7 @@ struct MacSettingsView: View {
         VStack(spacing: 0) {
             if let name = machines.exporting {
                 VStack(alignment: .leading, spacing: 9) {
-                    Text("Exporting \(name)… keep Henge open").font(.system(size: 15))
+                    Text("Exporting \(name)… keep henge-ngx open").font(.system(size: 15))
                     DeskBar(fraction: machines.exported)
                 }
                 .padding(17)
@@ -340,9 +340,9 @@ struct MacSettingsView: View {
             if let folder = machines.lastExport, machines.lastExportID == mac.id {
                 divider
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Saved in Files, under Henge, Exports, \(folder.lastPathComponent). Deleting Henge deletes it too, so move it somewhere else first.")
+                    Text("Saved in Files, under henge-ngx, Exports, \(folder.lastPathComponent). Deleting henge-ngx deletes it too, so move it somewhere else first.")
                         .font(.system(size: 13)).foregroundStyle(Desk.dim)
-                    Button("Move Out of Henge…") { movingExport = true }
+                    Button("Move Out of henge-ngx…") { movingExport = true }
                         .font(.system(size: 15, weight: .semibold)).foregroundStyle(Desk.accentLight)
                 }
                 .padding(17)

@@ -61,7 +61,7 @@ struct SettingsView: View {
         case .filesystemOnly: what = "The Mac boots with filesystem protections off (0x2); SIP's other protections stay on."
         case .off: what = "The Mac boots with SIP off (0x7f), the configuration a Mac disabled from Recovery has."
         }
-        return what + " SIP protects system files and Apple's own services; with it off, things running as root can change them. The configuration is held in the Mac's memory for that boot only — nothing on disk changes, and On restores the installer's policy at the next boot. Applies the next time a Mac starts; Henge Helper in the Mac's menu bar shows the state."
+        return what + " SIP protects system files and Apple's own services; with it off, things running as root can change them. The configuration is held in the Mac's memory for that boot only — nothing on disk changes, and On restores the installer's policy at the next boot. Applies the next time a Mac starts; henge-ngx Helper in the Mac's menu bar shows the state."
     }
 
     var body: some View {
@@ -72,12 +72,12 @@ struct SettingsView: View {
                     Picker("Method", selection: $jit.method) {
                         ForEach(JITMethod.allCases) { Text($0.title).tag($0) }
                     }
-                    Text(jit.method == .automatic ? jit.automaticDescription : "Henge uses \(jit.method.title).")
+                    Text(jit.method == .automatic ? jit.automaticDescription : "henge-ngx uses \(jit.method.title).")
                         .font(.footnote).foregroundStyle(.secondary)
                     Button("Set up JIT") { jit.showSetup = true }
-                    Toggle("Turn on JIT when Henge opens", isOn: $jitAtLaunch)
+                    Toggle("Turn on JIT when henge-ngx opens", isOn: $jitAtLaunch)
                     if jitAtLaunch {
-                        Text("Henge connects LocalDevVPN first when it is off, and comes back.")
+                        Text("henge-ngx connects LocalDevVPN first when it is off, and comes back.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     LabeledContent("Code region", value: "\(JITBootstrap.jitBytes >> 20) MB, claimed once per launch")
@@ -85,11 +85,11 @@ struct SettingsView: View {
                 .listRowBackground(Desk.card)
                 Section("Memory") {
                     LabeledContent("Extra memory", value: Entitlements.increasedMemory ? "On" : "Off")
-                    LabeledContent("Henge's limit", value: ByteText.string(UInt64(Entitlements.memoryLimitAtLaunch)))
-                    LabeledContent("Free for Henge", value: ByteText.string(UInt64(henge_available_memory())))
+                    LabeledContent("henge-ngx's limit", value: ByteText.string(UInt64(Entitlements.memoryLimitAtLaunch)))
+                    LabeledContent("Free for henge-ngx", value: ByteText.string(UInt64(henge_available_memory())))
                     Text(Entitlements.increasedMemory
                          ? "A Mac's memory is kept out of this limit once JIT is on. If iOS refuses that, it uses free storage instead."
-                         : "This install isn't signed with the increased memory limit entitlement. Reinstall Henge with a certificate that has it. Export your Mac first if the reinstall replaces the app's data.")
+                         : "This install isn't signed with the increased memory limit entitlement. Reinstall henge-ngx with a certificate that has it. Export your Mac first if the reinstall replaces the app's data.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)
@@ -133,7 +133,7 @@ struct SettingsView: View {
                             .pickerStyle(.menu)
                             Toggle("Swap buttons", isOn: $swapButtons)
                         }
-                        Text("Henge is able to emulate a Magic Trackpad, allowing you to perform native macOS gestures using your device's touchscreen.\n\n\(inputDescription)")
+                        Text("henge-ngx is able to emulate a Magic Trackpad, allowing you to perform native macOS gestures using your device's touchscreen.\n\n\(inputDescription)")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     .listRowBackground(Desk.card)
@@ -154,7 +154,7 @@ struct SettingsView: View {
                         Text("1 GB").tag(1024)
                         Text("1.5 GB").tag(1536)
                     }
-                    Text("A bigger code cache empties less often, but takes more memory (about 1.75 times its size) and leaves less for the Mac. 512 MB is the default: emptying it takes a few milliseconds. To apply a change, close Henge in the app switcher and open it again. If JIT stops turning on with a bigger one, go back to 512 MB.")
+                    Text("A bigger code cache empties less often, but takes more memory (about 1.75 times its size) and leaves less for the Mac. 512 MB is the default: emptying it takes a few milliseconds. To apply a change, close henge-ngx in the app switcher and open it again. If JIT stops turning on with a bigger one, go back to 512 MB.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Text("macOS draws a frame for every refresh: 30 Hz leaves the most of the emulated CPU to apps, at the cost of choppier animation; 60 Hz is smoother. Faster disk writes order them without waiting for a full sync; a sudden power loss could lose the last ones. Quicker wake keeps an idle CPU watching for work for 50 µs, at some battery cost. Grouped memory accesses check a page once for several accesses next to each other, at the cost of a little more code. Superblocks let translated code run past conditional branches. Changes apply the next time a Mac starts.")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -172,8 +172,8 @@ struct SettingsView: View {
                 Section("Instant Resume") {
                     Toggle("Resume where you left off", isOn: $instantResume)
                     Text(instantResume
-                         ? "When you switch apps, Henge pauses the Mac and saves it to storage. A quick return cancels an unfinished save and resumes from memory. For important work, use Pause and wait for it to finish."
-                         : "Switching apps pauses the Mac in memory and stops its sound. If the system closes Henge, unsaved work can be lost. Use Pause before leaving for longer.")
+                         ? "When you switch apps, henge-ngx pauses the Mac and saves it to storage. A quick return cancels an unfinished save and resumes from memory. For important work, use Pause and wait for it to finish."
+                         : "Switching apps pauses the Mac in memory and stops its sound. If the system closes henge-ngx, unsaved work can be lost. Use Pause before leaving for longer.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)
@@ -183,7 +183,7 @@ struct SettingsView: View {
                         Text("On Battery").tag(GuestSleep.DisplayLock.battery)
                         Text("Always").tag(GuestSleep.DisplayLock.always)
                     }
-                    Text("When macOS turns off its display, let this \(Device.name) dim and lock on its usual schedule. Henge checks for active work first and saves the Mac if the device locks. Tap or press a key to wake the display.")
+                    Text("When macOS turns off its display, let this \(Device.name) dim and lock on its usual schedule. henge-ngx checks for active work first and saves the Mac if the device locks. Tap or press a key to wake the display.")
                         .font(.footnote).foregroundStyle(.secondary)
                     Toggle("Let the Mac sleep on battery", isOn: $guestSleep)
                     if guestSleep {
@@ -196,9 +196,9 @@ struct SettingsView: View {
                         Text("Never").tag(0)
                         ForEach([15, 30, 60], id: \.self) { Text("\($0) minutes").tag($0) }
                     }
-                    Text("After this long without input, Henge Helper checks whether an app needs the Mac awake. If it’s free, the Mac can sleep and this device can lock. Tap or press a key to wake it. If it’s still awake a minute later, Henge checks again before pausing and saving it. macOS can also sleep on its own.")
+                    Text("After this long without input, henge-ngx Helper checks whether an app needs the Mac awake. If it’s free, the Mac can sleep and this device can lock. Tap or press a key to wake it. If it’s still awake a minute later, henge-ngx checks again before pausing and saving it. macOS can also sleep on its own.")
                         .font(.footnote).foregroundStyle(.secondary)
-                    Text("When macOS sleeps, Henge saves a recovery copy even with Instant Resume off. Once saving finishes, you can resume if iPadOS closes Henge. Waking the Mac removes the copy.")
+                    Text("When macOS sleeps, henge-ngx saves a recovery copy even with Instant Resume off. Once saving finishes, you can resume if iPadOS closes henge-ngx. Waking the Mac removes the copy.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)
@@ -207,7 +207,7 @@ struct SettingsView: View {
                         ForEach(DeskAppearance.allCases) { Text($0.title).tag($0) }
                     }
                     .pickerStyle(.segmented)
-                    Text("System follows the \(Device.name)'s Light or Dark setting. Henge stays dark while a Mac is running.")
+                    Text("System follows the \(Device.name)'s Light or Dark setting. henge-ngx stays dark while a Mac is running.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)

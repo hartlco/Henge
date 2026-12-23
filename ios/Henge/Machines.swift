@@ -113,13 +113,13 @@ final class Machines: ObservableObject {
             do {
                 guard installed || MachineFiles.absent(restore),
                       (Self.required + [MachineFiles.raw]).allSatisfy({ fm.fileExists(atPath: item.appendingPathComponent($0).path) }) else {
-                    throw message("Henge kept an unlisted Mac with incomplete files.")
+                    throw message("henge-ngx kept an unlisted Mac with incomplete files.")
                 }
                 let data = try Data(contentsOf: item.appendingPathComponent("machine.json"))
                 var mac = try Self.machine(from: data, id: id, fallback: "Mac", recovering: true)
                 let bytes = try Self.diskSize(mac.disk)
                 guard mac.diskBytes == 0 || mac.diskBytes == bytes else {
-                    throw message("Henge kept an unlisted Mac whose disk size differs from machine.json.")
+                    throw message("henge-ngx kept an unlisted Mac whose disk size differs from machine.json.")
                 }
                 mac.diskBytes = bytes
                 let os = (try? String(contentsOf: marker, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -128,7 +128,7 @@ final class Machines: ObservableObject {
                 HengeLog.log("machines", "recovered an unlisted Mac \(id)")
             } catch {
                 HengeLog.log("machines", "kept unlisted machine \(id) after a read error: \(error.localizedDescription)")
-                lastError = "Henge couldn’t read one of your Macs. Its files are still on this device."
+                lastError = "henge-ngx couldn’t read one of your Macs. Its files are still on this device."
             }
         }
         if !recovered.isEmpty { save(all + recovered) }
@@ -136,7 +136,7 @@ final class Machines: ObservableObject {
 
     private static func diskSize(_ file: URL) throws -> Int64 {
         guard let size = try FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64, size > 0 else {
-            throw MachineFiles.Problem("Henge couldn’t read the Mac’s disk.")
+            throw MachineFiles.Problem("henge-ngx couldn’t read the Mac’s disk.")
         }
         return size
     }
@@ -215,7 +215,7 @@ final class Machines: ObservableObject {
             // An interruption between publishing a catalog entry and clearing a
             // Finder drop must never import it again on every launch.
             if move && all.contains(where: { $0.ecid == mac.ecid }) {
-                throw message("A Mac with the same identifier is already in Henge. The original folder is still in Files.")
+                throw message("A Mac with the same identifier is already in henge-ngx. The original folder is still in Files.")
             }
             importing = mac.name
             let stage = try MachineFiles.staging(in: Self.root, for: .importing)
@@ -313,7 +313,7 @@ final class Machines: ObservableObject {
                 Task { @MainActor in Machines.shared.exported = fraction }
             }, nil) == 0
         }.value
-        guard ok else { throw message("Henge couldn’t copy the disk. Check free space and keep the Mac shut down while exporting.") }
+        guard ok else { throw message("henge-ngx couldn’t copy the disk. Check free space and keep the Mac shut down while exporting.") }
         let final = try MachineFiles.publishExport(stage, name: mac.name, in: exports)
         HengeLog.log("machines", "exported \(mac.name) to \(final.path)")
         return final
@@ -363,7 +363,7 @@ final class Machines: ObservableObject {
         try? url.setResourceValues(values)
     }
 
-    private static let unreadableMessage = "Henge couldn’t read the list of Macs. Unlock the device and reopen Henge. Your files have been kept."
+    private static let unreadableMessage = "henge-ngx couldn’t read the list of Macs. Unlock the device and reopen henge-ngx. Your files have been kept."
     private(set) var listUnreadable = false
 
     private func load() {

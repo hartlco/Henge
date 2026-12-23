@@ -1,14 +1,13 @@
 # Which Mac library calls would be worth moving to iPadOS?
 
-See [JPEG, channel permutations and reading text](image-paths.md) for
+See [JPEG and channel permutations](image-paths.md) for
 the implementation and guest benchmarks that followed this survey.
 
-For [issue 55](https://github.com/hartlco/Henge/issues/55), **start with
-an explicit, reusable operation**. For documents, try recognizing text on
-a page through Henge Helper. For photos, measure a cache of the existing
-[shared previews](shared-image-previews.md). Both choices let the caller
-request a host result. A guest app doing color-critical work still gets
-its own decoder and color management.
+For [issue 55](https://github.com/hartlco/henge-ngx/issues/55), an
+explicit operation lets the caller request a host result, while a guest
+app doing color-critical work keeps its own decoder and color management.
+Shared image previews and text recognition were built that way and later
+removed from the Helper.
 
 For transparent acceleration in unmodified apps, the strongest new lead
 is **the guest's JPEG decoder**. Profile its hot loops in the JIT. For
@@ -19,7 +18,7 @@ release settings.
 ## Where the time went
 
 The same arm64 client ran natively on an M4 Mac with macOS 27.2 and in
-a disposable Henge guest with macOS 15.6.1 (24G90), four virtual CPUs
+a disposable henge-ngx guest with macOS 15.6.1 (24G90), four virtual CPUs
 and 4 GiB. Native zlib was on, JIT gather was off and the Mac host used
 `HV_EFFICIENCY=off`. The table gives warm medians in milliseconds. These
 are **separate executions** on different OS versions. The gaps include
@@ -74,11 +73,7 @@ A host scale would have to move or map a 48 MB source and a 4.9 MB
 destination. The everyday tasks below did not call this ARGB scaler.
 
 The earlier M5 Quick Look traces also caught
-`CGImageSourceCreateThumbnailAtIndex` in all four sampled runs. Henge
-already uses iPadOS Image I/O for [explicit preview requests](../host/preview.m).
-Before caching, measure how often a user reopens the same files. Key
-entries by source identity, revision and rendering options. Recheck
-orientation, color and invalidation on file replacement.
+`CGImageSourceCreateThumbnailAtIndex` in all four sampled runs.
 
 ### Vision and Core ML
 
@@ -174,7 +169,7 @@ and VM save/restore behavior across calls.
   profiler ran out of block records, so we discarded its samples and
   repeated with a mapping indexed by JIT location.
 * Timing runs used no active call or sampling probes. The diagnostic
-  build and system addresses are not part of Henge. The clients below
+  build and system addresses are not part of henge-ngx. The clients below
   reproduce timings and boundary checks independently of the observer.
 
 ## How to repeat the stage tests

@@ -1,7 +1,7 @@
 # Streaming compression in everyday Mac tasks
 
-[Issue 55](https://github.com/hartlco/Henge/issues/55) asks how much
-time Henge can save by using iPad libraries. A ZIP archive exercises
+[Issue 55](https://github.com/hartlco/henge-ngx/issues/55) asks how much
+time henge-ngx can save by using iPad libraries. A ZIP archive exercises
 streaming zlib. The [one-shot native helper](native-library-calls.md)
 didn't get called in the earlier ZIP test. A stream can span many calls
 with guest pointers, callbacks and a sliding window in between.
@@ -19,7 +19,7 @@ translated user code. They cannot be interpreted as wall-clock savings.
 Profiling was disabled for the timed runs.
 
 The experiment kept the entire zlib stream in macOS. An ordinary load
-into a guest register that Henge also uses as scratch space normally
+into a guest register that henge-ngx also uses as scratch space normally
 writes the result into the virtual CPU. The following comparison loads
 it right back. We tested keeping the result in that register as well.
 This saves one reload without specializing the code for any library,
@@ -94,7 +94,7 @@ attribute their time to specific compression functions.
 
 Build 238 enables `HV_LOAD_FORWARD=1` on iPad. To compare, shut down
 the Mac, add `HV_LOAD_FORWARD=0` on a separate line in **Files → On My
-iPad → Henge → henge-env.txt**, then start the Mac again. Remove the
+iPad → henge-ngx → henge-env.txt**, then start the Mac again. Remove the
 line and restart to restore the default. The Mac CLI remains opt-in.
 
 * The [translator](../core/translate.c) looks for an ungrouped

@@ -1,6 +1,6 @@
 # Boot args, and AMFI off (lab)
 
-Issue #32 asked two things: whether Henge can put
+Issue #32 asked two things: whether henge-ngx can put
 `amfi_get_out_of_my_way=1` in the guest's boot args, and whether that makes
 the first launch of big apps measurably faster. The first is yes —
 `HV_BOOTARGS=...` appends the string to the command line XNU copies out of
@@ -8,7 +8,7 @@ iBoot's `boot_args`, and the guest's own log shows it. The second is no, at
 least on Sequoia 24G90: the flag does not stop AMFI's page-in code-signing
 check. With SIP on, a binary whose signature has been corrupted and one with
 no signature at all are still killed with the flag set; with SIP off,
-Henge's lab and debloat configuration, invalid code already runs. The flag's
+henge-ngx's lab and debloat configuration, invalid code already runs. The flag's
 only observed effect is on Sandbox's app bundle and container protections.
 The lab A/B puts the remaining difference at the edge of this host's noise:
 a possible ~5% shorter cold boot, and first-launch times that vary more
@@ -90,7 +90,7 @@ kernel does not expose a boot argument that skips the page-in validation.
 
 ## SIP off already runs unsigned code
 
-The last table row is the important one for Henge: the SIP-off configuration
+The last table row is the important one for henge-ngx: the SIP-off configuration
 that the debloat work already uses makes AMFI permissive at runtime. The
 corrupted and unsigned binaries run without any boot argument. So in the
 configuration where the flag could be used, there is no page-in enforcement
@@ -108,7 +108,7 @@ left for it to remove.
   the shutdown, and a search of the whole aux finds no copy of the string.
   Whatever the guest keeps the variable in, it is not the aux store iBoot
   reads. With SIP on the same command is refused ("not permitted"). A persistent boot-args setting would need
-  Henge to emulate that device or to edit the aux store itself; the RAM write
+  henge-ngx to emulate that device or to edit the aux store itself; the RAM write
   above is the route that works.
 - **`spctl`.** On 24G90, `spctl --global-disable` and `spctl
   --master-disable` both return 1: "Globally disabling the assessment system
@@ -168,7 +168,7 @@ of seconds.
 
 ## What it means
 
-Henge can inject boot args without disturbing the boot, and that is a useful
+henge-ngx can inject boot args without disturbing the boot, and that is a useful
 lab capability. `amfi_get_out_of_my_way=1` is not an "AMFI off" switch on
 Sequoia's 24G90: the page-in code-signing check stays, with SIP on and
 without. In the SIP-off configuration the debloat work already runs, invalid

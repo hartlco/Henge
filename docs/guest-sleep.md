@@ -36,7 +36,7 @@ and the CPU number; a non-boot CPU takes the `CPU_OFF` branch, and CPU 0 takes
    the flag, but it also makes `ml_arm_sleep` skip the PSCI call: with that arg the
    kernel calls `arm_init_cpu` and "just jumps straight to the CPU resume point"
    (the comment in `cpu.c`). That is why an early attempt saw `IOCPUSleepKernel
-   enter/exit` 9 ms apart and no `SYSTEM_SUSPEND`. Henge instead clears the property
+   enter/exit` 9 ms apart and no `SYSTEM_SUSPEND`. henge-ngx instead clears the property
    in the device tree before the kernel reads it (`host/dt_fixup.c`,
    `sleep_disabled()`), so the real PSCI path runs without the boot-arg.
 2. **The PCI host bridge's `com.apple.pci.hostBridge.preventSleep` CPU assertion.**
@@ -46,7 +46,7 @@ and the CPU number; a non-boot CPU takes the `CPU_OFF` branch, and CPU 0 takes
    (no network or USB activity) normally clears the window before the user asks to
    sleep. The assertion does not stop a suspend that has already passed the check.
 
-## Henge's suspend and wake
+## henge-ngx's suspend and wake
 
 - `core/exception.c` answers `PSCI_FEATURES` for `0x8400000e`, `0xc400000e` (and
   `0x8400000d`) with success, and handles `SYSTEM_SUSPEND`: it stores `x1` in
@@ -122,7 +122,7 @@ adds a `SLEP` section with the kernel's wake entry. Restoring it uses the same
 CPU reset and clock adjustment as a live wake. Continuing at the instruction
 after `SYSTEM_SUSPEND` would leave the kernel spinning.
 
-Before resuming, Henge reads the CPU count and actual memory size from the
+Before resuming, henge-ngx reads the CPU count and actual memory size from the
 save and checks that the Mac, disk and hardware still match. If a check or
 startup fails, the save stays available for Retry. On either kind of wake,
 the engine creates all CPU threads before removing the save and allowing
@@ -182,7 +182,7 @@ Per kernel:
   finds zero (the kernel logs `WARNING: last wake monotonic-sys time … is
   greater then current monotonic-sys time …, defaulting sleep time to zero`).
   The PL031 isn't read at a wake. 14.6.1 and later read the counter itself and
-  get it right. Henge now handles it in `hv_vm_continue`: for a kernel that
+  get it right. henge-ngx now handles it in `hv_vm_continue`: for a kernel that
   never set up the AVP RTC (13.x) the counter resumes where it stopped and
   steps forward by the time asleep at the kernel's first `CPU_ON`, after its
   timebase restart (`wake: the guest's counter steps N s forward at its first
@@ -190,7 +190,7 @@ Per kernel:
   the calendar with it. In the lab the clock was then 0 s off the host's after
   31, 110 and 31 s sleeps (before: −31, −114, −144 s), and every wake still
   stayed awake. On 13.6 `IOCPUSleepKernel` enter → exit now spans the sleep.
-  13.6 also reports AC power at 0 % (it doesn't read Henge's battery).
+  13.6 also reports AC power at 0 % (it doesn't read henge-ngx's battery).
 - **14.6.1 (23G93)** is where the xHCI reset storm showed (see above): before the
   fix the keyboard took its first report 10.4 s after one wake and the driver
   reset the controller five or six extra times per boot. On that engine one
@@ -211,9 +211,9 @@ Per kernel:
 Installers: every restore OS queries `PSCI_FEATURES` for `0x84000002` and
 `0xc400000e` (supported), starts three secondaries with `CPU_ON` and ends with
 `SYSTEM_RESET` (13.6's was stopped by the host right after "Restore Finished");
-none calls `SYSTEM_SUSPEND`. Henge's device-tree fixup is off for installs, so
+none calls `SYSTEM_SUSPEND`. henge-ngx's device-tree fixup is off for installs, so
 `sleep-disabled` stays set in the restore OS. App auto-sleep (issue #48) can't
-act during an install: it needs a Henge Helper answer, and an install never
+act during an install: it needs a henge-ngx Helper answer, and an install never
 snapshots. The first 13.6 install (old xHCI model) failed 31 minutes in when the
 usbmux stream from the host to the restore OS lost a packet (`detected duplicate
 packet`); the second try installed.
@@ -226,46 +226,46 @@ worked; the account existed and Setup Assistant went on at the Terms.
 ## Automatic sleep (issue #48)
 
 Settings → Sleep defaults to five minutes on battery and Never when plugged
-in. These deadlines belong to Henge. macOS can still put itself to sleep
+in. These deadlines belong to henge-ngx. macOS can still put itself to sleep
 earlier. Turning off the battery switch leaves its timer alone.
 
 The session checks a monotonic clock once a second. Guest input (including
 hardware keys, pointer motion, scrolling and touch), using the session
 controls, returning to the foreground, a wake or a power-source change starts
 a new interval. Turning off just the guest display does not count as sleep.
-Henge leaves the iPad awake until the guest sleeps or the helper clears the
+henge-ngx leaves the iPad awake until the guest sleeps or the helper clears the
 idle check. iPadOS decides exactly when to lock.
 
-At the deadline the app sends Henge Helper a one-use ticket on its existing
+At the deadline the app sends henge-ngx Helper a one-use ticket on its existing
 status connection. The helper checks macOS power assertions with IOKit.
 A display or system sleep blocker keeps the session awake and shows “The Mac
-is busy” with a reason. Henge checks again after 15 seconds. An absent or old
+is busy” with a reason. henge-ngx checks again after 15 seconds. An absent or old
 helper, a failed lookup or an expired reply cannot authorize sleep or a
 foreground save. The helper sends only the type of blocker.
 
-A clear reply allows the helper to request sleep as the logged-in user. Henge
+A clear reply allows the helper to request sleep as the logged-in user. henge-ngx
 releases the iPad idle timer. If the Mac is still awake 60 seconds later,
-Henge checks assertions again. Only a fresh clear reply allows Pause to save
+henge-ngx checks assertions again. Only a fresh clear reply allows Pause to save
 and close the Mac. Start it again with Resume. This fallback works even with
-“Resume where you left off” off. If the iPad locks first, Henge uses the
+“Resume where you left off” off. If the iPad locks first, henge-ngx uses the
 background save path. A busy Mac sent to the background can continue under
 BackgroundWork until that task ends. Full macOS sleep starts a recovery
-save even with Instant Resume off. Henge holds Auto-Lock while it writes
+save even with Instant Resume off. henge-ngx holds Auto-Lock while it writes
 and requests background time if the app becomes inactive. iPadOS can still
 end the process before the write finishes. Wait for the saving message to
 clear and check for a warning before relying on recovery.
 
 ### Test on an iPad
 
-1. Save important work first. Start a Mac and check Details → Henge Helper.
+1. Save important work first. Start a Mac and check Details → henge-ngx Helper.
    The menu bar helper should say On. Give an older helper a minute to update.
    If necessary, open Terminal in the Mac and use the setup button in Details.
    Allow local network access. Close Details to start the idle timer.
    Leave a recognizable window open and record `sysctl -n kern.boottime`
    in the Mac.
-2. On battery with the default timeout, leave Henge in front. Move the
+2. On battery with the default timeout, leave henge-ngx in front. Move the
    pointer, tap or type near minute four. Check that five more idle minutes
-   pass before Henge requests sleep. For a faster repeat use one minute.
+   pass before henge-ngx requests sleep. For a faster repeat use one minute.
    If macOS sleeps first, temporarily set its Lock Screen display timeout on
    battery to a longer interval. Unlock the iPad, then tap or press a key once.
    Allow up to ten seconds for the Mac to turn its display back on.
@@ -275,9 +275,9 @@ clear and check for a warning before relying on recovery.
    neither a final nor a partial save should remain.
 3. For the busy case, set one minute and run `caffeinate -di -t 120` in
    the Mac. At one minute the busy message should appear, with no pause.
-   After two minutes the assertion expires and Henge should retry. Repeat
+   After two minutes the assertion expires and henge-ngx should retry. Repeat
    with a video or export. Use `pmset -g assertions` to check the app
-   actually holds a sleep assertion. Send Henge to the background during
+   actually holds a sleep assertion. Send henge-ngx to the background during
    a busy interval and return. Look for at most one pause and one save.
 4. To reproduce a Mac that stays awake, run
    `defaults write com.henge.helper SkipSleepRequest -bool true` in the Mac.
@@ -288,11 +288,11 @@ clear and check for a warning before relying on recovery.
    with `defaults delete com.henge.helper SkipSleepRequest` and restore the
    original display settings.
 5. Plug in with When Plugged In set to Never. Wait beyond the battery timeout.
-   Henge should make no sleep request. Check that unplugging starts a fresh
+   henge-ngx should make no sleep request. Check that unplugging starts a fresh
    interval. With the Mac already asleep, lock and unlock the iPad. Check
    that the app did not start a second save.
 6. On a disposable Mac, leave an unsaved edit open and put macOS to sleep
-   with Instant Resume off. Wait for `recovery: saved`, close Henge from
+   with Instant Resume off. Wait for `recovery: saved`, close henge-ngx from
    the app switcher, reopen it and choose Resume. Verify the edit, boot
    time, keyboard, disk writes, network and display. Repeat with Instant
    Resume on. An interrupted save must never be shown as complete.
@@ -301,7 +301,7 @@ clear and check for a warning before relying on recovery.
 
 Use the same physical iPad, Mac, brightness, radios, screen settings and
 similar starting charge and temperature. Start each 30-minute interval at
-the last input after login has settled. Use five minutes for the Henge timer.
+the last input after login has settled. Use five minutes for the henge-ngx timer.
 Keep the iPad Auto-Lock interval the same for all three runs. Record the
 charge before and after each run and the actual sleep, lock or save time.
 A run in which the guest sleeps on its own before the intended condition
@@ -362,10 +362,10 @@ The five-kernel matrix of issue #47 is in `build/ipad-efficiency/kernels47`
   less the guest date in its name is the guest clock's error.
 
 `pmset schedule wake` is accepted on every kernel, but no kernel arms an alarm
-Henge can see. 13.6 (`ApplePL031RTC`) writes LR and IMSC but never MR. 14.6.1
+henge-ngx can see. 13.6 (`ApplePL031RTC`) writes LR and IMSC but never MR. 14.6.1
 and later use `AppleVirtualPlatformRTC`: they leave the PL031 alone, and the AVP
 RTC alarm stays disabled (`0xffffffffffffff`). Their PM hands the wake time to
-the host's AVP RTC plugin, which Henge doesn't implement, so a scheduled wake
+the host's AVP RTC plugin, which henge-ngx doesn't implement, so a scheduled wake
 never fires. That is issue #46. The matrix's scheduled-wake cycle ends with its
 key after 100 s.
 

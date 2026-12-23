@@ -1654,32 +1654,6 @@ int hv_virtio_fs_add_folder(const char *name, const char *path) {
     return 0;
 }
 
-int hv_virtio_fs_dup_folder(const char *name) {
-    pthread_mutex_lock(&extra_mu);
-    int i = extra_by_name(name);
-    int fd = i < 0 ? -ENOENT : fcntl(extras[i].fd, F_DUPFD_CLOEXEC, 0);
-    if (i >= 0 && fd < 0) fd = -errno;
-    pthread_mutex_unlock(&extra_mu);
-    return fd;
-}
-
-char *hv_virtio_fs_folder_names(void) {
-    /* No disk access or WebDAV output under the lock. A lookup can still fail if a card has since left. */
-    pthread_mutex_lock(&extra_mu);
-    char *names = malloc((size_t)nextras * sizeof extras[0].name + 1);
-    if (names) {
-        char *p = names;
-        for (int i = 0; i < nextras; i++) {
-            size_t len = strlen(extras[i].name) + 1;
-            memcpy(p, extras[i].name, len);
-            p += len;
-        }
-        *p = 0;
-    }
-    pthread_mutex_unlock(&extra_mu);
-    return names;
-}
-
 void hv_virtio_fs_remove_folder(const char *name) {
     pthread_mutex_lock(&extra_mu);
     int i = name ? extra_by_name(name) : -1;

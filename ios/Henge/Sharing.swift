@@ -251,19 +251,19 @@ enum Sharing {
         guard helperRunning else {
             let keys = text.replacingOccurrences(of: "\r\n", with: "\n")
             guard Keys.canType(keys) else {
-                return "This text needs Henge Helper. Set it up in Details to paste all characters."
+                return "This text needs henge-ngx Helper. Set it up in Details to paste all characters."
             }
             await Keys.typeSlowly(keys, into: target)
             return nil
         }
         guard let running = helperVersion, running == bundledHelperVersion else {
-            return "Wait for Henge Helper to update, then paste again. If you have the original clipboard helper, install Henge Helper in Details."
+            return "Wait for henge-ngx Helper to update, then paste again. If you have the original clipboard helper, install henge-ngx Helper in Details."
         }
         guard text.utf8.count <= ClipItems.maxBytes, !text.utf8.contains(0) else {
             return "Choose up to 15 MB of text without null characters."
         }
         let ticket = henge_share_begin_paste(text)
-        guard ticket != 0 else { return "Henge couldn’t send this text to the Mac." }
+        guard ticket != 0 else { return "henge-ngx couldn’t send this text to the Mac." }
         pastedChange = UIPasteboard.general.changeCount
         defer { henge_share_end_paste(ticket) }
         let deadline = ContinuousClock.now + .seconds(4)
@@ -276,7 +276,7 @@ enum Sharing {
             if status < 0 { break }
             do { try await Task.sleep(for: .milliseconds(20)) } catch { return nil }
         }
-        return target.current ? "The Mac didn’t confirm the clipboard. Check Sync Clipboard with iPad in the Henge Helper menu, then try again." : nil
+        return target.current ? "The Mac didn’t confirm the clipboard. Check Sync Clipboard with iPad in the henge-ngx Helper menu, then try again." : nil
     }
 }
 
@@ -424,7 +424,7 @@ enum SharedFolders {
     static func add(_ url: URL) -> String? {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard let bookmark = try? url.bookmarkData() else { return "Henge can't keep this folder. Try another one." }
+        guard let bookmark = try? url.bookmarkData() else { return "henge-ngx can't keep this folder. Try another one." }
         let taken = Set(entries.map(\.name))
         var base = url.lastPathComponent.replacingOccurrences(of: "/", with: "-")
         if base.isEmpty || base == "." || base == ".." { base = "Folder" }

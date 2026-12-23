@@ -37,7 +37,7 @@ final class RangedDownload: NSObject, URLSessionDataDelegate {
         try Task.checkCancellation()
         if !FileManager.default.fileExists(atPath: part.path) {
             guard FileManager.default.createFile(atPath: part.path, contents: nil) else {
-                throw NSError(domain: "Henge", code: 4, userInfo: [NSLocalizedDescriptionKey: "Henge couldn't create the download file."])
+                throw NSError(domain: "Henge", code: 4, userInfo: [NSLocalizedDescriptionKey: "henge-ngx couldn't create the download file."])
             }
         }
         have = Self.size(of: part)

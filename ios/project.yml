@@ -107,8 +107,6 @@ targets:
           - "-framework"
           - "ImageIO"
           - "-framework"
-          - "Vision"
-          - "-framework"
           - "CoreVideo"
           - "-framework"
           - "VideoToolbox"

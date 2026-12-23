@@ -1,6 +1,6 @@
 # Boot-time SIP and the authenticated root (lab)
 
-Issue #31 asked whether Henge can set the Mac's System Integrity Protection
+Issue #31 asked whether henge-ngx can set the Mac's System Integrity Protection
 configuration **before the kernel mounts the system volume**, so that a
 one-time `csrutil authenticated-root disable` could unseal the system volume
 and let unused daemons and assets be removed. It also asked whether the
@@ -19,7 +19,7 @@ The answers, from the lab on 24G90:
 - **The boot tree is the boot-time route.** XNU's `csr_bootstrap` reads
   `/chosen/asmb "lp-sip0"` for the configuration, and synthesizes
   `CSR_ALLOW_UNAUTHENTICATED_ROOT` (0x800) from **`lp-sip1`**, a u32 bool.
-  The virtual Mac's `asmb` has no `lp-sip1`; Henge takes over the 4-byte
+  The virtual Mac's `asmb` has no `lp-sip1`; henge-ngx takes over the 4-byte
   `AAPL,phandle` for it. A new handoff hook on CPU 0's thread patches the
   tree the moment the kernel's vectors appear, which wins the race the old
   1 ms scan lost: `csr_get_active_config` read **0x800** at boot with no live
@@ -160,7 +160,7 @@ the lab stops at the mechanism: boot-time SIP is proven and documented; the
 `/System` slimming is not worth the recoveryOS/unbootable-disk cost for the
 result.
 
-The debloat itself is already done by Henge Helper at runtime
+The debloat itself is already done by henge-ngx Helper at runtime
 (docs/sip-off.md); this lab was only about making the removals survive with
 SIP on.
 

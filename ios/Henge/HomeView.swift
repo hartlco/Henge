@@ -55,7 +55,7 @@ struct HomeView: View {
                 .deskColumn()
             }
             .background(Desk.page)
-            .navigationTitle("Henge")
+            .navigationTitle("henge-ngx")
             .navigationDestination(for: VirtualMac.self) { MacSettingsView(mac: $0) }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
@@ -96,7 +96,7 @@ struct HomeView: View {
         }
         if let name = machines.exporting {
             NoticeRow(symbol: "square.and.arrow.up.fill",
-                      text: "Exporting \(name)… \(Int(machines.exported * 100))%. Keep Henge open.")
+                      text: "Exporting \(name)… \(Int(machines.exported * 100))%. Keep henge-ngx open.")
         }
         if let error = machines.lastError {
             NoticeRow(symbol: "exclamationmark.triangle.fill", text: error, tint: Desk.bad)

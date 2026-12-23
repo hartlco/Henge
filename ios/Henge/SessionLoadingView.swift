@@ -23,7 +23,7 @@ struct SessionRecoveryView: View {
         VStack(spacing: 16) {
             Text("\(name) is paused in memory")
                 .font(.headline)
-            Text("Henge couldn’t restart the Mac. Keep Henge open until you resume or save the session. Closing the app now could lose your work.")
+            Text("henge-ngx couldn’t restart the Mac. Keep henge-ngx open until you resume or save the session. Closing the app now could lose your work.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
             Button("Try Again", action: retry)

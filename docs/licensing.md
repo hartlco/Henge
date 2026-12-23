@@ -1,12 +1,12 @@
 # Licensing
 
-Henge is GPL-2.0-or-later ([LICENSE](../LICENSE)). The shipped binary is a combined
+henge-ngx is GPL-2.0-or-later ([LICENSE](../LICENSE)). The shipped binary is a combined
 GPL work because usbmuxd and code from Husk are compiled into it, so it cannot go on
 the App Store.
 
 | Code | Licence | Where |
 | --- | --- | --- |
-| Henge | GPL-2.0-or-later | `core/`, `devices/`, `host/`, `ios/`, `tools/` |
+| henge-ngx | GPL-2.0-or-later | `core/`, `devices/`, `host/`, `ios/`, `tools/` |
 | Code from Husk | GPL-2.0-or-later | `ios/Henge/JIT/`, `HengeLog.swift`, `Native/henge-ios-jit.*`, `henge-brk.S`, `HengeJITHelper/` |
 | QEMU's vmapple AES device, as a reference | GPL-2.0-or-later | `devices/aes.c` |
 | QEMU's `tcg-apple-jit.h` | LGPL-2.1-or-later | `ios/Henge/Native/` |
@@ -31,8 +31,8 @@ GPL-2.0-or-later allows.
 
 These are Apple's, and none of the licences above apply to them:
 
-- **macOS**, which Henge downloads from Apple when you install it.
-- **The boot ROM**, `AVPBooter.vmapple2.bin`. Henge fetches it on the device, from Apple's
+- **macOS**, which henge-ngx downloads from Apple when you install it.
+- **The boot ROM**, `AVPBooter.vmapple2.bin`. henge-ngx fetches it on the device, from Apple's
   macOS 14.6.1 restore image, when you install. It isn't in this repository or in the app.
 
 An exported Mac is a copy of that Mac, so its folder contains macOS and the ROM, as does

@@ -282,7 +282,7 @@ void hv_vm_set_poll(void (*poll)(void)) { extra_poll = poll; }
 
 const char *hv_vm_reason_name(int r) {
     switch (r) {
-    case HV_VM_EXIT_DISK: return "Henge couldn’t finish writing the guest disk. Check available storage before starting it again";
+    case HV_VM_EXIT_DISK: return "henge-ngx couldn’t finish writing the guest disk. Check available storage before starting it again";
     case HV_EXIT_HALT: return "halt";
     case HV_EXIT_WFI: return "wfi with nothing to wake it";
     case HV_EXIT_UNSUPPORTED: return "unsupported";
@@ -1065,8 +1065,8 @@ int hv_vm_finish_pause(void) {
        to disk and releasing the live machine would lose the only complete copy. */
     int flush = hv_vm_flush_disks();
     pause_problem = !idle ? "The Mac still has disk or shared folder requests in progress." :
-                    flush ? "Henge couldn’t finish writing the Mac’s disks. Check free space and try again." :
-                    gpu ? "Henge couldn’t save the Mac’s graphics. Try pausing again in the foreground." : NULL;
+                    flush ? "henge-ngx couldn’t finish writing the Mac’s disks. Check free space and try again." :
+                    gpu ? "henge-ngx couldn’t save the Mac’s graphics. Try pausing again in the foreground." : NULL;
     if (pause_problem) fprintf(stderr, "hengevm: pause: %s\n", pause_problem);
     /* A host save can already be waiting on pause_cv. Publish guest sleep before waking that waiter. */
     if (atomic_load(&cpus[0].halted) == HV_HALT_SLEEP) {

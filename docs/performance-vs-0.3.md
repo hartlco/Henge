@@ -1,6 +1,6 @@
-# Henge build 252 vs. upstream 0.3
+# henge-ngx build 252 vs. upstream Henge 0.3
 
-20 December 2026 · [Upstream 0.3](https://github.com/Leviidev/Henge/releases/tag/0.3) (`3956a9f`) · [Fork build 252](https://github.com/hartlco/Henge/commit/4bb49ea6f1c6aeaecbd57e68b4f21e5cbb53c198) (`4bb49ea`)
+20 December 2026 · [Upstream 0.3](https://github.com/Leviidev/Henge/releases/tag/0.3) (`3956a9f`) · [Fork build 252](https://github.com/hartlco/henge-ngx/commit/4bb49ea6f1c6aeaecbd57e68b4f21e5cbb53c198) (`4bb49ea`)
 
 **Keep the iPad defaults.** Bypassing the host disk cache cost time on the M4 Mac’s external drive. On its internal SSD, the fork kept the memory safeguards and beat 0.3 on ZIP and PDF in every pair. We have no direct M5 iPad comparison yet.
 
@@ -32,15 +32,15 @@ With only the fork’s `HV_READ_CACHE` and `HV_WRITE_CACHE` changed to 1, the fo
 
 ## What changed in the fork
 
-- **[Direct writes](https://github.com/hartlco/Henge/commit/c55c95992e70b4889b1278d8995154b8104c883f) explain most of the ZIP gap.** Fork-only checks took 728 ms with both host caches off, 616 ms with only reads cached, 283 ms with only writes cached and 266 ms with both. With cached writes, iPadOS previously terminated Henge during a large extraction with an 8 GiB guest.
-- **[Direct reads](https://github.com/hartlco/Henge/commit/a84633d6eb4e28c7c9229fff169ba562acf1099a) avoid duplicate caching.** In three SSD trials per setting, enabling the host read cache increased resident VM disk pages from 74 to 1,849 MiB (medians). These pages are reclaimable. macOS also caches files in guest RAM. The [shared-folder setting](https://github.com/hartlco/Henge/commit/9e3ee1c854b308d1eb0c304289e90d290d27e384) did not apply to the timed files in the guest’s own storage.
-- **[Free-space recovery](https://github.com/hartlco/Henge/commit/9fa36866627997e92fb16cd10c1ee091dc7c9117) looked expensive on a fresh APFS clone.** Its first discard took 12.6 s. An ordinary first write also stalled. After that write, the same discard took under 1 ms. All startup discards together took a median 58 ms on the internal test image.
+- **[Direct writes](https://github.com/hartlco/henge-ngx/commit/c55c95992e70b4889b1278d8995154b8104c883f) explain most of the ZIP gap.** Fork-only checks took 728 ms with both host caches off, 616 ms with only reads cached, 283 ms with only writes cached and 266 ms with both. With cached writes, iPadOS previously terminated henge-ngx during a large extraction with an 8 GiB guest.
+- **[Direct reads](https://github.com/hartlco/henge-ngx/commit/a84633d6eb4e28c7c9229fff169ba562acf1099a) avoid duplicate caching.** In three SSD trials per setting, enabling the host read cache increased resident VM disk pages from 74 to 1,849 MiB (medians). These pages are reclaimable. macOS also caches files in guest RAM. The [shared-folder setting](https://github.com/hartlco/henge-ngx/commit/9e3ee1c854b308d1eb0c304289e90d290d27e384) did not apply to the timed files in the guest’s own storage.
+- **[Free-space recovery](https://github.com/hartlco/henge-ngx/commit/9fa36866627997e92fb16cd10c1ee091dc7c9117) looked expensive on a fresh APFS clone.** Its first discard took 12.6 s. An ordinary first write also stalled. After that write, the same discard took under 1 ms. All startup discards together took a median 58 ms on the internal test image.
 
 Allowing [temporary write buffering](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/fcntl.h) helped ZIP on the external drive (765 → 522 ms) but gave no advantage on the SSD (274 → 275 ms). Energy results varied. The experiment stayed out of the app.
 
 ## Battery and input
 
-The Mac comparisons left the [iPad scheduling policy](../core/machine.c#L102-L135) off. They used cold boots and never exercised [five-minute idle sleep](../ios/Henge/GuestSleep.swift) or the [shorter restore boost](https://github.com/hartlco/Henge/commit/e6b863ba1911f13a6a2d68f8b4ec0827c74fd78c). Shortening the boost from 90 to 5 seconds roughly halved estimated process energy in a separate three-minute M4 test. This does not measure iPad battery life.
+The Mac comparisons left the [iPad scheduling policy](../core/machine.c#L102-L135) off. They used cold boots and never exercised [five-minute idle sleep](../ios/Henge/GuestSleep.swift) or the [shorter restore boost](https://github.com/hartlco/henge-ngx/commit/e6b863ba1911f13a6a2d68f8b4ec0827c74fd78c). Shortening the boost from 90 to 5 seconds roughly halved estimated process energy in a separate three-minute M4 test. This does not measure iPad battery life.
 
 With that policy enabled on the Mac, unattended scripts ran at background priority after idle. A Shift keypress triggered the input boost in all six pairs. The median ZIP, PDF and JPEG batch took 6.95 s unattended and 1.05 s after the keypress.
 
@@ -48,12 +48,10 @@ With that policy enabled on the Mac, unattended scripts ran at background priori
 
 The M5 iPad tests below isolate individual changes in the fork. The full 0.3 comparison above ran on a Mac.
 
-- **Mac apps benefit automatically.** Henge groups [JPEG byte reads and pixel operations](image-paths.md#m5-ipad-pro) and speeds up [color table lookups](jit-gather.md#everyday-workloads). Pixel channel rearrangement took 14–41% less time and P3 to sRGB conversion took 15–18% less. A full 12 MP JPEG draw improved by about 1%. The [12-image export](jit-gather.md#retest-with-the-build-237-defaults) took 2.7% less time and the illustrated PDF took 7.2% less. Tested pixels matched.
-- **Henge Helper can use iPadOS directly.** [Preview Shared Images](shared-image-previews.md) uses native JPEG and HEIC decoding and embedded RAW thumbnails. [Seven previews](https://github.com/hartlco/Henge/commit/1ce5a8b7e4820b7a3ce327ad98fd2612fb5b6ca1) took 459 ms on the iPad versus 1,265.5 ms in the guest. Full RAW development stays in the photo app. [Recognize Text in Image](image-paths.md#recognizing-text) uses Vision. After warm-up, accurate recognition on a 12-line English page took 127 ms versus 473 ms in the guest.
-- **Capture One and Core ML.** Henge Helper’s optional [Machine Learning on the GPU](https://github.com/hartlco/Henge/commit/4d659c57c91c542a62fbd20149e70fa9879549e0) lets compatible Core ML models use the iPad GPU through Metal. In a separate lab test, a synthetic model went from 62 ms to 13 ms with GPU access, but took 91 ms when restricted to the CPU. The switch defaults to off and requires a guest restart. Capture One Enhanced Denoise motivated the change. Its speedup remains unmeasured.
-- **Photo imports.** The read-only [Henge Photos disk](photo-import.md) supplies separate creation and modification dates for shared folders and SD cards to help with Capture One import warnings. It leaves originals and EXIF metadata untouched.
+- **Mac apps benefit automatically.** henge-ngx groups [JPEG byte reads and pixel operations](image-paths.md#m5-ipad-pro) and speeds up [color table lookups](jit-gather.md#everyday-workloads). Pixel channel rearrangement took 14–41% less time and P3 to sRGB conversion took 15–18% less. A full 12 MP JPEG draw improved by about 1%. The [12-image export](jit-gather.md#retest-with-the-build-237-defaults) took 2.7% less time and the illustrated PDF took 7.2% less. Tested pixels matched.
+- **Capture One and Core ML.** henge-ngx Helper’s optional [Machine Learning on the GPU](https://github.com/hartlco/henge-ngx/commit/4d659c57c91c542a62fbd20149e70fa9879549e0) lets compatible Core ML models use the iPad GPU through Metal. In a separate lab test, a synthetic model went from 62 ms to 13 ms with GPU access, but took 91 ms when restricted to the CPU. The switch defaults to off and requires a guest restart. Capture One Enhanced Denoise motivated the change. Its speedup remains unmeasured.
 
-For video, supported iPads can [decode H.264, HEVC, VP9 and AV1](https://github.com/hartlco/Henge/commit/6f0cc54106fb973026a7fbf76ba87807b9bd4f3f) and [encode H.264 and HEVC](native-video-encoding.md) in hardware through VideoToolbox.
+For video, supported iPads can [decode H.264, HEVC, VP9 and AV1](https://github.com/hartlco/henge-ngx/commit/6f0cc54106fb973026a7fbf76ba87807b9bd4f3f) and [encode H.264 and HEVC](native-video-encoding.md) in hardware through VideoToolbox.
 
 <details>
 <summary>Measurements and checks</summary>

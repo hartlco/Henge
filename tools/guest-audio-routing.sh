@@ -35,7 +35,7 @@ if [ "$(id -u)" != 0 ]; then
     exit 1
 fi
 if [ "$action" = restore ] && [ ! -f "$state/original.plist" ]; then
-    echo "No Henge audio setting to restore."
+    echo "No henge-ngx audio setting to restore."
     exit 0
 fi
 (umask 077 && mkdir -p "$state") || { echo "Run this command with sudo inside the virtual Mac." >&2; exit 1; }

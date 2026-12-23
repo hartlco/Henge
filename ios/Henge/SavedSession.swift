@@ -38,7 +38,7 @@ struct SavedSession {
         var cpus: Int32 = 0
         let unreadable = Start.blocked("The save could not be read or is incomplete.")
         switch henge_vm_saved_requirements(path, &ram, &cpus) {
-        case -3: return .blocked("This version of Henge gives the Mac different hardware.")
+        case -3: return .blocked("This version of henge-ngx gives the Mac different hardware.")
         case 0 where ram >= 1024: break
         default: return unreadable
         }

@@ -3,20 +3,12 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include "preview.h"
-
-/* The Helper can mount this view on demand. Only the guest can reach it. */
-#define HV_PHOTO_PATH "/.henge/photos"
-#define HV_PHOTO_DISK "Henge Photos"
-/* A malloc'd list of NUL-terminated added folder names, ending with an empty name. */
-typedef char *(*HvShareFolderNames)(void);
 
 /* What the Mac and the device share: a folder and the clipboard (see share.c). The guest reaches this
    at HV_SHARE_ADDR, port 80, which the network hands to the Unix socket. Returns 0, or -1 if the socket
    can't be made. agent and audio_tool are optional paths to the bundled guest helper and audio script. */
 #define HV_SHARE_ADDR "10.0.2.4"
-int hv_share_start(const char *folder, const char *socket_path, const char *agent, const char *audio_tool,
-                   HvPreviewFolder extra, HvShareFolderNames names);
+int hv_share_start(const char *folder, const char *socket_path, const char *agent, const char *audio_tool);
 /* Keep the folder and server, drop the last Mac's clipboard, helper and outstanding polls. */
 void hv_share_reset_session(void);
 

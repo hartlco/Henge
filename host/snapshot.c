@@ -980,7 +980,7 @@ int hv_snapshot_restore_progress(const char *path, const char *ident, HvRestoreP
     if (hr) {
         close(fd);
         return fail(err, errlen, hr == -2 ? "The saved Mac was saved with other settings." :
-                                 hr == -3 ? "This version of Henge gives the Mac different hardware." : "The saved Mac is incomplete or damaged.");
+                                 hr == -3 ? "This version of henge-ngx gives the Mac different hardware." : "The saved Mac is incomplete or damaged.");
     }
     char disk_now[256];
     if (hv_vm_disk_identity(disk_now, sizeof disk_now) != 0 || (strcmp(disk_now, h.disk) && !hv_snapshot_any_disk)) {
@@ -1032,10 +1032,10 @@ int hv_snapshot_restore_progress(const char *path, const char *ident, HvRestoreP
     if (!bad && b->pvg && display_len) hv_pvg_lite_set_display_state(b->pvg, display, (size_t)display_len);
     free(display);
     if (bad && r.err == ECANCELED) return fail(err, errlen, "Resume cancelled.");
-    if (bad && r.err == EBADMSG) return fail(err, errlen, "The saved Mac is damaged. Henge kept the file.");
+    if (bad && r.err == EBADMSG) return fail(err, errlen, "The saved Mac is damaged. henge-ngx kept the file.");
     if (bad && r.there == 1) return fail(err, errlen, "The Mac was saved with a %s device it does not have now.", r.why);
     if (bad && r.there == 2) return fail(err, errlen, "The Mac was saved without the %s device it has now.", r.why);
-    if (bad && r.why) return fail(err, errlen, "This version of Henge changed the Mac's %s device.", r.why);
+    if (bad && r.why) return fail(err, errlen, "This version of henge-ngx changed the Mac's %s device.", r.why);
     if (bad) return fail(err, errlen, "The saved Mac could not be read (%s).", strerror(r.err ? r.err : EINVAL));
     if (t.flags & boot_watch_complete) hv_vm_end_boot_watch();
     /* Old saves predate the pause-time input drain. A fresh process cannot

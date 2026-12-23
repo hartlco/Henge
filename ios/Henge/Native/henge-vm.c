@@ -118,13 +118,13 @@ static void on_exit(int reason) {
 /* Holds api_lock through creation so UI snapshots cannot see a partial board. */
 static int begin_start(char *err, size_t errlen) {
     if (atomic_load(&henge_tl_ran)) {
-        snprintf(err, errlen, "A Mac app ran in this launch. Quit Henge (swipe it away) and open it again to start a Mac.");
+        snprintf(err, errlen, "A Mac app ran in this launch. Quit henge-ngx (swipe it away) and open it again to start a Mac.");
         return -1;
     }
     pthread_rwlock_wrlock(&api_lock);
     if ((state != 0 && state != 2) || installer_session) {
         snprintf(err, errlen, "%s", installer_session
-                 ? "The installer is still attached. Quit Henge and open it again before starting a Mac."
+                 ? "The installer is still attached. Quit henge-ngx and open it again before starting a Mac."
                  : "The previous system is still running or finishing its shutdown.");
         pthread_rwlock_unlock(&api_lock);
         return -1;
@@ -148,7 +148,7 @@ static int started(const char *resume, char *err, size_t errlen) {
     paused_save[0] = 0;
     int rc = hv_vm_start(1, on_exit, resume);
     if (rc != 0) {
-        snprintf(err, errlen, "%s", rc == -2 ? "Henge could not remove the save safely. Check access to the Mac’s folder."
+        snprintf(err, errlen, "%s", rc == -2 ? "henge-ngx could not remove the save safely. Check access to the Mac’s folder."
                                              : "There are not enough resources to start the CPU threads.");
         return failed_start();
     }
@@ -341,7 +341,7 @@ static int boot_or_resume(const char *rom, const char *disk, const char *aux, ui
     if (begin_start(err, errlen)) return -1;
     HengeDualMapping *jit = henge_ios_jit_get_mapping();
     if (!jit || !jit->rw_addr) {
-        snprintf(err, errlen, "Henge has no JIT region. Turn on JIT first.");
+        snprintf(err, errlen, "henge-ngx has no JIT region. Turn on JIT first.");
         return failed_start();
     }
     HvVmConfig c = {.rom = rom, .disk = disk, .aux = aux, .ecid = ecid, .seed = seed, .ram_mb = ram_mb, .ncpus = cpus, .log = 1,
@@ -394,7 +394,7 @@ int henge_vm_install(const char *rom, const char *disk, const char *aux, uint64_
     if (begin_start(err, errlen)) return -1;
     HengeDualMapping *jit = henge_ios_jit_get_mapping();
     if (!jit || !jit->rw_addr) {
-        snprintf(err, errlen, "Henge has no JIT region. Turn on JIT first.");
+        snprintf(err, errlen, "henge-ngx has no JIT region. Turn on JIT first.");
         return failed_start();
     }
     HvVmConfig c = {.rom = rom, .disk = disk, .aux = aux, .ecid = ecid, .ram_mb = ram_mb, .ncpus = cpus, .log = 1,
@@ -696,8 +696,7 @@ int henge_vm_guest_el0(void) {
 
 void henge_vm_share(const char *folder, const char *socket_path, const char *agent, const char *audio_tool) {
     hv_share_reset_session();
-    if (hv_share_start(folder, socket_path, agent, audio_tool, hv_virtio_fs_dup_folder, hv_virtio_fs_folder_names) == 0)
-        hv_net_set_share_socket(socket_path);
+    if (hv_share_start(folder, socket_path, agent, audio_tool) == 0) hv_net_set_share_socket(socket_path);
     hv_virtio_fs_set_folder(folder); /* the Mac also gets the folder as a disk of its own (devices/virtio_fs.c) */
 }
 void henge_vm_share_helper(const char *path, const char *version) { hv_share_set_helper(path, version); }

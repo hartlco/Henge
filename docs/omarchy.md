@@ -1,13 +1,13 @@
 # Omarchy on iPad
 
-## Updating Henge
+## Updating henge-ngx
 
 Starting with build 254, **Machines** offers **macOS** and **Omarchy**.
 If you need files from a standalone Arch Linux installation, copy them to
-**Shared** before updating. Henge leaves its old disk and unfinished downloads
-in place. You can no longer boot that disk or import its installer in Henge.
+**Shared** before updating. henge-ngx leaves its old disk and unfinished downloads
+in place. You can no longer boot that disk or import its installer in henge-ngx.
 
-Save your work, shut down the running guest and update Henge in place. Your
+Save your work, shut down the running guest and update henge-ngx in place. Your
 existing Omarchy disk and settings carry over without a new download. A
 paused Mac stays saved. Only one guest runs at a time.
 
@@ -17,13 +17,13 @@ Open **Machines → Omarchy** and allow 10 GiB of free space for setup.
 Opening the tab makes no network request. Choose **Download & Install**
 (1.20 GB) or use **Import Installer ZIP…** with the
 [Omarchy 4.6.1 ARM64 ZIP](https://github.com/hartlco/henge-omarchy/releases/download/omarchy-4.6.1-1/Henge-Omarchy-ARM.zip).
-Keep Henge open until **Start Omarchy** appears. You can resume an interrupted
-download. Henge checks the size and SHA-256 of either copy. Enable JIT to boot.
+Keep henge-ngx open until **Start Omarchy** appears. You can resume an interrupted
+download. henge-ngx checks the size and SHA-256 of either copy. Enable JIT to boot.
 
 Omarchy uses its own 8 GiB sparse disk at `Application Support/Omarchy/disk.img`.
 It starts with two CPUs, 2 GB of memory and Retina enabled on iPad. Both
 guests can read and write **Shared**. Keep copies of important work outside
-Henge. The Omarchy disk is excluded from device backups.
+henge-ngx. The Omarchy disk is excluded from device backups.
 
 ## Shortcuts and switching systems
 
@@ -43,26 +43,26 @@ and the on-screen Alt and Super buttons keep their usual functions.
 
 The swap starts off. It takes effect as soon as you release both left keys.
 Omarchy remembers the choice on its own disk. Uncheck the same menu item
-to undo it. Existing installations only need an in-place Henge update.
+to undo it. Existing installations only need an in-place henge-ngx update.
 Your macOS keyboard settings stay separate.
 
-Tap with four fingers for Henge's floating controls. Choose
+Tap with four fingers for henge-ngx's floating controls. Choose
 **Power → Shut Down Omarchy** and wait for Machines before resuming a saved Mac.
-Switching away pauses Omarchy in memory. If iPadOS closes Henge, Omarchy
+Switching away pauses Omarchy in memory. If iPadOS closes henge-ngx, Omarchy
 will start from disk next time. See the [separate image builder](https://github.com/hartlco/henge-omarchy/tree/omarchy-4.6.1-1)
 for the package selection, recovery desktop and upgrade guidance.
 
 ## Choosing memory and CPUs
 
 Shut down Omarchy and open **Machines → Omarchy**. Use **Memory** to choose
-2–16 GB in 1 GB steps and **CPUs** to choose 1–4 virtual processors. Henge
+2–16 GB in 1 GB steps and **CPUs** to choose 1–4 virtual processors. henge-ngx
 remembers the settings for the next start. A reboot from inside Linux keeps
 the current configuration. Your Mac settings and any paused Mac stay separate.
 
 Start with the original 2 GB and two CPUs. Increase memory if applications
 run short, or add CPUs for work that can use several cores. Allocating more
-memory than your device can sustain can cause iOS to close Henge. Leave
-space for the guest RAM file and at least 2 GB of free storage. If Henge
+memory than your device can sustain can cause iOS to close henge-ngx. Leave
+space for the guest RAM file and at least 2 GB of free storage. If henge-ngx
 cannot reserve the requested amount, choose a smaller size or free up space.
 
 ## Using the desktop
@@ -78,9 +78,9 @@ cannot reserve the requested amount, choose a smaller size or free up space.
   The desktop uses the host time zone when available.
 - On iPad, turn on **Retina (HiDPI)** under **Machines → Omarchy** or
   use the display icon in the floating controls during a session. The
-  change takes effect immediately and Henge remembers it for Omarchy.
+  change takes effect immediately and henge-ngx remembers it for Omarchy.
   Turn Retina off to reduce memory use and power consumption.
-- **Shared** in Henge's folder in Files is mounted read/write at `~/Shared`.
+- **Shared** in henge-ngx's folder in Files is mounted read/write at `~/Shared`.
   Both systems see that folder. Extra folders added for a Mac stay separate.
   The screenshot command writes a PNG into Shared.
 - The floating controls hide when the Omarchy panel appears. Choose
@@ -97,10 +97,10 @@ cannot reserve the requested amount, choose a smaller size or free up space.
 - On iPad, hiding the controls in full screen asks iPadOS to capture the
   mouse or trackpad. This keeps movement going at the edges. In a window,
   with controls visible, or when iPadOS declines capture, Omarchy follows the
-  iPad pointer directly. Clicks on Henge controls stay in Henge.
+  iPad pointer directly. Clicks on henge-ngx controls stay in henge-ngx.
   To keep direct positioning in full screen too, tap **? → Follow iPad
   Pointer**. Choose **? → Capture in Full Screen** to restore the default.
-  Henge remembers this setting for Omarchy. The input log reports
+  henge-ngx remembers this setting for Omarchy. The input log reports
   `Omarchy pointer relative` during capture and `Omarchy pointer absolute` while
   following iPadOS.
 - **Text clipboard → Paste** places plain text from the device on the Wayland
@@ -108,7 +108,7 @@ cannot reserve the requested amount, choose a smaller size or free up space.
   takes selected clipboard text back to the device. Transfers are explicit,
   support up to 1 MiB of UTF-8, and never run text as a command.
 - The **Audio output** switch applies on the next boot. It uses one ALSA
-  playback stream. Henge does not forward the microphone.
+  playback stream. henge-ngx does not forward the microphone.
 - The guest uses outbound NAT and DHCP. The kernel and device tree live
   alongside the disk. See the [image update notes](https://github.com/hartlco/henge-omarchy#updating)
   before upgrading packages that could replace the patched compositor or shell.
@@ -120,7 +120,7 @@ Terminal. It checks Vulkan compute results, OpenGL and OpenGL ES drawing,
 captured vertices, pixels and an OpenGL ES compute shader. The two
 **Packed varying gradient verified** lines cover shader behavior used by Firefox.
 
-Hyprland and the shell render through Mesa Zink, Henge's Vulkan driver and
+Hyprland and the shell render through Mesa Zink, henge-ngx's Vulkan driver and
 MoltenVK on the iPad GPU. Apps can use the same path for OpenGL and OpenGL ES
 or use the Vulkan driver directly. Wayland clients share ordinary buffers
 with Hyprland. The compositor copies damaged regions to the Metal display,
@@ -148,7 +148,7 @@ Vulkan features may fail to start.
 ## Video
 
 Open **Henge → Convert Video to Shared…**, pick a clip, choose H.264 or HEVC
-and an optional size. The converter creates a new MP4 in Shared. Keep Henge
+and an optional size. The converter creates a new MP4 in Shared. Keep henge-ngx
 open until it finishes. In Terminal the same converter is available as
 
 ```sh
@@ -194,7 +194,7 @@ It is intended for ordinary SDR video. Keep the original file.
 
 ## Display and power
 
-The Metal desktop fills the Henge window. Standard mode on iPad uses one
+The Metal desktop fills the henge-ngx window. Standard mode on iPad uses one
 pixel per point. Retina mode fits the window to the panel's native pixels
 and tells Wayland applications to render at 2×. For example, an 11-inch
 iPad with a 2420 × 1668 panel gets a 1210 × 834 logical desktop in Retina
@@ -213,7 +213,7 @@ The overlay mounts the matching private display, panel and graphics updates
 read-only for the current boot. Customized files stay in place. No network
 access or disk rewrite is required.
 
-The Omarchy kernel supports up to four CPUs. Henge edits the
+The Omarchy kernel supports up to four CPUs. henge-ngx edits the
 in-memory device tree for each non-default boot, leaving the installed
 files untouched. The first 2 GiB retain the original layout, including the
 reserved helper, video and display pages. Additional RAM starts at

@@ -1,6 +1,6 @@
 # Sharing a page check within one color conversion row
 
-[Issue 55](https://github.com/hartlco/Henge/issues/55) started with a
+[Issue 55](https://github.com/hartlco/henge-ngx/issues/55) started with a
 question about moving Mac library calls to iPadOS. In the [row
 study](vimage-rows.md), the caller often refilled the same input buffer
 after each synchronous return. That rules out combining successive rows.
@@ -19,7 +19,7 @@ can check a 512-byte range once and use the resulting host base for
 multiple 16-bit reads. No guest library addresses or symbols are needed.
 Starting with iPad build 238, both are on by default. To compare, shut
 down the virtual Mac, put `HV_JIT_GATHER=0` on its own line in
-**Files → On My iPad → Henge → henge-env.txt**, and start the Mac.
+**Files → On My iPad → henge-ngx → henge-env.txt**, and start the Mac.
 Remove that line and restart the Mac to restore the default. The Mac
 command-line host still requires both settings to opt in.
 
@@ -125,11 +125,11 @@ the 40 ms wait between edits and do not measure display scanout.
 
 Each cell summarizes 640 edits, including the first layout in each window.
 Both conditions used the paired order and its reverse. Without keyboard
-events, Henge switched CPU scheduling classes at different times in
+events, henge-ngx switched CPU scheduling classes at different times in
 different trials. Median total process time, including pacing, was 5.19 s
 off and 6.98 s on. This remains a concern for automated workloads.
 
-To keep Henge in the interactive scheduling class, the controller pressed
+To keep henge-ngx in the interactive scheduling class, the controller pressed
 and released Control at the start of the warm-up and four more times at
 1.5 s intervals. Median total time was 4.11 s off and 4.10 s on. Each
 setting had eight edits over 25 ms. In a separate instrumented Mac guest,
@@ -213,7 +213,7 @@ HENGE_DAILY_REVERSE=1 bash bench_daily_jit.sh ./bench_daily ./bench_vimage_rows 
 ```
 
 For the iPad runs a device-side controller relayed the same requests
-and checked Henge's acknowledgement for each value. To generate a CSV
+and checked henge-ngx's acknowledgement for each value. To generate a CSV
 from the two guest logs, run the following on the host. Repeat
 `--guest` for additional pairs of logs.
 

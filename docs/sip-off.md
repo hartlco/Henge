@@ -9,7 +9,7 @@ System Integrity Protection is engaged").
 The kernel's whole SIP state is one live variable, `csr_config`: every
 `csr_check` — `csrutil`, launchd, everything — reads it on each call, with the
 configuration bits (`CSR_ALLOW_*` in `bsd/sys/csr.h`) added on top of the
-default. Henge already writes the guest's RAM directly (the identity fixup, the
+default. henge-ngx already writes the guest's RAM directly (the identity fixup, the
 `vmm-present` clear), and the lab's SIP switch uses the same power on the
 configuration itself, per boot.
 
@@ -72,7 +72,7 @@ XNU's `csr_bootstrap` (`bsd/kern/kern_csr.c`) runs at startup rank first and
 takes a configuration from `/chosen/asmb "lp-sip0"` when firmware put one
 there: a u64 whose low 32 bits are the `csr_config` bitfield. (The VMAPPLE
 kernel does contain this path; its kernelcache names `lp-sip0`/`lp-sip1`.)
-Henge's device-tree fixup can write such a property into the boot tree. This is
+henge-ngx's device-tree fixup can write such a property into the boot tree. This is
 lab-only and off by default (`HV_SIP_DT=1` on top of `HV_SIP`): the live
 variable above is what the app uses. Issue #31 found why the boot-time value
 was unreliable and made it work — see
@@ -146,7 +146,7 @@ hengevm: SIP: the kernel's csr_config 0 -> 0x6f (VA 0xfffffe0017240350, PA 0x752
   tree, and the kernel's own tree (I/O Registry) showed it in one boot; the
   live mechanism is what is used because the boot-time read proved unreliable.
   It is now behind `HV_SIP_DT=1` for the lab.
-- Henge Helper in the guest's menu bar reads `csr_get_active_config` and shows
+- henge-ngx Helper in the guest's menu bar reads `csr_get_active_config` and shows
   "System Integrity Protection: on / filesystem protections off / off /
   custom (0x…)" with a mark on the iPad glyph.
 - The automatic path (the one the Settings toggle uses) logs, with no lab
@@ -155,7 +155,7 @@ hengevm: SIP: the kernel's csr_config 0 -> 0x6f (VA 0xfffffe0017240350, PA 0x752
   again a few milliseconds later, because `csr_bootstrap` had set the variable
   back to 0 in between. (`setcsr 0xNN` remains as a manual lab command that
   prints what it sees and writes.)
-- The locator was checked against the kernelcaches of all five releases Henge
+- The locator was checked against the kernelcaches of all five releases henge-ngx
   installs (22G120, 23G93, 24G90, 25G83, 26B123): `build/test_csr` names each
   build's `csr_config` from its own `csr_check`.
 - The first version's fixed `VBAR - 0x5CACB0` was 24G90's distance only. On
@@ -166,7 +166,7 @@ hengevm: SIP: the kernel's csr_config 0 -> 0x6f (VA 0xfffffe0017240350, PA 0x752
 
 ## What it unblocks
 
-Now that the gate lets go, the debloat work can proceed. Henge Helper's menu
+Now that the gate lets go, the debloat work can proceed. henge-ngx Helper's menu
 grows a **Background Services** submenu (the same `launchctl disable + bootout`
 per job, one password prompt, remembered across restarts while SIP is off):
 
@@ -185,7 +185,7 @@ per job, one password prompt, remembered across restarts while SIP is off):
 
 `Reduce Background Work` turns them all off with one prompt; `Restore
 Background Services` enables and loads back what it turned off. The items are
-shown disabled until the Mac runs with SIP off (the Henge setting). Settings
+shown disabled until the Mac runs with SIP off (the henge-ngx setting). Settings
 that Quiet Mac could not write before, like Reduce Transparency, come next.
 
 Earlier lab logs put the background services at roughly 15–20% of the Mac's
@@ -265,7 +265,7 @@ lab desktop; `build/ipad-efficiency/bg2/fourboot.py`, `share-t/run.sh`):
   - Safari, System Settings, TextEdit, Notes and Finder opened and quit, and
     Safari loaded `https://example.com`.
   - A program that crashes ended at once (status 139) and left no report.
-  - Shutting down through loginwindow's `kAEShutDown` (Henge's Shut Down path)
+  - Shutting down through loginwindow's `kAEShutDown` (henge-ngx's Shut Down path)
     worked with `spindump` and the crash reporters off.
 - **Boot 3.** Everything was still off. Restore's script printed `henge-ok`
   for every group. All 50 jobs were enabled and loaded again, and indexing
@@ -320,7 +320,7 @@ larger; this lab disk's index was long settled.
 
 The guest's network card is libslirp's NAT on the iPad's own connection, so a
 packet a macOS daemon sends to Apple also wakes the iPad's Wi-Fi. The CPU
-measurements above don't see that part. Henge now counts it: the `[perf]` line
+measurements above don't see that part. henge-ngx now counts it: the `[perf]` line
 every 10 s carries `internet frames tx N, rx N, bytes tx N, rx N, radio wakes
 N` (`hv_net_internet` in `host/net_slirp.c`).
 - Counted: frames to or from addresses outside `10.0.2.0/24`.
@@ -434,7 +434,7 @@ What else was left on, and why:
 
 What it is worth: the radio cost was never large.
 - **At idle.** 14 wakes an hour, at a generous 0.1 J each, is under 0.5 mW.
-  Henge's own idle CPU on the iPad is 20–60 mW (build 210 logs).
+  henge-ngx's own idle CPU on the iPad is 20–60 mW (build 210 logs).
 - **After login.** About 24 wakes, so a few joules once per login.
 - **The groups.** Their saving is mostly the guest CPU those daemons spend
   after login.

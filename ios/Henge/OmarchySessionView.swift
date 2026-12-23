@@ -85,7 +85,7 @@ struct OmarchyCard: View {
         }
         VStack(alignment: .leading, spacing: 12) {
             Label("Omarchy has its own 8 GiB disk. It grows as you use it.", systemImage: "internaldrive")
-            Label("Open Shared from the Henge menu or in Files under Henge → Shared.", systemImage: "folder")
+            Label("Open Shared from the Henge menu or in Files under henge-ngx → Shared.", systemImage: "folder")
             Label("Shut down Omarchy to switch machines. A paused Mac stays saved.", systemImage: "power")
             Label("Super + Space opens the Omarchy menu. Super + Enter opens Terminal. To use left Option for Super, choose Henge → Swap Left Alt and Super.", systemImage: "keyboard")
         }
@@ -194,7 +194,7 @@ private struct OmarchyResourceSettings: View {
             .font(.subheadline)
             .foregroundStyle(Desk.text)
             if memoryGB > Device.suggestedRAMGB {
-                Text("Above \(Device.suggestedRAMGB) GB, this \(Device.name) may close Henge when Omarchy gets busy.")
+                Text("Above \(Device.suggestedRAMGB) GB, this \(Device.name) may close henge-ngx when Omarchy gets busy.")
                     .font(.footnote)
                     .foregroundStyle(Desk.warn)
                     .fixedSize(horizontal: false, vertical: true)
@@ -285,7 +285,7 @@ private struct OmarchyConsole: View {
                 ContentUnavailableView {
                     Label("Omarchy is paused", systemImage: "pause.circle")
                 } description: {
-                    Text("Henge couldn’t resume the guest. Its memory is still available.")
+                    Text("henge-ngx couldn’t resume the guest. Its memory is still available.")
                 } actions: {
                     Button("Try Again") { session.retryResume() }
                 }
@@ -295,7 +295,7 @@ private struct OmarchyConsole: View {
                            pointerEnabled: pointerEnabled, capture: capturePointer && hidden && !typing,
                            reveal: { setHidden(false) })
                     .overlay { KeyboardCatcher(active: $typing, forLinux: true).frame(width: 0, height: 0) }
-                    .accessibilityAction(named: "Show Henge controls") { setHidden(false) }
+                    .accessibilityAction(named: "Show henge-ngx controls") { setHidden(false) }
                     .ignoresSafeArea(.container)
             }
         }
@@ -416,7 +416,7 @@ private struct OmarchyConsole: View {
                 Button("Force Stop…", role: .destructive) { confirmingForce = true }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Save your work before shutting down. Henge returns to Machines when Omarchy finishes.")
+                Text("Save your work before shutting down. henge-ngx returns to Machines when Omarchy finishes.")
             }
     }
 
@@ -556,7 +556,7 @@ private struct OmarchyFirstStart: View {
             Image(systemName: "terminal").font(.system(size: 44, weight: .light)).foregroundStyle(Desk.accentLight)
             if case .installing(let update) = session.phase {
                 progress(update)
-                Text("Keep Henge open until installation finishes.")
+                Text("Keep henge-ngx open until installation finishes.")
                     .multilineTextAlignment(.center).foregroundStyle(.secondary)
             } else {
                 Text("Starting Omarchy").font(.title2.bold())

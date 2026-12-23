@@ -3,15 +3,15 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleIdentifier</key><string>com.henge.helper</string>
-	<key>CFBundleName</key><string>Henge Helper</string>
-	<key>CFBundleDisplayName</key><string>Henge Helper</string>
+	<key>CFBundleName</key><string>henge-ngx Helper</string>
+	<key>CFBundleDisplayName</key><string>henge-ngx Helper</string>
 	<key>CFBundleExecutable</key><string>Henge Helper</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleShortVersionString</key><string>@VERSION@</string>
 	<key>CFBundleVersion</key><string>@VERSION@</string>
 	<key>LSMinimumSystemVersion</key><string>13.0</string>
 	<key>LSUIElement</key><true/>
-	<key>NSNetworkVolumesUsageDescription</key><string>Henge Helper opens the folder this Mac shares with your iPad.</string>
-	<key>NSLocalNetworkUsageDescription</key><string>Henge Helper talks to Henge on your iPad to share the clipboard and show how warm the iPad is.</string>
+	<key>NSNetworkVolumesUsageDescription</key><string>henge-ngx Helper opens the folder this Mac shares with your iPad.</string>
+	<key>NSLocalNetworkUsageDescription</key><string>henge-ngx Helper talks to henge-ngx on your iPad to share the clipboard and show how warm the iPad is.</string>
 </dict>
 </plist>

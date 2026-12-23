@@ -1,7 +1,7 @@
-# Henge for iOS
+# henge-ngx for iOS
 
-The Henge app on HengeVM's engine. Build: `ios/scripts/package_ipa.sh` (writes
-`~/Desktop/Henge.ipa`; `--trollstore` writes `Henge.tipa`, for TrollStore and
+The henge-ngx app on HengeVM's engine. Build: `ios/scripts/package_ipa.sh` (writes
+`~/Desktop/henge-ngx.ipa`; `--trollstore` writes `henge-ngx.tipa`, for TrollStore and
 TrollStore Lite, without the entitlements TrollStore bans). Needs Xcode 27 or later, xcodegen,
 and the prebuilt pieces
 `ios/scripts/fetch_deps.sh` copies from Husk (StikJIT, the pairing library,
@@ -25,7 +25,7 @@ A clean checkout without the overlay builds the Mac-only app. See
 the display and graphics drivers, shared files and video.
 
 - **JIT**: on iOS 26+ (TXM) only an attached debugger can grant executable
-  memory. Henge uses the same machinery as Husk: StikDebug, TrollStore, a
+  memory. henge-ngx uses the same machinery as Husk: StikDebug, TrollStore, a
   jailbreak, or the built-in StikJIT helper (`HengeJITHelper.appex`, with
   on-device pairing on iOS 27). The app claims one 1 GB region per launch
   (`JITBootstrap.jitBytes`) and the engine writes through a `vm_remap`'d alias
@@ -37,10 +37,10 @@ the display and graphics drivers, shared files and video.
   (`Installer.swift`, [docs/architecture.md](../docs/architecture.md)). A machine
   can also be exported from the app, or made on a Mac with
   `tools/export_ios.sh DISK AUX ECID [NAME]` (disk packed with its holes left out,
-  see `host/hvsparse.h`), and dropped on Henge in Finder or picked in Files.
+  see `host/hvsparse.h`), and dropped on henge-ngx in Finder or picked in Files.
 - **Boot ROM**: fetched from Apple at install, not shipped (`Henge/BootROM.swift`,
   [docs/architecture.md](../docs/architecture.md)).
-- **Display**: iOS has no ParavirtualizedGraphics framework, so Henge replays the
+- **Display**: iOS has no ParavirtualizedGraphics framework, so henge-ngx replays the
   guest's GPU commands with Metal (`devices/pvg_lite.c`, `devices/pvg_metal.m`).
 - **External display**: on iOS 27, `SessionView` registers a SwiftUI
   `ExternalNonInteractiveAccessory` during a Mac session. On iOS 17–26 iOS offers
@@ -77,7 +77,7 @@ the display and graphics drivers, shared files and video.
   which iPadOS allows only for an app filling the screen. The first scroll values are logged to
   `henge.log`, to tune scrolling from a real device.
 - **Chips**: the virtual CPU offers Armv8.5 instructions (`core/sysreg.c`), which
-  macOS uses and which run as they are, so Henge needs an A14 or M1 or newer.
+  macOS uses and which run as they are, so henge-ngx needs an A14 or M1 or newer.
 
 Code from Husk (GPL-2.0-or-later): `Henge/JIT/*`, `Henge/HengeLog.swift`,
 `Henge/Native/henge-ios-jit.*`, `henge-brk.S`, `HengeJITHelper/`. StikJIT is

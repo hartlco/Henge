@@ -26,12 +26,12 @@ import UIKit
     func begin(macName: String, folder: String, count: Int) {
         guard job == nil else { return }
         guard supported else {
-            message = "Background GPU access is unavailable. Keep Henge open for this export."
+            message = "Background GPU access is unavailable. Keep henge-ngx open for this export."
             return
         }
         guard UIApplication.shared.applicationState == .active, henge_vm_state() == 1, henge_vm_sleeping() == 0,
               let bundle = Bundle.main.bundleIdentifier else {
-            message = "Wake the Mac and start the export with Henge open."
+            message = "Wake the Mac and start the export with henge-ngx open."
             return
         }
         let name = folder.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -57,7 +57,7 @@ import UIKit
                     try submit()
                     let deadline = now + 10
                     while job?.phase == .requesting && job?.id == id {
-                        guard now < deadline else { return end("The iPad didn’t grant background time. Keep Henge open.") }
+                        guard now < deadline else { return end("The iPad didn’t grant background time. Keep henge-ngx open.") }
                         try await Task.sleep(for: .milliseconds(250))
                     }
                     while !Task.isCancelled, job?.id == id, job?.phase == .running {
@@ -86,7 +86,7 @@ import UIKit
         if job.phase == .stopping && saveWhenAway != nil { return true }
         guard continued != nil, job.mayContinue(generation: henge_vm_generation()),
               henge_vm_state() == 1, henge_vm_sleeping() == 0 else {
-            end("Background work wasn’t ready. Return to Henge and check your export.")
+            end("Background work wasn’t ready. Return to henge-ngx and check your export.")
             return false
         }
         saveWhenAway = save
@@ -96,7 +96,7 @@ import UIKit
     /// An early return is neither completion nor cancellation of an export.
     func cameBack() { saveWhenAway = nil }
 
-    func stop() { end("Background work stopped. The export can continue with Henge open.") }
+    func stop() { end("Background work stopped. The export can continue with henge-ngx open.") }
 
     func sessionClosed() {
         saveWhenAway = nil
@@ -109,7 +109,7 @@ import UIKit
     private func submit() throws {
         guard UIApplication.shared.applicationState == .active, supported, job?.generation == henge_vm_generation(),
               job?.request() == true, let job else {
-            throw PhotoExportBatch.Problem("No background access. Keep Henge open for this export.")
+            throw PhotoExportBatch.Problem("No background access. Keep henge-ngx open for this export.")
         }
         // Each job gets a unique permitted identifier. A delayed grant or
         // expiration from an earlier batch must never affect its successor.
@@ -117,7 +117,7 @@ import UIKit
             guard let task = task as? BGContinuedProcessingTask else { task.setTaskCompleted(success: false); return }
             MainActor.assumeIsolated { BackgroundWork.shared.attach(task) }
         }
-        guard ok else { throw PhotoExportBatch.Problem("Couldn’t register this export. Keep Henge open.") }
+        guard ok else { throw PhotoExportBatch.Problem("Couldn’t register this export. Keep henge-ngx open.") }
         let request = BGContinuedProcessingTaskRequest(identifier: job.id, title: title(job),
                                                         subtitle: "Waiting for \(job.total) new JPEGs")
         request.requiredResources = .gpu
@@ -127,7 +127,7 @@ import UIKit
             log("requested background GPU access for \(job.total) JPEGs")
         } catch {
             log("request refused (\((error as NSError).code))")
-            throw PhotoExportBatch.Problem("The iPad declined background work. Keep Henge open for this export.")
+            throw PhotoExportBatch.Problem("The iPad declined background work. Keep henge-ngx open for this export.")
         }
     }
 
@@ -137,7 +137,7 @@ import UIKit
         guard UIApplication.shared.applicationState == .active, henge_vm_state() == 1, henge_vm_sleeping() == 0,
               job?.attach(id: id, generation: henge_vm_generation(), now: now) == true, let job else {
             task.setTaskCompleted(success: false)
-            if job?.id == id && job?.phase == .requesting { end("Background work couldn’t start. Keep Henge open.") }
+            if job?.id == id && job?.phase == .requesting { end("Background work couldn’t start. Keep henge-ngx open.") }
             return
         }
         continued = task

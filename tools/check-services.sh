@@ -4,7 +4,7 @@
 set -u
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 if [ "$(uname -s)" != Darwin ] || [ "$(id -u)" -eq 0 ]; then
-    echo 'Run this as the usual logged-in user inside the Henge Mac.' >&2
+    echo 'Run this as the usual logged-in user inside the henge-ngx Mac.' >&2
     exit 2
 fi
 printf 'Guest macOS %s (%s)\n' "$(sw_vers -productVersion)" "$(sw_vers -buildVersion)"

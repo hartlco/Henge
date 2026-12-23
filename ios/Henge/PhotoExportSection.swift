@@ -12,7 +12,7 @@ struct PhotoExportSection: View {
                 status(job)
             } else if work.supported {
                 DisclosureGroup("Finish This Export") {
-                    Text("Before starting a JPEG export on the Mac, enter the number of photos and a folder name. Henge creates the folder in Shared if needed.")
+                    Text("Before starting a JPEG export on the Mac, enter the number of photos and a folder name. henge-ngx creates the folder in Shared if needed.")
                     TextField("Folder in Shared", text: $folder)
                         .autocorrectionDisabled()
                     TextField("Number of JPEGs", text: $quantity)
@@ -25,7 +25,7 @@ struct PhotoExportSection: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             } else {
-                Text("Keep Henge open for exports. Background GPU access is unavailable on this device or build.")
+                Text("Keep henge-ngx open for exports. Background GPU access is unavailable on this device or build.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             if let message = work.message {
@@ -37,7 +37,7 @@ struct PhotoExportSection: View {
     @ViewBuilder private func status(_ job: ExportJob) -> some View {
         switch job.phase {
         case .preparing, .requesting:
-            ProgressView("Keep Henge open while it requests background access…")
+            ProgressView("Keep henge-ngx open while it requests background access…")
         case .running:
             Text("Ready for background work").font(.headline)
             Text("On the Mac, export to My Shared Files → \(job.folder). You can switch apps during this batch.")
@@ -45,7 +45,7 @@ struct PhotoExportSection: View {
                 Text("\(job.count.complete) of \(job.total) JPEGs ready")
             }
             if job.count.pending > 0 {
-                Text("\(job.count.pending) pending. Henge waits for files to close before checking them.")
+                Text("\(job.count.pending) pending. henge-ngx waits for files to close before checking them.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
         case .stopping:

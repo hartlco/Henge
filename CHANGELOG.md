@@ -1,23 +1,29 @@
 # Changelog
 
-Henge collects the fixes from the community forks of [Leviidev/Henge](https://github.com/Leviidev/Henge)
+henge-ngx collects the fixes from the community forks of [Leviidev/Henge](https://github.com/Leviidev/Henge)
 into one build, with a few additions, aimed above all at iPad (tested hardware: iPad Pro M4).
 Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### henge-ngx
+- The project, the app and the Mac's menu bar app are now called henge-ngx. Installed
+  apps, Macs, paused sessions and the `~/Henge` folder carry over.
+- henge-ngx Helper no longer has Open Photo Import Disk, Preview Shared Images,
+  Recognize Text in Images and Use iPad for Previews.
+
 ### Native decompression
-- Henge now uses the host's zlib for verified macOS `uncompress` calls
+- henge-ngx now uses the host's zlib for verified macOS `uncompress` calls
   with input and output buffers up to 32 KiB. Other calls keep using the
   guest implementation. Set `HV_NATIVE_CALLS=0` to disable the bridge.
   See the [measurements and supported versions](docs/native-library-calls.md).
 
 ### Session recovery
 - A failed resume keeps the saved Mac available for Retry. Only a confirmed
-  Start Up Fresh discards it. Henge restores the saved RAM size and CPU count
+  Start Up Fresh discards it. henge-ngx restores the saved RAM size and CPU count
   when they fit and still checks the disk and virtual hardware before running.
-- When macOS goes to sleep, Henge saves a recovery copy even with Instant Resume
-  off. Once the save finishes, Resume can wake the Mac after iPadOS closes Henge.
+- When macOS goes to sleep, henge-ngx saves a recovery copy even with Instant Resume
+  off. Once the save finishes, Resume can wake the Mac after iPadOS closes henge-ngx.
   A normal wake uses the Mac already in memory and removes the recovery copy.
 
 ### Guest sleep
