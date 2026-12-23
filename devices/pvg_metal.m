@@ -206,6 +206,9 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     id<MTLTexture> cursor_tex;
     BOOL separate_cursor, cursor_update_queued, cursor_visible;
     BOOL panel_layer; /* the layer is opaque and fills the panel: the pointer goes into the frame (screen_lock) */
+    double shown_ms[64]; /* from the GPU finishing a frame to the panel showing it, since the last read (screen_lock) */
+    uint32_t shown_count;
+    double shown_next; /* no frame is timed before this */
     uint32_t cursor_where, cursor_mode_w, cursor_mode_h;
     id cursor_image; /* immutable CGImage, replaced when macOS changes the glyph */
     CALayer *cursor_clip, *cursor_sprite; /* main queue only */
@@ -3218,6 +3221,7 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
                     if (done.presentedTime > 0) hv_scroll_trace_shown(capture, slot, (uint64_t)(done.presentedTime * 1e9));
                 }];
             }
+            if (panel_layer && now_seconds() >= shown_next) [self timeFrame:drawable buffer:cb];
             [cb presentDrawable:drawable];
             [cb commit];
             gpu_frames++;
@@ -3226,6 +3230,22 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
         }
         os_unfair_lock_unlock(&screen_lock);
     }
+}
+
+/* How long the panel takes to show this frame: one refresh more when iPadOS composites the screen than when it takes
+   the layer as it is, and nothing else tells the two apart. Four frames a second are enough to see it.
+   screen_lock held. */
+- (void)timeFrame:(id<CAMetalDrawable>)drawable buffer:(id<MTLCommandBuffer>)cb {
+    shown_next = now_seconds() + 0.25;
+    __weak HvReplay *weak = self;
+    [drawable addPresentedHandler:^(id<MTLDrawable> done) {
+        HvReplay *r = weak;
+        if (!r || done.presentedTime <= 0 || cb.GPUEndTime <= 0) return; /* a dropped frame was never shown */
+        double ms = (done.presentedTime - cb.GPUEndTime) * 1e3;
+        os_unfair_lock_lock(&r->screen_lock);
+        if (r->shown_count < sizeof r->shown_ms / sizeof *r->shown_ms) r->shown_ms[r->shown_count++] = ms;
+        os_unfair_lock_unlock(&r->screen_lock);
+    }];
 }
 
 /* What the display should show: at most a few times a second by CPU, for tests and the boot's first frames. */
@@ -3492,6 +3512,39 @@ void hv_pvg_metal_set_layer(HvPvgMetal *m, void *layer) {
     dispatch_async(r->worker, ^{
         if (r->on_screen) [r present:r->on_screen];
     });
+}
+
+void hv_pvg_metal_show_again(HvPvgMetal *m) {
+    if (!m) return;
+    HvReplay *r = (__bridge HvReplay *)m;
+    os_unfair_lock_lock(&r->screen_lock);
+    if (r->layer && r->screen_tex) {
+        r->shown_next = 0;
+        r->screen_dirty = YES;
+        [r kickPresenter:YES];
+    }
+    os_unfair_lock_unlock(&r->screen_lock);
+}
+
+static int by_value(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+uint32_t hv_pvg_metal_shown(HvPvgMetal *m, double ms[3]) {
+    ms[0] = ms[1] = ms[2] = 0;
+    if (!m) return 0;
+    HvReplay *r = (__bridge HvReplay *)m;
+    double all[sizeof r->shown_ms / sizeof *r->shown_ms];
+    os_unfair_lock_lock(&r->screen_lock);
+    uint32_t n = r->shown_count;
+    memcpy(all, r->shown_ms, n * sizeof *all);
+    r->shown_count = 0;
+    os_unfair_lock_unlock(&r->screen_lock);
+    if (!n) return 0;
+    qsort(all, n, sizeof *all, by_value);
+    ms[0] = all[0], ms[1] = all[n / 2], ms[2] = all[n - 1];
+    return n;
 }
 
 uint64_t hv_pvg_metal_gpu_frames(HvPvgMetal *m) {

@@ -66,7 +66,10 @@ int main(void) {
         HvPvgMetal *metal = hv_pvg_metal_create(board.pvg);
         if (!metal) { fprintf(stderr, "Metal replay unavailable; lifecycle test cannot run\n"); return 1; }
         if (cycle < 2) check_surface_rows(metal, cycle == 1);
+        double ms[3];
+        hv_pvg_metal_show_again(metal); /* no layer yet */
         CAMetalLayer *layer = [CAMetalLayer layer];
+        layer.opaque = cycle & 1;
         hv_pvg_metal_set_layer(metal, (__bridge void *)layer);
         for (int i = 0; i < 64; i++) {
             uint32_t *cmd = calloc(6, sizeof *cmd);
@@ -74,7 +77,11 @@ int main(void) {
             hv_pvg_metal_submit(metal, board.pvg, 0, cmd, 24);
         }
         hv_pvg_metal_cursor_moved(metal);
+        for (int i = 0; i < 8; i++) hv_pvg_metal_show_again(metal);
+        hv_pvg_metal_shown(metal, ms);
+        assert(ms[0] <= ms[1] && ms[1] <= ms[2]);
         hv_pvg_metal_set_layer(metal, NULL);
+        hv_pvg_metal_show_again(metal);
         hv_pvg_metal_destroy(metal);
         hv_vmapple_destroy(&board);
         hv_machine_free(&machine);

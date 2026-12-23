@@ -436,6 +436,20 @@ int hv_vm_arch_metal(void) {
     return active;
 }
 
+/* Both hold display_lock, as set_display_layer does, so that teardown can't free the display meanwhile. */
+void hv_vm_show_again(void) {
+    os_unfair_lock_lock(&display_lock);
+    hv_pvg_lite_show_again(atomic_load_explicit(&display_pvg, memory_order_acquire));
+    os_unfair_lock_unlock(&display_lock);
+}
+
+uint32_t hv_vm_shown(double ms[3]) {
+    os_unfair_lock_lock(&display_lock);
+    uint32_t n = hv_pvg_lite_shown(atomic_load_explicit(&display_pvg, memory_order_acquire), ms);
+    os_unfair_lock_unlock(&display_lock);
+    return n;
+}
+
 uint64_t hv_vm_gpu_frames(void) {
     HvPvgLite *pvg = atomic_load_explicit(&display_pvg, memory_order_acquire);
     return pvg ? hv_pvg_lite_gpu_frames(pvg) : 0;

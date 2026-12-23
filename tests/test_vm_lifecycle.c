@@ -447,6 +447,9 @@ static void *read_ui(void *unused) {
         henge_vm_pointer(&x, &y);
         henge_vm_cpus_on();
         henge_vm_gpu_frames();
+        double least, middle, most;
+        henge_vm_show_again();
+        henge_vm_shown(&least, &middle, &most);
         henge_vm_balloon(-1);
         henge_vm_set_display_layer(NULL);
         if (!henge_vm_boot_display(&pixels, &width, &height, &stride)) henge_vm_free_display(pixels);

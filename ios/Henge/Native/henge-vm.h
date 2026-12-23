@@ -212,6 +212,11 @@ void henge_vm_arch_resize(uint32_t width, uint32_t height, uint32_t scale);
 int henge_vm_arch_controls(int hidden);
 /// How many frames have gone to it.
 uint64_t henge_vm_gpu_frames(void);
+/// Shows the newest frame once more, though the Mac drew nothing new.
+void henge_vm_show_again(void);
+/// Milliseconds from the GPU finishing a frame to the panel showing it (least, middle, most), of the frames timed since
+/// the last call. Returns how many. Frames are timed only while the Mac fills the panel.
+uint32_t henge_vm_shown(double *least, double *middle, double *most);
 /* 1 while the Mac has its display off (it turns it off after some idle minutes, 2 on battery); any input from the
    iPad turns it on again. */
 int henge_vm_display_off(void);

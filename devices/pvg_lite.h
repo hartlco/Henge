@@ -50,10 +50,17 @@ void hv_pvg_metal_cursor_moved(HvPvgMetal *m);
 /* Frames go to this CAMetalLayer from now on, drawn by the GPU. Any thread. */
 void hv_pvg_metal_set_layer(HvPvgMetal *m, void *layer);
 uint64_t hv_pvg_metal_gpu_frames(HvPvgMetal *m);
+/* Shows the newest frame once more, though the guest drew nothing new. Any thread. */
+void hv_pvg_metal_show_again(HvPvgMetal *m);
+/* Milliseconds from the GPU finishing a frame to the panel showing it: the least, the middle and the most of those timed
+   since the last call. Returns how many, up to 64; frames are timed only on a layer that fills the panel. */
+uint32_t hv_pvg_metal_shown(HvPvgMetal *m, double ms[3]);
 void hv_pvg_lite_task_pages(HvPvgLite *p, uint32_t task, uint64_t first, uint64_t n, uint32_t *out);
 int hv_pvg_lite_task_pages_match(HvPvgLite *p, uint32_t task, uint64_t first, uint64_t n, const uint32_t *saved);
 void hv_pvg_lite_set_layer(HvPvgLite *p, void *layer);
 uint64_t hv_pvg_lite_gpu_frames(HvPvgLite *p);
+void hv_pvg_lite_show_again(HvPvgLite *p);
+uint32_t hv_pvg_lite_shown(HvPvgLite *p, double ms[3]);
 void hv_pvg_lite_barrier_stats(HvPvgLite *p, uint64_t out[4]);
 /* The display's shared state page, or NULL before the guest named it. */
 uint8_t *hv_pvg_lite_display_page(HvPvgLite *p);

@@ -238,6 +238,7 @@ struct SessionView: View {
                 if activeScene { resetAutoSleep() }
             }
             .onDisappear { AbsolutePointer.screen = nil }
+            .task(id: panelCover(layout)) { await settlePicture(panelCover(layout)) }
         }
         .statusBarHidden(zoomed || Device.isPad)
         .persistentSystemOverlays(.hidden)
@@ -353,6 +354,45 @@ struct SessionView: View {
         .modifier(ExternalMacDisplayModifier(presentation: MacPresentation(display: display, aspect: mac.aspect)))
         .task(id: bootAttempt) { await run() }
         .task { await Sharing.bridge() }
+    }
+
+    /// What lies over a Mac that fills the panel. Anything on top makes iPadOS composite the whole screen, which softens
+    /// all text with Display Zoom at More Space.
+    private enum PanelCover { case notOnPanel, covered, clear }
+
+    private func panelCover(_ layout: MacDisplayLayout) -> PanelCover {
+        guard layout.fillsPanel, activeScene, state == 1, !returning, launch == nil,
+              !display.isExternal, !macDisplayOff, !guestAsleep else { return .notOnPanel }
+        let covered = !controlsHidden || showRevealHint || showWallpaperTip || sleepMessage != nil ||
+            shutDownAsked != nil || pointerNeeded
+        return covered ? .covered : .clear
+    }
+
+    /// iPadOS may go on showing its composited copy after the last overlay is gone until the Mac's next picture, and an
+    /// idle Mac sends none. So send the newest one again: once the fade is over, and later for the Home indicator, which
+    /// iPadOS hides in its own time. The log says how long each round took to reach the panel.
+    private func settlePicture(_ cover: PanelCover) async {
+        guard cover != .notOnPanel else { return }
+        let started = ContinuousClock.now
+        for seconds in cover == .clear ? [0.4, 1, 2, 4, 8] : [1] {
+            do {
+                try await Task.sleep(until: started + .seconds(seconds), clock: .continuous)
+                _ = Self.shownTimes() // the ones from before
+                for _ in 0..<8 {
+                    henge_vm_show_again()
+                    try await Task.sleep(for: .milliseconds(33))
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            } catch { return }
+            HengeLog.log("display", "\(cover == .clear ? "nothing over the Mac" : "controls or a message over the Mac") for \(seconds) s, "
+                         + "pointer \(PointerLock.isLocked ? "locked" : "not locked"): GPU to panel \(Self.shownTimes())")
+        }
+    }
+
+    private static func shownTimes() -> String {
+        var least = 0.0, middle = 0.0, most = 0.0
+        let count = henge_vm_shown(&least, &middle, &most)
+        return count == 0 ? "not timed" : String(format: "%.1f/%.1f/%.1f ms of %d", least, middle, most, Int(count))
     }
 
     /// When there is something of the app's to point at, iPadOS gets its own pointer back.
@@ -1099,7 +1139,8 @@ struct SessionView: View {
                              + "Mac CPUs ms on efficiency cores \(slowMs) fast for input \(inputMs) fast for load \(loadMs) fast for start \(startMs) pointer class \(pointerMs) switches \(qosSwitches), "
                              + HengeLog.processPowerCounters()
                              + ", mouse moves in \(mouse.movesIn) out \(mouse.stepsOut) buttons \(mouse.buttonsIn) locked \(PointerLock.isLocked ? 1 : 0)"
-                             + ", mouse events queued \(mouseQueued) delivered \(mouseDelivered) dropped \(mouseDropped) waiting \(mouseWaiting) guest buffers \(mouseBuffers)")
+                             + ", mouse events queued \(mouseQueued) delivered \(mouseDelivered) dropped \(mouseDropped) waiting \(mouseWaiting) guest buffers \(mouseBuffers)"
+                             + ", GPU to panel \(Self.shownTimes())")
                 lastGPUFrames = gpuFrames
                 JITBootstrap.releaseLingeringDebugger()
             }
