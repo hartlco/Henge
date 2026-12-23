@@ -15,8 +15,6 @@
   ·
   <a href="docs/architecture.md">How it works</a>
   ·
-  <a href="docs/performance-vs-0.3.md">Compared with Henge 0.3</a>
-  ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
@@ -39,7 +37,7 @@ ask it to [build and sign the app for your device](#building).
 - **iPad display and input.** Choose **Retina** for native pixels or **More Space**
   for a 1408-point-wide desktop at 2×. Map Magic Keyboard shortcuts to macOS and
   choose between wheel steps and two-finger scrolling.
-- **Performance and battery life.** The fork [reduces duplicate disk caching](docs/performance-vs-0.3.md#what-changed-in-the-fork)
+- **Performance and battery life.** The fork reduces duplicate disk caching
   and lets an idle Mac sleep to save power. It saves a recovery copy so you can
   resume the Mac if iPadOS closes the app.
 - **Tailscale.** After built-in JIT starts, henge-ngx can [reconnect Tailscale](#reconnect-tailscale-after-jit)
