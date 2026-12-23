@@ -4,7 +4,20 @@ henge-ngx collects the fixes from the community forks of [Leviidev/Henge](https:
 into one build, with a few additions, aimed above all at iPad (tested hardware: iPad Pro M4).
 Every change keeps its original author in the git history.
 
-## Unreleased
+## 0.4.0 (264)
+
+### iPad display and scrolling
+- **Retina** aligns the full-screen Mac desktop with the iPad's native pixels.
+  **More Space** offers a 1408-point-wide desktop at 2×. Shut down the Mac
+  and open **Screen → Resolution** to switch modes.
+- Two-finger scrolling preserves pauses when iPadOS reports an active gesture
+  and keeps stop events when the Mac falls behind. Occasional jumps remain.
+  **Wheel steps** is still the default under **Settings → Mouse and Trackpad → Hardware scrolling**.
+
+### Tailscale
+- Built-in StikJIT can reconnect Tailscale if it was connected before henge-ngx
+  opened LocalDevVPN. Enable **Reconnect Tailscale after JIT** in **Settings → JIT**
+  and create a shortcut named **Henge Tailscale** with the **Tailscale → Connect** action.
 
 ### henge-ngx
 - The project, the app and the Mac's menu bar app are now called henge-ngx. Installed
@@ -38,6 +51,8 @@ Every change keeps its original author in the git history.
   resume.
 - Settings > Sleep lets the screen lock while the Mac is asleep. The session shows
   when it is saving and warns if the sleeping Mac is only in memory.
+
+## 0.3.0 (101)
 
 ### The screen is a Magic Trackpad 2
 - The session's trackpad is no longer a relative mouse: the engine presents it to the Mac as
