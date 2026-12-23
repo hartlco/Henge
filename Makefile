@@ -39,7 +39,7 @@ TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit
         $(B)/test_vt_encoder $(B)/test_vt_host $(B)/test_pvg_hash $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm \
         $(B)/test_guest_sleep $(B)/test_guest_assertions $(B)/test_saved_session $(B)/test_app_switch $(B)/test_session_start \
         $(B)/test_hvsparse $(B)/test_machine_files $(B)/test_photo_export $(B)/test_session_memory $(B)/test_arch_display \
-        $(B)/test_arch_resources $(B)/test_mac_display
+        $(B)/test_arch_resources $(B)/test_mac_display $(B)/test_tailscale_restore
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -541,6 +541,13 @@ $(B)/test_jit_advice: ios/Henge/JIT/JITNetworkAdvice.swift tests/test_jit_advice
 test-jit-advice: $(B)/test_jit_advice
 	$(B)/test_jit_advice
 .PHONY: test-jit-advice
+
+$(B)/test_tailscale_restore: ios/Henge/JIT/TailscaleRestore.swift tests/test_tailscale_restore.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
+
+test-tailscale-restore: $(B)/test_tailscale_restore
+	$(B)/test_tailscale_restore
+.PHONY: test-tailscale-restore
 
 # The host identity table and the icon-snapping for the guest's About This Mac.
 $(B)/test_device_identity: ios/Henge/DeviceIdentity.swift tests/test_device_identity.swift | $(B)

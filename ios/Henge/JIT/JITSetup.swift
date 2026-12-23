@@ -84,6 +84,14 @@ final class JITCoordinator: ObservableObject {
         didSet { UserDefaults.standard.set(method.rawValue, forKey: "henge.jitMethod") }
     }
     @Published var showSetup = false
+    @Published var restoreTailscaleAfterJIT = UserDefaults.standard.bool(forKey: TailscaleRestore.enabledKey) {
+        didSet {
+            UserDefaults.standard.set(restoreTailscaleAfterJIT, forKey: TailscaleRestore.enabledKey)
+            if !restoreTailscaleAfterJIT { tailscaleRestore = .idle }
+        }
+    }
+    @Published var showTailscaleError = false
+    private var tailscaleRestore = TailscaleRestore.idle
     @Published private(set) var connectionProblem: JITConnectionProblem?
     /// What to tell the user, and which buttons to offer, for the last connection problem.
     @Published private(set) var advice: JITAdvice?
@@ -158,16 +166,57 @@ final class JITCoordinator: ObservableObject {
     static let trollStoreAutoKey = "henge.jit.trollStoreAuto"
     static var trollStoreAuto: Bool { UserDefaults.standard.object(forKey: trollStoreAutoKey) as? Bool ?? true }
 
-    /// JIT at launch opened LocalDevVPN to connect it; the next return to the foreground goes on with the built-in helper.
+    /// The next return to the foreground should continue with the built-in helper.
     private var awaitingVPN = false
 
+    func connectLocalDevVPN(continueWithJIT: Bool = false, tunnels: JITTunnels = .current) {
+        guard !awaitingVPN else { return }
+        guard LocalDevVPN.isInstalled else {
+            UIApplication.shared.open(LocalDevVPN.appStore)
+            return
+        }
+        tailscaleRestore.willConnect(enabled: restoreTailscaleAfterJIT, tunnels: tunnels)
+        awaitingVPN = continueWithJIT
+        log("asking LocalDevVPN to connect")
+        UIApplication.shared.open(LocalDevVPN.connect) { [weak self] opened in
+            guard let self, !opened else { return }
+            awaitingVPN = false
+            tailscaleRestore = .idle
+            error = "Could not open LocalDevVPN. Connect it and try again."
+            showSetup = true
+        }
+    }
+
+    func setupClosed() {
+        showSetup = false
+        if !busy, !JITBootstrap.prewarmed { tailscaleRestore = .idle }
+    }
+
+    private func restoreTailscaleIfNeeded() {
+        guard let url = tailscaleRestore.takeShortcut(active: UIApplication.shared.applicationState == .active,
+                                                      tunnels: .current) else { return }
+        log("running the Tailscale shortcut after JIT helper detach")
+        UIApplication.shared.open(url) { [weak self] opened in
+            guard let self, !opened else { return }
+            tailscaleRestore = .idle
+            showTailscaleError = true
+        }
+    }
+
+    func returnedFromShortcut(_ url: URL) {
+        if tailscaleRestore.shortcutFailed(onReturn: url) { showTailscaleError = true }
+    }
+
     func enableAtLaunchIfAsked() {
+        restoreTailscaleIfNeeded()
         if awaitingVPN {
             awaitingVPN = false
-            guard !JITBootstrap.ready else { return }
-            log("back from LocalDevVPN (\(LocalDevVPN.isConnected ? "connected" : "not connected")): turning JIT on with built-in StikJIT")
-            method = .builtIn
-            enable()
+            guard !JITBootstrap.ready else {
+                tailscaleRestore = .idle
+                return
+            }
+            log("back from LocalDevVPN (\(JITTunnels.current.localDevVPN ? "connected" : "not connected")): turning JIT on with built-in StikJIT")
+            enable(returnedFromVPN: true)
             return
         }
         if !autoTried, JITBootstrap.isInstalledWithTrollStore, Self.trollStoreAuto {
@@ -185,21 +234,20 @@ final class JITCoordinator: ObservableObject {
             log("JIT at launch is on, but built-in StikJIT is not available or not paired; skipped")
             return
         }
-        // The helper reaches this device through LocalDevVPN. When it is not connected, connect it first: LocalDevVPN
-        // connects and comes back (henge://), and the return to the foreground goes on above.
-        if LocalDevVPN.isInstalled, !LocalDevVPN.isConnected {
+        // Only launch automation selects the method. A manual handoff preserves Automatic.
+        method = .builtIn
+        let tunnels = JITTunnels.current
+        if LocalDevVPN.isInstalled, !tunnels.localDevVPN {
             log("JIT at launch: LocalDevVPN is not connected; opening it to connect")
-            awaitingVPN = true
-            LocalDevVPN.open()
+            connectLocalDevVPN(continueWithJIT: true, tunnels: tunnels)
             return
         }
         log("turning JIT on at launch with built-in StikJIT")
-        method = .builtIn
         enable()
     }
 
-    func enable() {
-        guard !JITBootstrap.ready else { return }
+    func enable(returnedFromVPN: Bool = false) {
+        guard !awaitingVPN, !JITBootstrap.ready else { return }
         // Turn On JIT while JIT is already being turned on (at launch, by itself) started a second helper, which attached
         // once the first let go and then stayed: with a debugger on, every trap stops Henge until it answers, and the
         // phone ran process spawns 2x and a shell loop 1.5x slower (2026-11-09).
@@ -241,6 +289,15 @@ final class JITCoordinator: ObservableObject {
                 log("built-in JIT is not set up; opening the walkthrough")
                 showSetup = true
                 return
+            }
+            // A manual Turn On JIT can also start while Tailscale owns the VPN.
+            // Only open LocalDevVPN once, even if the user cancels the switch.
+            if restoreTailscaleAfterJIT, !returnedFromVPN, LocalDevVPN.isInstalled {
+                let tunnels = JITTunnels.current
+                if tunnels.tailscale, !tunnels.localDevVPN {
+                    connectLocalDevVPN(continueWithJIT: true, tunnels: tunnels)
+                    return
+                }
             }
             enableBuiltIn()
         }
@@ -374,6 +431,7 @@ final class JITCoordinator: ObservableObject {
             readiness?.invalidate()
             busy = false
             if let failure {
+                tailscaleRestore = .idle
                 status = nil
                 error = failure
                 log("built-in JIT failed: \(failure)")
@@ -402,7 +460,12 @@ final class JITCoordinator: ObservableObject {
                     case .success(let response):
                         self?.txmPresent = response.txmPresent
                         HengeLog.log("jit", "helper: \(response.message)")
-                        if !response.success {
+                        if response.success {
+                            // The earlier debugger flag only means attached. Wait for the
+                            // helper's reply before letting Shortcuts replace its VPN.
+                            self?.tailscaleRestore.helperFinished(detached: JITBootstrap.prewarmed && JITBootstrap.detached)
+                            self?.restoreTailscaleIfNeeded()
+                        } else {
                             guard let self else { return }
                             // Not finish(): a retry keeps the screen busy and the next attempt starts its own watch.
                             if !finished,
@@ -503,30 +566,7 @@ enum LocalDevVPN {
 
     static var isInstalled: Bool { UIApplication.shared.canOpenURL(URL(string: "localdevvpn://")!) }
 
-    /// Whether its tunnel is up: a tunnel interface that is up with an address in 10.7.0.0/16 (LocalDevVPN's own is
-    /// 10.7.1.1), the network it routes to reach this device at 10.7.0.1, StikJIT's default device address.
-    static var isConnected: Bool {
-        var list: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&list) == 0, let first = list else { return false }
-        defer { freeifaddrs(list) }
-        for p in sequence(first: first, next: { $0.pointee.ifa_next }) {
-            let ifa = p.pointee
-            guard (ifa.ifa_flags & UInt32(IFF_UP)) != 0, let sa = ifa.ifa_addr, sa.pointee.sa_family == UInt8(AF_INET) else { continue }
-            let ip = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { UInt32(bigEndian: $0.pointee.sin_addr.s_addr) }
-            if ip >> 16 == 0x0a07, String(cString: ifa.ifa_name).hasPrefix("utun") {
-                HengeLog.log("jit", "LocalDevVPN tunnel on \(String(cString: ifa.ifa_name))")
-                return true
-            }
-        }
-        return false
-    }
     static var actionTitle: String { isInstalled ? "Connect LocalDevVPN" : "Get LocalDevVPN" }
-
-    @MainActor static func open() {
-        let installed = isInstalled
-        HengeLog.log("jit", "LocalDevVPN \(installed ? "connect" : "app-store")")
-        UIApplication.shared.open(installed ? connect : appStore)
-    }
 }
 
 /// The device advertises RemotePairing on a port it picks at boot, while

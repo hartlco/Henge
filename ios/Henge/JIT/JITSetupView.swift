@@ -53,7 +53,7 @@ struct JITSetupFlow: View {
         }
         // Swiping the sheet away, or a copy shown from onboarding, must not
         // leave a request to show it again behind.
-        .onDisappear { jit.showSetup = false }
+        .onDisappear { jit.setupClosed() }
     }
 
     private func close() {
@@ -265,7 +265,7 @@ struct JITSetupFlow: View {
             }
             .padding(16).hengeCard()
         } actions: {
-            Button(LocalDevVPN.actionTitle) { LocalDevVPN.open() }
+            Button(LocalDevVPN.actionTitle) { jit.connectLocalDevVPN() }
                 .buttonStyle(PrimaryButtonStyle())
             Button("It's connected") { path.append(.enable) }
                 .font(.system(size: 15, weight: .medium))
@@ -306,7 +306,7 @@ struct JITSetupFlow: View {
                         .font(.system(size: 14, weight: .semibold))
                     }
                     if jit.advice?.actions.contains(.connectLocalDevVPN) == true {
-                        Button(LocalDevVPN.actionTitle) { LocalDevVPN.open() }
+                        Button(LocalDevVPN.actionTitle) { jit.connectLocalDevVPN() }
                             .font(.system(size: 14, weight: .semibold))
                     }
                 }

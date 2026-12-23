@@ -31,7 +31,6 @@ struct HengeApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
-                .onOpenURL { url in HengeLog.log("app", "opened with \(url.absoluteString)") } // henge:// back from LocalDevVPN
         }
     }
 }
@@ -83,6 +82,16 @@ struct RootView: View {
         }
         .background(WindowStyle(style: running != nil ? .dark : appearance.style))
         .sheet(isPresented: $jit.showSetup) { JITSetupFlow() }
+        .onOpenURL { url in
+            // Shortcuts may append private output to the URL. Never log the query.
+            if url.host == "tailscale" { jit.returnedFromShortcut(url) }
+            else { HengeLog.log("app", "opened via URL") }
+        }
+        .alert("Couldn’t reconnect Tailscale", isPresented: $jit.showTailscaleError) {
+            Button("OK") {}
+        } message: {
+            Text("JIT is on. Reconnect Tailscale manually and check that your “\(TailscaleRestore.shortcutName)” shortcut uses Tailscale’s Connect action.")
+        }
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
             machines.collectImports()

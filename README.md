@@ -53,6 +53,12 @@ There is no ready-made henge-ngx download yet. [Build it](#building) on a Mac, t
 
 Then open the Install tab, pick macOS Sequoia 15.6.1, and keep henge-ngx open with the device plugged in. Tahoe 26.6.2 and macOS 27.2 are offered too: both install and run on an iPhone 17 Pro, though Tahoe's first setup is slow and macOS 27 is the slowest. Sonoma 14.6.1 and Ventura 13.6 are smaller downloads (14.1 and 12.3 GB) for devices short on storage: they install, set up, and run Safari (both tested on an iPhone 17 Pro). Monterey isn't offered yet: it installs, but its desktop never appears.
 
+## Reconnect Tailscale after JIT
+
+In Shortcuts on your iPad or iPhone, create a shortcut named **Henge Tailscale** with one action, **Tailscale → Connect**. In henge-ngx, turn on **Settings → JIT → Reconnect Tailscale after JIT**.
+
+When henge-ngx opens LocalDevVPN for built-in StikJIT, it remembers whether Tailscale was connected. If it was, henge-ngx waits for the JIT helper to detach, then briefly opens Shortcuts to reconnect Tailscale and return. If you connect LocalDevVPN yourself before opening henge-ngx, it has no previous connection to restore.
+
 ## Sharing with the Mac
 
 Do this once for each Mac: open Terminal on the Mac, then in henge-ngx open Details and tap **Type the Set Up Command**. Press Return on the Mac, and choose Allow when macOS asks about henge-ngx Helper and local networks. It needs the Mac's keyboard layout to be U.S.

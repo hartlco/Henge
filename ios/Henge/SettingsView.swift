@@ -12,6 +12,23 @@ struct HardwareScrollPicker: View {
     }
 }
 
+struct TailscaleSettings: View {
+    @Binding var enabled: Bool
+
+    var body: some View {
+        Toggle("Reconnect Tailscale after JIT", isOn: $enabled)
+        if enabled {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Built-in StikJIT reconnects Tailscale only if it was connected before henge-ngx opened LocalDevVPN.")
+                Text("In Shortcuts, create a shortcut named “\(TailscaleRestore.shortcutName)” with the Connect action from Tailscale. Shortcuts opens briefly and returns here.")
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            Link("Create Shortcut", destination: URL(string: "shortcuts://create-shortcut")!)
+        }
+    }
+}
+
 struct SettingsView: View {
     private enum Page: Hashable { case keyboard }
 
@@ -80,6 +97,7 @@ struct SettingsView: View {
                         Text("henge-ngx connects LocalDevVPN first when it is off, and comes back.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
+                    TailscaleSettings(enabled: $jit.restoreTailscaleAfterJIT)
                     LabeledContent("Code region", value: "\(JITBootstrap.jitBytes >> 20) MB, claimed once per launch")
                 }
                 .listRowBackground(Desk.card)
