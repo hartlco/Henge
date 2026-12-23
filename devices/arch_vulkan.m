@@ -44,6 +44,8 @@ typedef struct {
     Wire *wire;
     Object *objects, *last_memory;
     Allocation pending;
+    struct { VkDevice device; VkDescriptorSetLayout layout; } *retired_layouts;
+    uint32_t retired_layout_count, retired_layout_capacity;
 } Client;
 struct HvArchVulkan {
     HvWayland *display;
@@ -221,6 +223,14 @@ static void destroy_children(Client *c, VkDevice device) {
             forget(c, i);
         }
     }
+    for (uint32_t i = 0; i < c->retired_layout_count;) {
+        if (c->retired_layouts[i].device == device) {
+            vkDestroyDescriptorSetLayout(device, c->retired_layouts[i].layout, NULL);
+            c->retired_layouts[i] = c->retired_layouts[--c->retired_layout_count];
+        } else {
+            i++;
+        }
+    }
     vkDestroyDevice(device, NULL);
 }
 
@@ -237,9 +247,12 @@ static void close_client(Client *c) {
     free(c->objects);
     free(c->snapshot);
     free(c->wire);
+    free(c->retired_layouts);
     c->objects = NULL;
     c->snapshot = NULL;
     c->wire = NULL;
+    c->retired_layouts = NULL;
+    c->retired_layout_count = c->retired_layout_capacity = 0;
     c->instance = VK_NULL_HANDLE;
     c->physical = VK_NULL_HANDLE;
     c->calls = c->submissions = c->draws = c->dispatches = 0;
@@ -367,6 +380,28 @@ static uint32_t share_image(Client *c, uint64_t image) {
         o->surface = hv_wayland_share_texture(c->gpu->display, (__bridge void *)texture.mtlTexture);
     }
     return o->surface;
+}
+
+static void host_DestroyDescriptorSetLayout(Wire *p, VkDevice device, VkDescriptorSetLayout layout,
+                                            const VkAllocationCallbacks *allocator) {
+    Client *c = p->owner;
+    if (!layout) return;
+    /* MVKDescriptorSet stores a raw layout pointer. Zink can destroy a push
+       layout while descriptor sets allocated from it are still updated after
+       a GL context is recreated. Keep the layout until the device goes away. */
+    if (c->retired_layout_count == c->retired_layout_capacity) {
+        uint32_t capacity = c->retired_layout_capacity ? c->retired_layout_capacity * 2 : 16;
+        void *grown = realloc(c->retired_layouts, (size_t)capacity * sizeof *c->retired_layouts);
+        if (!grown) {
+            vkDestroyDescriptorSetLayout(device, layout, allocator);
+            return;
+        }
+        c->retired_layouts = grown;
+        c->retired_layout_capacity = capacity;
+    }
+    c->retired_layouts[c->retired_layout_count].device = device;
+    c->retired_layouts[c->retired_layout_count].layout = layout;
+    c->retired_layout_count++;
 }
 
 static void host_DestroyDevice(Wire *p, VkDevice device, const VkAllocationCallbacks *allocator) {

@@ -79,3 +79,34 @@
  
     caps->shader_stencil_export = screen->info.have_EXT_shader_stencil_export;
  
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -427,6 +427,7 @@
+    uint8_t state_changed[2]; //gfx, compute
+    struct zink_descriptor_layout_key *push_layout_keys[2]; //gfx, compute
+    struct zink_descriptor_layout *push_dsl[2]; //gfx, compute
++   VkDescriptorSetLayout old_push_dsl; //the non-fbfetch layout; this can't be destroyed because it may be in use
+    VkDescriptorUpdateTemplate push_template[2]; //gfx, compute
+ 
+    struct zink_descriptor_layout *dummy_dsl;
+--- a/src/gallium/drivers/zink/zink_descriptors.c
++++ b/src/gallium/drivers/zink/zink_descriptors.c
+@@ -1666,6 +1666,8 @@
+       VKSCR(DestroyDescriptorSetLayout)(screen->dev, ctx->dd.push_dsl[0]->layout, NULL);
+    if (ctx->dd.push_dsl[1])
+       VKSCR(DestroyDescriptorSetLayout)(screen->dev, ctx->dd.push_dsl[1]->layout, NULL);
++   if (ctx->dd.old_push_dsl)
++      VKSCR(DestroyDescriptorSetLayout)(screen->dev, ctx->dd.old_push_dsl, NULL);
+ }
+ 
+ /* called on screen creation */
+@@ -1709,7 +1711,8 @@
+       return;
+ 
+    struct zink_screen *screen = zink_screen(ctx->base.screen);
+-   VKSCR(DestroyDescriptorSetLayout)(screen->dev, ctx->dd.push_dsl[0]->layout, NULL);
++   /* save this layout; it may be used by programs, and tracking that is extra complexity */
++   ctx->dd.old_push_dsl = ctx->dd.push_dsl[0]->layout;
+    //don't free these now, let ralloc free on teardown to avoid invalid access
+    //ralloc_free(ctx->dd.push_dsl[0]);
+    //ralloc_free(ctx->dd.push_layout_keys[0]);

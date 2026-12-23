@@ -135,6 +135,34 @@ static void exercise(HvWayland *display, struct hm_packet *packet, bool abandon)
     uint32_t *mapped = (void *)((uint8_t *)mail + HVK_CONTROL_SIZE + (uintptr_t)offset);
     memset(mapped, 0, bi.size);
 
+    /* Zink destroys a push descriptor set layout when a GL context is
+       recreated, while descriptor sets allocated from that layout remain in
+       batch pools and are updated by the next context. Keep the native layout
+       alive while the device exists so MoltenVK's sets keep a valid pointer. */
+    VkDescriptorSetLayoutBinding dsl_binding = {.binding=0,
+        .descriptorType=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount=1,
+        .stageFlags=VK_SHADER_STAGE_ALL_GRAPHICS};
+    VkDescriptorSetLayoutCreateInfo dsl_ci = {.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount=1, .pBindings=&dsl_binding};
+    VkDescriptorSetLayout dsl;
+    assert(gCreateDescriptorSetLayout(device, &dsl_ci, NULL, &dsl) == VK_SUCCESS);
+    VkDescriptorPoolSize ds_size = {.type=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount=1};
+    VkDescriptorPoolCreateInfo dp_ci = {.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets=1, .poolSizeCount=1, .pPoolSizes=&ds_size};
+    VkDescriptorPool dp;
+    assert(gCreateDescriptorPool(device, &dp_ci, NULL, &dp) == VK_SUCCESS);
+    VkDescriptorSet ds;
+    VkDescriptorSetAllocateInfo ds_ai = {.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool=dp, .descriptorSetCount=1, .pSetLayouts=&dsl};
+    assert(gAllocateDescriptorSets(device, &ds_ai, &ds) == VK_SUCCESS);
+    gDestroyDescriptorSetLayout(device, dsl, NULL);
+    VkDescriptorBufferInfo ds_range = {.buffer=buffer, .offset=0, .range=bi.size};
+    VkWriteDescriptorSet ds_write = {.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet=ds, .dstBinding=0, .dstArrayElement=0, .descriptorCount=1,
+        .descriptorType=VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo=&ds_range};
+    gUpdateDescriptorSets(device, 1, &ds_write, 0, NULL);
+    gDestroyDescriptorPool(device, dp, NULL);
+
     enum { W = 67, H = 17 };
     VkImage image;
     VkImageCreateInfo image_info = {.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,

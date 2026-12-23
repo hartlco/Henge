@@ -103,7 +103,7 @@ GetPhysicalDeviceExternalBufferProperties GetPhysicalDeviceExternalFenceProperti
 GetPhysicalDeviceExternalSemaphoreProperties GetPhysicalDeviceImageFormatProperties2
 GetPhysicalDeviceFormatProperties GetPhysicalDeviceFormatProperties2 GetPhysicalDeviceImageFormatProperties
 EnumerateDeviceExtensionProperties WaitForFences WaitSemaphores
-GetPipelineCacheData CreatePipelineCache DestroyDevice MapMemory
+GetPipelineCacheData CreatePipelineCache DestroyDevice DestroyDescriptorSetLayout MapMemory
 """)
 types = {e.get('name') or e.findtext('name'): e for e in root.findall('types/type') if api(e)}
 commands = {e.get('name') or e.findtext('proto/name')[2:]: e
