@@ -10,7 +10,7 @@ The observer in this branch is off by default. It leaves every conversion
 in macOS. A guest `vImageConverterRef` can describe different color spaces,
 alpha conventions, transforms and plane arrangements for the same buffer
 sizes. Forwarding that pointer to iPadOS would be invalid. Dimensions alone
-cannot identify a color transform. Build 235 on Frontpage is unchanged.
+cannot identify a color transform. Build 235 is unchanged.
 
 ## Everyday tasks
 

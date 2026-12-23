@@ -4,10 +4,14 @@
 
 <h1 align="center">henge-ngx</h1>
 
-<p align="center">macOS on your iPhone and iPad.</p>
+<p align="center">macOS on iPhone and iPad, with an optional Omarchy Linux desktop on iPad.</p>
 
 <p align="center">
   <a href="#install">Install</a>
+  ·
+  <a href="#building">Build from source</a>
+  ·
+  <a href="docs/omarchy.md">Omarchy</a>
   ·
   <a href="docs/architecture.md">How it works</a>
   ·
@@ -20,32 +24,63 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/hartlco/henge-ngx?style=flat-square&color=2E6BFF&labelColor=111111" alt="GPL-2.0-or-later"></a>
 </p>
 
-Download macOS, install it on the device, and use it.
+henge-ngx is my fork of [Leviidev’s Henge](https://github.com/Leviidev/Henge).
+I’ve optimized it for everyday use on my **M5 iPad Pro with a Magic Keyboard**.
 
-henge-ngx is a fork of [Henge by Leviidev](https://github.com/Leviidev/Henge), who
-wrote the emulator it builds on. The fork focuses on the iPad: speed, battery life
-and everyday use. Every change keeps its original author in the git history.
+**I don’t provide prebuilt versions of the app.** If you have an Apple
+Developer account, point your coding agent at this repository on your Mac and
+ask it to [build and sign the app for your device](#building).
 
-On iPad, choose **macOS** or [**Omarchy**](docs/omarchy.md) in **Machines**.
-Omarchy runs Hyprland on Wayland, with experimental Metal acceleration for
-Vulkan, OpenGL and OpenGL ES. You can install either system first. Each has
-its own disk, and you can switch after shutting down the running guest.
+## What’s different from Henge
+
+- **[Omarchy](docs/omarchy.md)** offers a lighter alternative to macOS. You get a
+  full Linux desktop running Hyprland on Wayland with 2 GB of RAM and two virtual
+  CPUs by default. Each system has its own disk and both can access **Shared**.
+- **iPad display and input.** Choose **Retina** for native pixels or **More Space**
+  for a 1408-point-wide desktop at 2×. Map Magic Keyboard shortcuts to macOS and
+  choose between wheel steps and two-finger scrolling.
+- **Performance and battery life.** The fork [reduces duplicate disk caching](docs/performance-vs-0.3.md#what-changed-in-the-fork)
+  and lets an idle Mac sleep to save power. It saves a recovery copy so you can
+  resume the Mac if iPadOS closes the app.
+- **Tailscale.** After built-in JIT starts, henge-ngx can [reconnect Tailscale](#reconnect-tailscale-after-jit)
+  if it was connected before henge-ngx opened LocalDevVPN.
+
+## Running macOS
 
 - **Own emulator** — iOS gives apps no hypervisor, so henge-ngx runs the Mac's arm64 code through its own JIT, with its own MMU and devices. It doesn't use QEMU or Virtualization.framework.
-- **Installs on the device** — henge-ngx downloads Apple's restore image and restores it the way a Mac does. No Mac needed, and nothing is decrypted or patched.
+- **Installs on the device** — Once you’ve built and installed henge-ngx, the app downloads Apple’s restore image and installs macOS directly on your device.
 - **Graphics** — macOS draws through a virtual GPU, and henge-ngx replays its commands with Metal. Safari and Electron apps like Discord draw on it.
 - **iPad screen** — Shut down macOS, tap your Mac in **Machines** and open **Screen → Resolution**. **Retina** uses the panel’s native pixels. **More Space** gives you a 1408-point-wide desktop at 2×. On an 11-inch iPad Pro with a 2420 × 1668 panel, that means 1408 × 970 points rendered at 2816 × 1940. Text is smaller and scaling can soften fine details. Both choices work independently of iPadOS Display Zoom.
 - **Touch** — The screen is a Magic Trackpad 2: two fingers to scroll, and the Mac's own gestures work on it — three-finger swipes for Spaces and Mission Control and more. The volume buttons are its buttons: up clicks, down right-clicks, hold to drag. Esc, Tab, Control, Option and Command sit above the keyboard.
 - **Keyboard and mouse** — On iPad, a Magic Keyboard or a Bluetooth keyboard and mouse drive the Mac directly. In Settings → Keyboard, opt in to Control-Tab for the Mac app switcher, Control-Q to quit the current Mac app, or Control-Space for Spotlight.
 - **External display** — During a Mac session, connect a display with a video-capable USB-C cable or a USB-C/HDMI dock. The mode activates automatically: the monitor shows the Mac, while the iPhone or iPad keeps its trackpad and keyboard controls. Disconnect to return the image to the device. The existing guest resolution is preserved. On iOS 17–26 the same happens through an older iOS route, not yet tried on hardware; outside a Mac session the display mirrors the device. USB-C video is user-confirmed on an iPhone 17 Pro running iOS 27 (development build 0.1/2).
 - **Sharing** — Copy and paste between macOS and the device, and a shared folder that shows up in Files and on the Mac.
-- **Fits the screen** — On iPad, a new Mac gets a screen the shape of the iPad's, so there are no black bars.
 
-On an iPhone 17 Pro, macOS reaches the lock screen in about 15 seconds. Discord installs, opens in about 15 seconds, logs in and sends messages.
+In the original project’s iPhone 17 Pro tests, macOS reached the lock screen in
+about 15 seconds. Discord took about 15 seconds to open and could log in and send messages.
 
 ## Install
 
-There is no ready-made henge-ngx download yet. [Build it](#building) on a Mac, then install `henge-ngx.ipa` with SideStore or AltStore, or `henge-ngx.tipa` with TrollStore or TrollStore Lite. It needs iOS or iPadOS 17 or later, on an A14 or M1 chip or newer. The fork is developed and tested on an M5 iPad Pro with iPadOS 27; the iPhone results below come from the original project.
+[Build henge-ngx](#building) on a Mac and install it from Xcode, or sideload your
+own `henge-ngx.ipa` with SideStore or AltStore. For TrollStore or TrollStore Lite,
+use `henge-ngx.tipa`. You need iOS or iPadOS 17 or later and an A14 or M1 chip
+or newer. I test on iPadOS 27.
+
+### Omarchy on iPad
+
+If you [included Omarchy in your build](#building), open **Machines → Omarchy**
+and tap **Download & Install**. The app downloads the 1.20 GB ARM64 installer ZIP from the
+[Omarchy 4.6.1 GitHub release](https://github.com/hartlco/henge-omarchy/releases/tag/omarchy-4.6.1-1)
+and checks its size and SHA-256 checksum. Allow 10 GiB of free space for setup.
+If the download stops, tap **Resume Download** to continue.
+You can also download `Henge-Omarchy-ARM.zip` from that release and choose
+**Import Installer ZIP…**. Enable JIT and tap **Start Omarchy**.
+
+You can install either system first. Shut down the running system before switching.
+See the [Omarchy guide](docs/omarchy.md) for keyboard shortcuts, Retina settings
+and experimental Metal acceleration for Vulkan, OpenGL and OpenGL ES.
+
+### macOS
 
 - **JIT** is required: StikDebug, TrollStore (which stops at iOS 17.0), TrollStore Lite (which needs a jailbreak), a jailbreak on its own, or the StikJIT helper built into henge-ngx (iOS 26 or later).
 - **Storage:** about 43 GB free for macOS Sequoia. That's 17 GB for the download, which you can delete afterwards, and 26 GB for the Mac.
@@ -73,6 +108,7 @@ Then a Henge folder in the Mac's home folder is the same folder as Files › hen
 - For the first few minutes after you log in, macOS is busy starting up in the background, so apps open more slowly.
 - Only one Mac can start per launch. Quit henge-ngx and open it again to start another, and to start one again after restarting or shutting down macOS.
 - iPadOS keeps some keyboard shortcuts for itself, such as Command-Tab.
+- Two-finger scrolling can occasionally jump. For wheel scrolling, choose **Settings → Mouse and Trackpad → Hardware scrolling → Wheel steps**.
 - It's emulation, so it runs slower than a real Mac.
 
 ## Screenshots
@@ -92,16 +128,38 @@ Then a Henge folder in the Mac's home folder is the same folder as Files › hen
 
 ## Building
 
-On a Mac with Xcode 27 or later and `xcodegen`. henge-ngx takes StikJIT, on-device pairing, libslirp and glib from a built [Husk](https://github.com/Leviidev/Husk) checkout at `~/Documents/Coding/Husk` (set `HUSK` to use another path):
+Sign in to Xcode with your Apple Developer account, open this repository in
+your coding agent on the Mac, and ask it to build the app.
+
+> Read `README.md` and `ios/README.md`. Build henge-ngx for my iPad with both macOS
+> and Omarchy. Use my Xcode development team and a unique bundle identifier.
+> Sign the app and its JIT helper, then verify both signatures and check that
+> the app includes `Omarchy/installer.json`.
+
+### Manual build
+
+Use Xcode 27 or later and `xcodegen`. The app takes StikJIT,
+on-device pairing, libslirp and glib from a built [Husk](https://github.com/Leviidev/Husk)
+checkout at `~/Documents/Coding/Husk`. Set `HUSK` to use another path.
+
+A clean checkout builds the macOS option only. **To include Omarchy**, first run
+`bash tools/arch/build.sh` from the repository root on an Apple silicon Mac with
+Docker and an arm64 Linux builder. This builds the [display support](docs/omarchy.md#building-and-testing).
+The guest installer downloads separately when you choose it in the app.
+
+Prepare the dependencies from the repository root.
 
 ```bash
 ios/scripts/fetch_deps.sh
 tools/build_ios_restore.sh
 make ios-lib
-ios/scripts/package_ipa.sh
 ```
 
-That produces `~/Desktop/henge-ngx.ipa`, and `package_ipa.sh --trollstore` writes `henge-ngx.tipa`.
+- **Install from Xcode.** Run `xcodegen generate` in `ios`, open `Henge.xcodeproj`,
+  set your development team and `HENGE_BUNDLE_IDENTIFIER`, then run the Henge scheme
+  on your device. See the [iOS build notes](ios/README.md) for signing and entitlements.
+- **Package for sideloading.** Run `ios/scripts/package_ipa.sh` from the repository
+  root to create `~/Desktop/henge-ngx.ipa`. Pass `--trollstore` for `henge-ngx.tipa`.
 
 `make` builds the engine for the Mac, `build/hengevm`, and `make test` runs its tests.
 
