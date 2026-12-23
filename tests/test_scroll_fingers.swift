@@ -13,6 +13,20 @@ func henge_vm_scroll_pair(_ id: Int32, _ phase: Int32, _ left: Int32, _ right: I
 
 @main
 struct ScrollTests {
+    private static func checkRelease(_ contacts: ArraySlice<Contact>, held: Bool = false) {
+        let tail = Array(contacts.suffix(4))
+        precondition(tail.map(\.phase) == [1, 1, 1, 2])
+        let lastMove = tail[0]
+        for sample in tail.dropFirst() {
+            precondition(sample.id == lastMove.id && sample.left == lastMove.left &&
+                         sample.right == lastMove.right && sample.y == lastMove.y)
+        }
+        precondition(tail[1].ms - lastMove.ms >= 49)
+        precondition((19...21).contains(tail[2].ms - tail[1].ms))
+        let liftDelay = tail[3].ms - tail[2].ms
+        precondition(held ? liftDelay >= 30 : (9...11).contains(liftDelay))
+    }
+
     static func testWheel() {
         var wheel = ScrollWheel()
         for i in 0..<3 {
@@ -44,22 +58,66 @@ struct ScrollTests {
         print("Wheel: \(steps) one-notch steps for 120 samples in one second; burst, reversal, speed and idle reset passed")
     }
 
+    private static func testPauseWithFingersDown() {
+        var clock = 500.0
+        let fingers = ScrollFingers(now: { clock })
+        fingers.setGestureActive(true)
+        fingers.move(dx: 0, dy: 90, at: clock)
+        clock += 0.001
+        fingers.tick()
+        clock += 0.200
+        fingers.tick()
+        precondition(reports.map(\.phase) == [0, 1, 1, 1])
+        precondition(reports.suffix(3).allSatisfy { $0.y == reports[1].y })
+
+        // Even a long pause leaves the same fingers down, with no drift.
+        clock += 2
+        fingers.tick()
+        precondition(reports.count == 4)
+        fingers.move(dx: 0, dy: -12, at: clock)
+        clock += 0.001
+        fingers.tick()
+        precondition(reports.count == 5 && reports[4].phase == 1)
+        precondition(reports[4].id == reports[0].id && reports[4].y == reports[1].y - 12)
+
+        // The pan ends after a pause while the main queue is still busy.
+        clock += 0.300
+        fingers.setGestureActive(false)
+        fingers.tick()
+        checkRelease(reports[...], held: true)
+        precondition(reports.last!.ms == UInt32(clock * 1000))
+        reports.removeAll()
+
+        // A forced end (disconnect or session exit) also clears the hold.
+        fingers.setGestureActive(true)
+        fingers.end()
+        fingers.move(dx: 40, dy: 0, at: clock)
+        clock += 0.001
+        fingers.tick()
+        clock += 0.110
+        fingers.tick()
+        checkRelease(reports[...])
+        reports.removeAll()
+    }
+
     static func main() {
         testWheel()
+        testPauseWithFingersDown()
         var clock = 100.0
         let fingers = ScrollFingers(now: { clock })
         // 30 Hz with a zero between samples is one slow swipe, even on a busy main queue.
         for i in 0..<30 {
             clock = 100 + Double(i) / 30
             fingers.move(dx: 0, dy: 34, at: clock)
-            fingers.releaseSoon(at: clock + 0.001)
+            fingers.move(dx: 0, dy: 0, at: clock + 0.001)
             clock += 0.002
             fingers.tick()
         }
         clock += 0.110
         fingers.tick()
-        precondition(reports.map(\.phase) == [0] + Array(repeating: Int32(1), count: 30) + [2])
+        precondition(reports.map(\.phase) == [0] + Array(repeating: Int32(1), count: 32) + [2])
         precondition(reports[30].y - reports[0].y == 1020)
+        checkRelease(reports[...])
 
         // Both axes of each hardware sample arrive separately. At the edge the
         // guest sees a stationary pair before a lift, and a fresh pair before motion.
@@ -68,7 +126,7 @@ struct ScrollTests {
             clock = 200 + Double(i) / 120
             fingers.move(dx: 0, dy: 88, at: clock)
             fingers.move(dx: 12, dy: 0, at: clock)
-            fingers.releaseSoon(at: clock)
+            fingers.move(dx: 0, dy: 0, at: clock)
             clock += 0.001
             fingers.tick()
         }
@@ -108,7 +166,32 @@ struct ScrollTests {
         fingers.move(dx: 0, dy: 800, at: clock)
         clock += 0.150
         fingers.tick()
-        precondition(reports.map(\.phase) == [0, 1, 1, 2])
+        precondition(reports.map(\.phase) == [0, 1, 1, 1, 1, 2])
+        checkRelease(reports[...])
+
+        // A fast final movement followed immediately by an axis reset used
+        // to lift at the movement timestamp, even after 100 ms of silence.
+        reports.removeAll()
+        clock = 400
+        fingers.move(dx: 0, dy: 120, at: clock)
+        fingers.move(dx: 0, dy: 0, at: clock)
+        clock += 0.001
+        fingers.tick()
+        clock = 400.051
+        fingers.tick()
+        precondition(reports.map(\.phase) == [0, 1, 1])
+        clock = 400.071
+        fingers.tick()
+        precondition(reports.map(\.phase) == [0, 1, 1, 1])
+        // The next swipe arrives before a delayed lift timer gets to run.
+        clock = 400.100
+        fingers.move(dx: 0, dy: -60, at: clock - 0.020)
+        checkRelease(reports[...])
+        clock += 0.001
+        fingers.tick()
+        precondition(reports.count == 7 && reports[5].phase == 0 && reports[5].id != reports[4].id)
+        precondition(reports[5].ms > reports[4].ms + 1 && reports[6].y - reports[5].y == -60)
+        fingers.end()
 
         // Drive the real one-shot main-queue timer through motion, lift, and restart.
         reports.removeAll()
@@ -117,7 +200,9 @@ struct ScrollTests {
             live.move(dx: 16, dy: 0, at: CACurrentMediaTime())
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.18))
         }
-        precondition(reports.map(\.phase) == [0, 1, 2, 0, 1, 2])
-        print("One gesture at 30 Hz; 150 two-axis samples at 120 Hz; burst travel \(burstTravel) units; reversal, delayed delivery and timer restart passed")
+        precondition(reports.map(\.phase) == [0, 1, 1, 1, 2, 0, 1, 1, 1, 2])
+        checkRelease(reports.prefix(5))
+        checkRelease(reports.suffix(5))
+        print("One gesture at 30 Hz; 150 two-axis samples at 120 Hz; burst travel \(burstTravel) units; reversal, stationary release, delayed delivery and timer restart passed")
     }
 }

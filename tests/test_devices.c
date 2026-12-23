@@ -162,6 +162,24 @@ static void test_scroll_pair(void) {
     check("touchscreen release delivered", x->tp_reports[(first + 9) % HV_TP_REPORTS][33] >> 5, 7);
     hv_xhci_scroll_pair(x, 12, 2, 1030, 2130, 2040, 1260);
     x->tp_rhead = x->tp_rtail;
+
+    /* A busy guest must still see the end of motion, then a pause in place.
+       Coalescing all three into one position makes the release look fast. */
+    first = x->tp_rtail;
+    hv_xhci_scroll_pair(x, 14, 0, 2000, 3100, 1000, 1300);
+    hv_xhci_scroll_pair(x, 14, 1, 2000, 3100, 1080, 1308);
+    hv_xhci_scroll_pair(x, 14, 1, 2000, 3100, 1160, 1316);
+    hv_xhci_scroll_pair(x, 14, 1, 2000, 3100, 1240, 1324);
+    hv_xhci_scroll_pair(x, 14, 1, 2000, 3100, 1240, 1374);
+    hv_xhci_scroll_pair(x, 14, 1, 2000, 3100, 1240, 1394);
+    hv_xhci_scroll_pair(x, 14, 2, 2000, 3100, 1240, 1404);
+    const uint32_t paused[] = {1300, 1308, 1324, 1374, 1394, 1404, 1405};
+    check("queued scroll preserves pause", x->tp_rtail - first, 7);
+    for (unsigned i = 0; i < 7; i++) {
+        const uint8_t *r = x->tp_reports[(first + i) % HV_TP_REPORTS];
+        check("paused scroll timestamps", (r[9] >> 3) | r[10] << 5 | r[11] << 13, paused[i]);
+    }
+    x->tp_rhead = x->tp_rtail;
 }
 
 static uint32_t rd32(uint64_t pa) {

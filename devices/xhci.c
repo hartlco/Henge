@@ -1189,7 +1189,14 @@ static void tp_queue(HvXhci *x, uint32_t ts_ms, int scroll_move) {
     unsigned queued = x->tp_rtail - x->tp_rhead;
     /* The positions are absolute. If the guest falls behind, keep the first unread
        move and update the second to the latest sample, including its timestamp.
-       A touch, button, landing or lift always starts a new sequence. */
+       A touch, button, landing or lift always starts a new sequence. Keep
+       the first stationary report too: overwriting the final motion with
+       it loses the pause before lift. Finger data starts after the header. */
+    if (scroll_move && queued && x->tp_scroll_moves) {
+        unsigned prev = (x->tp_rtail - 1) % HV_TP_REPORTS;
+        if (x->tp_rlen[prev] == len && !memcmp(r + 12, x->tp_reports[prev] + 12, (size_t)len - 12))
+            scroll_move = 0;
+    }
     if (!scroll_move) x->tp_scroll_moves = 0;
     unsigned slot;
     if (scroll_move && queued >= 2 && x->tp_scroll_moves == 2) {

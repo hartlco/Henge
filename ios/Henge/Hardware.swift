@@ -204,6 +204,7 @@ final class HardwareMouse {
     private var archButtons: UIEvent.ButtonMask = []
     private var wheel = ScrollWheel()
     private let scrollFingers = ScrollFingers()
+    private var loggedContinuousScroll = false
     /// Wheel steps: the scroll's travel since it started (GameController units), and while it goes sideways, until
     /// when two fingers carry it.
     private var sideways = (x: Float(0), y: Float(0), at: TimeInterval(0), until: TimeInterval(0), scrolls: 0)
@@ -220,6 +221,7 @@ final class HardwareMouse {
 
     func start(forLinux: Bool = false) {
         guard observers.isEmpty else { PointerLock.set(archPointer == nil || captureArch); return }
+        loggedContinuousScroll = false
         archPointer = forLinux ? .inactive : nil
         captureArch = false
         let defaults = UserDefaults.standard
@@ -364,11 +366,11 @@ final class HardwareMouse {
         // Each axis callback identifies the delta that actually belongs to this sample.
         input.scroll.xAxis.valueChangedHandler = { [weak self, weak input] _, value in
             guard let input else { return }
-            self?.scrolled(dx: 0, dy: value, time: input.lastEventTimestamp, stopped: value == 0 && input.scroll.yAxis.value == 0)
+            self?.scrolled(dx: 0, dy: value, time: input.lastEventTimestamp)
         }
         input.scroll.yAxis.valueChangedHandler = { [weak self, weak input] _, value in
             guard let input else { return }
-            self?.scrolled(dx: value, dy: 0, time: input.lastEventTimestamp, stopped: value == 0 && input.scroll.xAxis.value == 0)
+            self?.scrolled(dx: value, dy: 0, time: input.lastEventTimestamp)
         }
     }
 
@@ -457,7 +459,17 @@ final class HardwareMouse {
         scrollScale = newScale
     }
 
-    private func scrolled(dx: Float, dy: Float, time: TimeInterval, stopped: Bool) {
+    func trackpadScrollActive(_ active: Bool) {
+        guard !observers.isEmpty, archPointer == nil, twoFingerScroll else { return }
+        if active, !loggedContinuousScroll {
+            HengeLog.log("input", "hardware scrolling: UIKit continuous gesture detected")
+            loggedContinuousScroll = true
+        }
+        scrollFingers.setGestureActive(active)
+    }
+
+    private func scrolled(dx: Float, dy: Float, time: TimeInterval) {
+        guard dx != 0 || dy != 0 else { return }
         let now = CACurrentMediaTime()
         if let archPointer {
             guard archPointer == .relative else { return }
@@ -466,20 +478,16 @@ final class HardwareMouse {
             return
         }
         if twoFingerScroll || now < sideways.until {
-            if dx != 0 || dy != 0 { sideways.until = twoFingerScroll ? 0 : now + 0.25 }
-            if stopped {
-                scrollFingers.releaseSoon(at: time)
-            } else {
-                // The host reports content motion. Guest fingers move in the opposite direction.
-                scrollFingers.move(dx: dx * -40 * scrollScale, dy: dy * -40 * scrollScale, at: time)
-            }
+            sideways.until = twoFingerScroll ? 0 : now + 0.25
+            // The host reports content motion. Guest fingers move in the opposite direction.
+            scrollFingers.move(dx: dx * -40 * scrollScale, dy: dy * -40 * scrollScale, at: time)
             return
         }
         // Wheel steps can't go sideways: macOS's driver for the virtio mouse reads its vertical wheel only. A scroll
         // that goes more sideways than up or down is carried by two fingers on the guest's trackpad instead, both
         // ways, until it stops for a moment.
         if now - sideways.at >= 0.1 { sideways.x = 0; sideways.y = 0 }
-        if dx != 0 || dy != 0 { sideways.at = now }
+        sideways.at = now
         sideways.x += dx
         sideways.y += dy
         if abs(sideways.x) >= 4 && abs(sideways.x) > abs(sideways.y) {

@@ -12,13 +12,13 @@ final class ScrollFingers {
     private var timer: DispatchSourceTimer?
     private var deadline: TimeInterval?
     private var lastInput: TimeInterval?
-    private var stoppedAt: TimeInterval?
     private var pendingX = 0.0, pendingY = 0.0
     private var sampleTime: TimeInterval?
     private var lastDelivery: TimeInterval?
     private var lastStamp: TimeInterval?
     private var id: Int32 = 14
     private var down = false
+    private var gestureActive = false
     private var x: Float = 0, y: Float = 0
     private var stationarySince: TimeInterval?
 
@@ -26,25 +26,33 @@ final class ScrollFingers {
 
     deinit { timer?.cancel() }
 
+    /// GameController gives us motion. When UIKit also sees a continuous
+    /// scroll, its gesture can stay active across pauses in that motion.
+    func setGestureActive(_ active: Bool) {
+        guard active != gestureActive else { return }
+        let time = now()
+        if let lastInput, time >= lastInput + Self.quiet {
+            // Finish any overdue timer work with the previous gesture state.
+            settle(after: lastInput, through: time)
+        }
+        gestureActive = active
+        if !active, down, lastInput == nil { end(at: time) }
+    }
+
     func move(dx: Float, dy: Float, at time: TimeInterval) {
         guard dx.isFinite, dy.isFinite, dx != 0 || dy != 0 else { return }
         let arrival = now()
-        if let lastInput, arrival - lastInput >= Self.quiet { end(at: stoppedAt ?? arrival) }
+        if let lastInput, arrival >= lastInput + Self.quiet {
+            // A new gesture can beat the release timer on a busy main queue.
+            settle(after: lastInput, through: arrival)
+        }
         lastInput = arrival
-        stoppedAt = nil
         pendingX += Double(dx)
         pendingY += Double(dy)
         // A delayed batch gets one current report. A fresh sample keeps its hardware timestamp.
         let stamp = time.isFinite ? min(arrival, max(arrival - Self.frame, time)) : arrival
         sampleTime = max(sampleTime ?? stamp, stamp)
         schedule(at: max((lastDelivery ?? arrival - Self.frame) + Self.frame, arrival + 0.001))
-    }
-
-    func releaseSoon(at time: TimeInterval) {
-        guard let lastInput, stoppedAt == nil else { return }
-        // The axes also return to zero between reports during a continuous swipe.
-        // Use the first zero as the lift timestamp only after the input stays quiet.
-        stoppedAt = time.isFinite ? min(now(), max(lastInput, time)) : lastInput
     }
 
     private func schedule(at time: TimeInterval) {
@@ -63,11 +71,7 @@ final class ScrollFingers {
         deadline = nil
         guard let lastInput else { return }
         let delivery = now()
-        if delivery - lastInput >= Self.quiet {
-            end(at: stoppedAt ?? delivery)
-            return
-        }
-        if let sampleTime {
+        if delivery < lastInput + Self.quiet, let sampleTime {
             let earliest = (lastDelivery ?? delivery - Self.frame) + Self.frame
             if delivery + 0.000_001 < earliest {
                 schedule(at: earliest)
@@ -89,7 +93,39 @@ final class ScrollFingers {
             lastDelivery = delivery
             lastStamp = stamp
         }
-        schedule(at: lastInput + Self.quiet)
+        settle(after: lastInput, through: delivery)
+    }
+
+    // The axes also return to zero between samples of a continuous swipe.
+    // Once motion goes quiet, show macOS fingers at rest before lifting them.
+    private func settle(after input: TimeInterval, through time: TimeInterval) {
+        if down {
+            for delay in [0.050, 0.070] {
+                let stamp = input + delay
+                if time < stamp {
+                    schedule(at: stamp)
+                    return
+                }
+                guard let lastStamp, stamp - lastStamp >= Self.frame else { continue }
+                send(phase: 1, time: stamp)
+                self.lastStamp = stamp
+                lastDelivery = time
+            }
+        }
+        if time < input + Self.quiet {
+            schedule(at: input + Self.quiet)
+        } else if gestureActive {
+            // Leave both contacts at rest until the pan ends or motion
+            // resumes. No repeating timer or delayed movement while held.
+            lastInput = nil
+            sampleTime = nil
+            pendingX = 0
+            pendingY = 0
+        } else {
+            // Leave room for both USB lift reports and a new pair landing up
+            // to two frames before the next hardware callback.
+            end(at: input + 0.080)
+        }
     }
 
     func end(at time: TimeInterval? = nil) {
@@ -97,8 +133,8 @@ final class ScrollFingers {
         if down { lift(stamp) }
         timer?.schedule(deadline: .distantFuture)
         deadline = nil
+        gestureActive = false
         lastInput = nil
-        stoppedAt = nil
         sampleTime = nil
         pendingX = 0
         pendingY = 0

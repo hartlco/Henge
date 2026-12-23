@@ -36,6 +36,7 @@ struct Trackpad: UIViewRepresentable {
         private var travelled: CGFloat = 0
         private var mostFingers = 0
         private var touchesLogged = 0
+        private var scrolling = false
 
         /* Touchscreen-mode clicking. */
         private var holding = false
@@ -48,6 +49,28 @@ struct Trackpad: UIViewRepresentable {
             isMultipleTouchEnabled = true
             backgroundColor = .clear
             addInteraction(UIPointerInteraction(delegate: self))
+            // Only observe the lifetime of a hardware trackpad scroll.
+            // GameController remains the single source of movement.
+            let scroll = UIPanGestureRecognizer(target: self, action: #selector(trackpadScroll(_:)))
+            scroll.allowedTouchTypes = []
+            scroll.allowedScrollTypesMask = .continuous
+            scroll.cancelsTouchesInView = false
+            addGestureRecognizer(scroll)
+        }
+
+        @objc private func trackpadScroll(_ gesture: UIPanGestureRecognizer) {
+            let active = gesture.state == .began || gesture.state == .changed
+            guard active != scrolling else { return }
+            scrolling = active
+            HardwareMouse.shared.trackpadScrollActive(active)
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window == nil, scrolling {
+                scrolling = false
+                HardwareMouse.shared.trackpadScrollActive(false)
+            }
         }
 
         /// Over the Mac there is only the Mac's pointer, if iPadOS hasn't locked its own away.
