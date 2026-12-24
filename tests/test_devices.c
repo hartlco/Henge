@@ -8,11 +8,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "exception.h"
 #include "pvg_lite.h"
 #include "sysreg.h"
 #include "vmapple.h"
 
 DECLARE_PROGRAM(p_timer_irq);
+DECLARE_PROGRAM(p_unmask_irq);
+DECLARE_PROGRAM(p_unmask_fiq);
 DECLARE_PROGRAM(p_elapsed_timer);
 DECLARE_PROGRAM(p_timer_poll);
 DECLARE_PROGRAM(p_timer_wfe);
@@ -1749,6 +1752,18 @@ static void test_guest_programs(void) {
         failures++;
     }
 
+    /* A pending interrupt must reach the dispatcher even with a warm chain to the next DAIFSet. */
+    static const TestProgram unmask[] = {TEST_PROGRAM(p_unmask_irq), TEST_PROGRAM(p_unmask_fiq)};
+    for (unsigned i = 0; i < sizeof unmask / sizeof unmask[0]; i++) {
+        if (run_jit(&m, &unmask[i], &init, &cpu, NULL) == 0) {
+            check("masked timer pending before unmask", cpu.x[11], i ? HV_PSTATE_F : HV_PSTATE_I);
+            check(unmask[i].name, cpu.x[21], 1);
+            check("unmasked interrupt is the timer", cpu.x[20], 27);
+            check("timer line clear after handler", cpu.x[12], 0);
+            check("no stray exceptions on unmask", cpu.x[23], 0);
+        } else failures++;
+    }
+
     /* A masked timer interrupt seen by polling ISR_EL1, with no tick in between. */
     static const TestProgram poll = TEST_PROGRAM(p_timer_poll), wfe = TEST_PROGRAM(p_timer_wfe), stream = TEST_PROGRAM(p_wfe_stream);
     memset(&init, 0, sizeof init);
@@ -1878,6 +1893,63 @@ static void test_gic_routing(void) {
     m.icc_write(&m, &cpu, ICC_EOIR1, 27);
     hv_gicv3_set_ppi(board.gic, 0, 27, 0);
     check("first CPU's timer line clears", m.percpu[0].irq_line, 0);
+}
+
+/* The second CPU from test_gic_routing has its virtual timer enabled in the GIC. */
+static void test_isr_spin(void) {
+    HvCpu *c = m.cpus[1];
+    const uint32_t isr = 0xd538c100; /* mrs x0, isr_el1 */
+    FILE *log = tmpfile();
+    int saved = dup(STDERR_FILENO), interval = m.stats_interval;
+    if (!log || saved < 0 || dup2(fileno(log), STDERR_FILENO) < 0) exit(1);
+    c->cntv_ctl = 1;
+    c->timer_due = m.timer_tick(&m, c);
+    m.stats_interval = 0;
+    for (int i = 0; i < 2048; i++) hv_sysreg_mrs(c, isr, 0x1000);
+    m.stats_interval = 1;
+    uint64_t waits = c->pc_state->stats.isr_waits;
+    for (int i = 0; i < 1023; i++) {
+        hv_sysreg_mrs(c, isr, 0x2000);
+        hv_sysreg_mrs(&cpu, isr, 0x3000); /* another CPU's empty reads cannot end this burst */
+    }
+    hv_sysreg_mrs(c, isr, 0x2004); /* only the threshold read should be reported */
+    for (int i = 0; i < 2048; i++) hv_sysreg_mrs(c, isr, 0x2008);
+    check("pending ISR reads never wait", c->pc_state->stats.isr_waits, waits);
+    c->daif &= ~HV_PSTATE_I;
+    check("diagnostic left timer IRQ pending", hv_check_interrupts(c), 1);
+    hv_sysreg_mrs(c, isr, 0x4000);
+    check("interrupt restarts the pending count", c->pc_state->isr_pending, 1);
+    /* A second run immediately after the interrupt belongs to the same burst. */
+    for (int i = 0; i < 1024; i++) hv_sysreg_mrs(c, isr, 0x4000);
+    c->cntv_ctl = 0;
+    c->timer_due = m.timer_tick(&m, c);
+    hv_sysreg_mrs(c, isr, 0x5000);
+    check("empty read between bursts", c->x[0], 0);
+    /* Start a separate burst with a group 0 timer, as on a Mac. */
+    c->pc_state->isr_last_spin -= HV_CNTFRQ;
+    wr32(VMAPPLE_GIC_DIST, 3);
+    wr32(VMAPPLE_GIC_REDIST + 0x20000 + 0x10000 + 0x80, 1u << 5);
+    m.icc_write(&m, c, ICC(3, 0, 12, 12, 6), 1);
+    m.icc_write(&m, c, ICC_PMR, 0xf0);
+    c->daif &= ~HV_PSTATE_I;
+    c->cntv_ctl = 1;
+    c->timer_due = m.timer_tick(&m, c);
+    for (int i = 0; i < 1024; i++) hv_sysreg_mrs(c, isr, 0x6000);
+    check("diagnostic left timer FIQ pending", c->pc_state->fiq_line, 1);
+    c->cntv_ctl = 0;
+    c->timer_due = m.timer_tick(&m, c);
+    m.stats_interval = interval;
+    fflush(stderr);
+    if (dup2(saved, STDERR_FILENO) < 0) exit(1);
+    close(saved);
+    rewind(log);
+    char line[512];
+    check("one report on the spinning CPU", fgets(line, sizeof line, log) && strstr(line, "ISR_EL1 spin: cpu 1 pc 2004, 1024 pending reads") &&
+          strstr(line, "IRQ=1 FIQ=0 DAIF=0x3c0 PMR=0xff INTID=27") && strstr(line, "CNTV_CVAL=0 CNTV_CTL=0x5"), 1);
+    check("second burst reports FIQ", fgets(line, sizeof line, log) && strstr(line, "cpu 1 pc 6000") &&
+          strstr(line, "IRQ=0 FIQ=1 DAIF=0x340 PMR=0xf0 INTID=27"), 1);
+    check("no repeat reports", fgets(line, sizeof line, log) == NULL, 1);
+    fclose(log);
 }
 
 static void test_gic_private_sources(void) {
@@ -2056,6 +2128,7 @@ int main(void) {
     check("gpio power pin reads low", rd32(VMAPPLE_GPIO + (pwr << 2)), 0);
     test_guest_programs();
     test_gic_routing();
+    test_isr_spin();
     test_gic_private_sources();
     test_gpu_task_pages();
     test_scroll_pair();

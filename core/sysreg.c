@@ -286,6 +286,47 @@ static int is_pauth_key(uint32_t reg) {
            ((reg >> 3) & 15) <= 3;
 }
 
+/* Keep the GIC lookups and the large fprintf stack frame off the ordinary MRS path. */
+static void __attribute__((cold, noinline)) report_isr_spin(HvCpu *cpu, uint64_t pc, uint64_t lines) {
+    HvPerCpu *p = cpu->pc_state;
+    /* A spinning CPU can still take hundreds of interrupts a second. Group runs
+       less than a second apart so a single episode cannot flood the log. */
+    uint64_t now = counter(), last = p->isr_last_spin;
+    p->isr_last_spin = now;
+    if (last && now - last < HV_CNTFRQ) return;
+
+    /* HPPIR observes the pending interrupt without acknowledging it. */
+    HvMachine *m = cpu->m;
+    if (!m->icc_read) return;
+    uint64_t virt = now - cpu->cntvoff;
+    uint32_t hppir = lines & HV_PSTATE_F ? R(3, 0, 12, 8, 2) : R(3, 0, 12, 12, 2);
+    uint64_t id = m->icc_read(m, cpu, hppir);
+    uint64_t pmr = m->icc_read(m, cpu, R(3, 0, 4, 6, 0));
+    fprintf(stderr, "hengevm: ISR_EL1 spin: cpu %u pc %llx, %u pending reads without an interrupt, "
+                    "IRQ=%u FIQ=%u DAIF=%#llx PMR=%#llx INTID=%llu "
+                    "CNTVCT=%llu CNTV_CVAL=%llu CNTV_CTL=%#llx CNTPCT=%llu CNTP_CVAL=%llu CNTP_CTL=%#llx\n",
+            cpu->index, pc, p->isr_pending, !!(lines & HV_PSTATE_I), !!(lines & HV_PSTATE_F), cpu->daif, pmr, id,
+            virt, cpu->cntv_cval, timer_ctl(cpu->cntv_ctl, cpu->cntv_cval, virt),
+            now, cpu->cntp_cval, timer_ctl(cpu->cntp_ctl, cpu->cntp_cval, now));
+}
+
+/* Use the existing interrupt count so delivery needs no extra work. Stop counting
+   at the first report until an empty read or an interrupt on this CPU. */
+static void check_isr_spin(HvCpu *cpu, uint64_t pc, uint64_t lines) {
+    enum { threshold = 1024 };
+    HvPerCpu *p = cpu->pc_state;
+    if (!lines) {
+        p->isr_pending = 0;
+        return;
+    }
+    if (p->isr_interrupts != p->stats.interrupts) {
+        p->isr_pending = 0;
+        p->isr_interrupts = p->stats.interrupts;
+    }
+    if (p->isr_pending == threshold) return;
+    if (++p->isr_pending == threshold) report_isr_spin(cpu, pc, lines);
+}
+
 int hv_sysreg_mrs(HvCpu *cpu, uint32_t insn, uint64_t pc) {
     uint32_t reg = (insn >> 5) & 0xffff;
     int rt = insn & 0x1f;
@@ -293,9 +334,12 @@ int hv_sysreg_mrs(HvCpu *cpu, uint32_t insn, uint64_t pc) {
     uint64_t v;
     if (is_pauth_key(reg)) v = 0;
     else if (read_reg(cpu, reg, &v) != 0) return undefined(cpu, pc);
-    if (reg == R(3, 0, 12, 1, 0) && !v) { /* ISR_EL1, nothing pending: xnu polling in its idle path */
-        hv_isr_poll_wait(cpu);
-        read_reg(cpu, reg, &v);
+    if (reg == R(3, 0, 12, 1, 0)) { /* ISR_EL1 */
+        if (!v) { /* xnu polling in its idle path */
+            hv_isr_poll_wait(cpu);
+            read_reg(cpu, reg, &v);
+        }
+        if (cpu->m->stats_interval && cpu->pc_state) check_isr_spin(cpu, pc, v);
     }
     if (cpu->m->log >= 3)
         fprintf(stderr, "mrs S%u_%u_C%u_C%u_%u = %llx pc %llx el%u\n", reg >> 14, (reg >> 11) & 7, (reg >> 7) & 15,

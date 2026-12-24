@@ -263,6 +263,9 @@ typedef struct HvPerCpu {
        clears it when print_stats has read it (reg_site_gen), so a site that goes quiet leaves. */
     struct HvRegSite *reg_sites;
     uint32_t reg_site_gen;
+    uint32_t isr_pending;        /* consecutive pending ISR_EL1 reads, capped at the reporting threshold */
+    uint64_t isr_interrupts;     /* stats.interrupts at the last such read */
+    uint64_t isr_last_spin;      /* counter when the last run reached the threshold */
     int qos_have;                /* HV_QOS_FAST or HV_QOS_SLOW: the class this CPU's thread last asked for */
     /* --stats: which guest process this CPU was running at its ticks (hv_proc_sample), started afresh like reg_sites. */
     struct HvProcSample *procs;  /* written by the sampling thread (hv_proc_sample_all), read by print_stats */

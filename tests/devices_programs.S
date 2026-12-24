@@ -8,7 +8,7 @@
     .globl _devices_programs_finish
 _devices_programs_begin:
 
-// IRQ at 0x280 acknowledges, masks the timer, and EOIs. Anything else records
+// IRQ at 0x280 and FIQ at 0x300 acknowledge, mask the timer, and EOI. Anything else records
 // ESR in x23 and skips the instruction.
     .p2align 11
 dvectors:
@@ -27,7 +27,14 @@ dvectors:
     msr cntv_ctl_el0, x22
     msr icc_eoir1_el1, x20
     eret
-    .rept 10
+    .p2align 7
+    mrs x20, icc_iar0_el1
+    add x21, x21, #1
+    mov x22, #3
+    msr cntv_ctl_el0, x22
+    msr icc_eoir0_el1, x20
+    eret
+    .rept 9
     .p2align 7
     mrs x23, esr_el1
     mrs x24, elr_el1
@@ -106,6 +113,52 @@ END p_timer_irq
     mov x2, #1
     msr icc_igrpen1_el1, x2
 .endm
+
+// As in the Mac's idle path, a group 0 timer is pending at DAIFClr #7.
+// Translate the next instruction first so a chainable exit could link to
+// it at translation time. Only one instruction boundary allows the FIQ.
+PROGRAM p_unmask_fiq
+    timer_ppi_setup
+    str wzr, [x1, #0x80]            // IGROUPR0
+    mov x2, #1
+    msr icc_igrpen0_el1, x2
+    mov x20, #0
+    mov x21, #0
+    mov x10, #0
+    b 3f
+2:  msr daifclr, #7
+3:  msr daifset, #7
+    cbnz x10, 4f
+    msr cntv_tval_el0, xzr
+    mov x10, #1
+    msr cntv_ctl_el0, x10
+    mrs x11, isr_el1
+    b 2b
+4:  mrs x12, isr_el1
+    msr cntv_ctl_el0, xzr
+END p_unmask_fiq
+
+// MSR DAIF, Xt with a group 1 timer. The first write leaves IRQ masked,
+// so the dispatcher can link a chainable exit. The second unmasks it.
+PROGRAM p_unmask_irq
+    timer_ppi_setup
+    mov x10, #1
+    mov x20, #0
+    mov x21, #0
+    msr cntv_tval_el0, xzr
+    msr cntv_ctl_el0, x10
+    mrs x11, isr_el1
+    mrs x12, daif
+    bic x13, x12, #0x80
+    b 2f
+2:  msr daif, x12
+    msr daifset, #2
+    cmp x12, x13
+    mov x12, x13
+    b.ne 2b
+    mrs x12, isr_el1
+    msr cntv_ctl_el0, xzr
+END p_unmask_irq
 
 // xnu's idle wait when its next timer is too close to sleep for: interrupts
 // masked, polling ISR_EL1 in a loop of chained blocks that never reaches the

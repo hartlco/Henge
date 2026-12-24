@@ -43,7 +43,7 @@ typedef struct {
     uint8_t cold; /* the instruction is in the cold part */
 } LitFix;
 
-enum { OOL_EXIT, OOL_SLOW, OOL_SYS, OOL_MRS, OOL_MSR, OOL_GROUP, OOL_CHECK };
+enum { OOL_EXIT, OOL_DISPATCH, OOL_SLOW, OOL_SYS, OOL_MRS, OOL_MSR, OOL_GROUP, OOL_CHECK };
 
 typedef struct {
     uint32_t at;        /* the branch that jumps here */
@@ -379,10 +379,9 @@ static void put_exit(Emit *e, uint64_t target) {
    so the chain stays correct across page-table changes. Other pages go through
    the indirect-branch cache. */
 /* plain: an ordinary branch, not an exit that synchronises (ISB, a system
-   register write, an interrupt let through). One going forward (to a higher
-   address than the branch) skips the exit_req check: blocks only run forward
-   that way, so any loop of chained blocks still has a checked edge, and a CPU
-   asked to leave reaches one soon. */
+   register write). One going forward (to a higher address than the branch)
+   skips the exit_req check. Every loop of chained blocks still has a checked
+   edge, and a CPU asked to leave reaches one soon. */
 static int check_exits_always(void) {
     static int v = -1; /* HV_EXIT_CHECKS: check on every exit (debugging) */
     if (v < 0) v = getenv("HV_EXIT_CHECKS") != NULL;
@@ -1782,7 +1781,7 @@ static int translate_msr_inline(Emit *e, uint32_t insn, uint64_t pc) {
             put(e, LDR_X(7, 28, HV_CPU_LINES_PTR));
             put(e, LDR_X(7, 7, 0));                                                  /* irq and fiq lines */
             put(e, CBNZ_X(7));
-            put_ool(e, (Ool){.kind = OOL_EXIT, .pc = pc + 4});
+            put_ool(e, (Ool){.kind = OOL_DISPATCH, .pc = pc + 4});
         }
         return 1;
     }
@@ -2212,7 +2211,7 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
                 /* An interrupt this let through is taken before the next instruction. */
                 put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 6); /* ldr w6, [x28, #exit_req] */
                 put(e, 0x35000000u | 6);                                         /* cbnz w6, out of line */
-                put_ool(e, (Ool){.kind = OOL_EXIT, .pc = pc + 4});
+                put_ool(e, (Ool){.kind = OOL_DISPATCH, .pc = pc + 4});
                 return 0;
             }
             if (!imm_form && reg == SR(3, 0, 4, 2, 0) && (e->flags & HV_BLOCK_EL1) && !e->no_ijc) {
@@ -2390,9 +2389,13 @@ static void emit_ool(Emit *e) {
             continue;
         }
         unspill(e, o->restore, o->nrestore);
-        if (o->kind == OOL_EXIT) {
+        if (o->kind == OOL_DISPATCH) {
+            /* A line can stay up after the dispatcher consumed its wake request while masked.
+               Chaining on exit_req alone could run straight into the next DAIFSet and miss it. */
+            put_exit(e, o->pc);
+        } else if (o->kind == OOL_EXIT) {
             e->cur_pc = o->site;
-            put_branch_exit(e, o->pc, o->plain); /* branches, and exits for interrupts let through */
+            put_branch_exit(e, o->pc, o->plain);
             /* With nothing to do on the way, chaining can take the hot part's own branch there:
                a taken branch that goes where it means to, like the guest's, in place of two. */
             if (e->site_direct && !o->nrestore && (e->flat || (e->hot[site_at] & 0x7e000000) != 0x36000000)) {

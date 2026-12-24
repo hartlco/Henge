@@ -12,6 +12,10 @@ Before starting a new experiment, check the results below and follow the same pr
 
 Typing, clicking and scrolling renew the same three-second CPU priority boost. Moving the pointer alone still uses a separate priority. The [M5 iPad test for #38](https://github.com/hartlco/henge-ngx/issues/38#issuecomment-7703139689) tried shorter holds for typing and scrolling. Battery savings varied with the workload, and the 95th-percentile delay from a key press to its visible result increased in all seven comparable pairs. We removed the battery option and kept the standard hold.
 
+## A Mac using a whole core at idle
+
+For [issue #62](https://github.com/hartlco/henge-ngx/issues/62), check for `ISR_EL1 spin` and high read rates for `S3_0_C12_C1_0`. The empty-poll count can be zero while a timer interrupt stays pending. Fixing interrupt delivery saved about one core when the lab reproduced the fault. Ordinary display wakes often showed no spin on either build. See the [measurements and iPad test procedure](idle-interrupts.md).
+
 ## What earlier tests ruled out
 
 The figures below come from controlled Mac runs. Power is the host OS estimate for the henge-ngx process. It excludes the iPad display and other device costs. The linked local reports live under the ignored `build/ipad-efficiency` directory. The numbers here are sufficient to interpret the results without those files.

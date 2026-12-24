@@ -1,0 +1,5 @@
+run,jit,elapsed_s,cores,mW,total_J,transition_s,transition_J,other_cores,other_mW,median_settled_cores,median_settled_mW,diagnostics,peak_listed_isr,key_max_usb_ms,frame_median_ms,frame_p95_ms,frame_max_ms,over_250_ms
+1,original,599.96,0.2952,128.52,77.107,47.9,68.463,0.1795,15.66,0.1725,13.73,0,,0.157,30.6,59.4,68.1,0
+2,fixed,599.87,0.3112,150.13,90.058,47.64,76.783,0.1924,24.04,0.1752,23.48,0,,0.242,30.65,35.5,119.3,0
+3,fixed,599.87,0.3016,143.04,85.807,47.99,74.839,0.1668,19.87,0.1612,21.24,0,,0.153,29.7,40.9,67.5,0
+4,original,599.86,0.3127,131.87,79.103,48.04,68.096,0.1856,19.95,0.1828,14.98,0,,0.149,29.5,34.9,76.4,0
