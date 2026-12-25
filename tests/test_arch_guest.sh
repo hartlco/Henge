@@ -8,6 +8,11 @@ trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
 test "$(uname -m)" = aarch64
 test -n "$WAYLAND_DISPLAY"
+# The installer contains an 8 GiB filesystem. Check the mounted root, since
+# expanding only the virtual block device still leaves updates blocked.
+test "$(df -B1 --output=size / | tail -1)" -gt "$((63 << 30))"
+env -u OMARCHY_UPDATE_FORCE omarchy-update-requires-free-space
+echo "Omarchy root expanded and update space check passed"
 if (( $# )); then
     [[ $# = 2 && $1 =~ ^[1-4]$ && $2 =~ ^([2-9]|1[0-6])$ ]] || {
         echo "Usage: $0 [CPUs memoryGB]" >&2

@@ -37,7 +37,7 @@ download https://archive.mesa3d.org/mesa-25.1.9.tar.xz \
 # Build the overlay and its corresponding source archive from one snapshot.
 mkdir "$stage/src" "$stage/out"
 cp "$src"/{Dockerfile,build.sh,build-wlroots.sh,build-labwc.sh,labwc.patch,build-display.sh} \
-    "$src"/{henge.dts,display-init.c,pack-display.sh,pacman.conf,wlroots.patch} \
+    "$src"/{henge.dts,display-init.c,omarchy-overlay.sh,omarchy.patch,pack-display.sh,pacman.conf,wlroots.patch} \
     "$src"/{henge-output.h,henge-composite.c,henge-helper.c,henge-convert.h,henge-video,metal-device.h,metal-wire.h} \
     "$src"/{helper-wire.h,henge-link.h,video-wire.h,va-driver.c,va-decode.h,va-hevc.h,va-scale.h} "$stage/src/"
 mkdir "$stage/src/vulkan"

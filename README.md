@@ -71,7 +71,7 @@ or newer. I test on iPadOS 27.
 
 If you [included Omarchy in your build](#building), open **Machines → Omarchy**
 and tap **Download & Install**. The app downloads the 1.20 GB ARM64 installer ZIP from the
-[Omarchy 4.6.1 GitHub release](https://github.com/hartlco/henge-omarchy/releases/tag/omarchy-4.6.1-1)
+[Omarchy 4.6.3 GitHub release](https://github.com/hartlco/henge-omarchy/releases/tag/omarchy-4.6.3-1)
 and checks its size and SHA-256 checksum. Allow 10 GiB of free space for setup.
 If the download stops, tap **Resume Download** to continue.
 You can also download `Henge-Omarchy-ARM.zip` from that release and choose

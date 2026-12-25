@@ -4,6 +4,17 @@ henge-ngx collects the fixes from the community forks of [Leviidev/Henge](https:
 into one build, with a few additions, aimed above all at iPad (tested hardware: iPad Pro M4).
 Every change keeps its original author in the git history.
 
+## Unreleased
+
+### Omarchy
+- Omarchy updates require 10 GiB free. On the next start, henge-ngx expands
+  the original 8 GiB disk to 64 GiB in place, even when full. The disk stays
+  sparse and returns large unused regions to the device at startup.
+- New Omarchy installations start on 4.6.3.
+- Henge now reapplies its display and Firefox shortcut fixes at boot and
+  after compatible Omarchy updates. Existing 4.6.3 installations get the
+  fixes on the next boot without reinstalling Linux.
+
 ## 0.4.0 (264)
 
 ### iPad display and scrolling

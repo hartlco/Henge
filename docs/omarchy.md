@@ -16,11 +16,12 @@ paused Mac stays saved. Only one guest runs at a time.
 Open **Machines → Omarchy** and allow 10 GiB of free space for setup.
 Opening the tab makes no network request. Choose **Download & Install**
 (1.20 GB) or use **Import Installer ZIP…** with the
-[Omarchy 4.6.1 ARM64 ZIP](https://github.com/hartlco/henge-omarchy/releases/download/omarchy-4.6.1-1/Henge-Omarchy-ARM.zip).
+[Omarchy 4.6.3 ARM64 ZIP](https://github.com/hartlco/henge-omarchy/releases/download/omarchy-4.6.3-1/Henge-Omarchy-ARM.zip).
 Keep henge-ngx open until **Start Omarchy** appears. You can resume an interrupted
 download. henge-ngx checks the size and SHA-256 of either copy. Enable JIT to boot.
 
-Omarchy uses its own 8 GiB sparse disk at `Application Support/Omarchy/disk.img`.
+Omarchy uses its own sparse disk at `Application Support/Omarchy/disk.img`. The
+installer's 8 GiB filesystem is extended to 64 GiB on the first start.
 It starts with two CPUs, 2 GB of memory and Retina enabled on iPad. Both
 guests can read and write **Shared**. Keep copies of important work outside
 henge-ngx. The Omarchy disk is excluded from device backups.
@@ -49,7 +50,7 @@ Your macOS keyboard settings stay separate.
 Tap with four fingers for henge-ngx's floating controls. Choose
 **Power → Shut Down Omarchy** and wait for Machines before resuming a saved Mac.
 Switching away pauses Omarchy in memory. If iPadOS closes henge-ngx, Omarchy
-will start from disk next time. See the [separate image builder](https://github.com/hartlco/henge-omarchy/tree/omarchy-4.6.1-1)
+will start from disk next time. See the [separate image builder](https://github.com/hartlco/henge-omarchy/tree/omarchy-4.6.3-1)
 for the package selection, recovery desktop and upgrade guidance.
 
 ## Choosing memory and CPUs
@@ -64,6 +65,40 @@ run short, or add CPUs for work that can use several cores. Allocating more
 memory than your device can sustain can cause iOS to close henge-ngx. Leave
 space for the guest RAM file and at least 2 GB of free storage. If henge-ngx
 cannot reserve the requested amount, choose a smaller size or free up space.
+
+## Disk space
+
+**If Omarchy asks for 10 GiB free to update**, run `df -h /` in Terminal.
+Older builds gave Linux an 8 GiB disk, so even an empty disk was too small.
+Back up important files to **Shared** and copy them outside the app. Shut down
+Omarchy, update henge-ngx in place, then tap **Start Omarchy**. Keep the
+existing app and disk. You don't need to download the installer again.
+
+On the next boot, henge-ngx extends the disk and filesystem to 64 GiB,
+even if the original disk is full. Run `df -h /` again and check **Avail**.
+You can run `omarchy-update-requires-free-space` to repeat the updater's
+check without installing any packages. It exits silently on success.
+
+The disk is sparse. It uses iPad storage as Linux writes to it. At startup,
+henge-ngx trims large unused regions to return space to the iPad. Linux
+can't see how much physical storage is left, so check **Settings → General →
+iPad Storage** before large installs.
+
+If you use a custom device tree, run `sudo resize2fs /dev/vda` once instead.
+Earlier versions of henge-ngx don't start a disk that has been extended.
+
+## Updating Omarchy
+
+Run `omarchy update` in a terminal. On 4.6.1 the menu can say there is
+no update even when the command finds one. Check the installed version with
+`omarchy-version`. The app's installer version applies to new machines.
+Updating an existing machine uses the stable ARM64 packages inside Linux.
+
+If you already updated to 4.6.3, shut down Omarchy and start it again in
+build 272 or later. The boot overlay restores Henge's changes for rotation,
+wallpapers, notifications and Firefox shortcuts. You can keep your disk.
+Run `henge-check` to check the desktop and GPU. A future upgrade that changes
+the compositor libraries may still require an [updated image or Henge build](https://github.com/hartlco/henge-omarchy#updating-an-existing-guest).
 
 ## Using the desktop
 
@@ -211,7 +246,20 @@ frame. The boot console uses its original 1280 × 864 mode.
 The app selects the boot overlay by hashing the installed device tree.
 The overlay mounts the matching private display, panel and graphics updates
 read-only for the current boot. Customized files stay in place. No network
-access or disk rewrite is required.
+access is required. Its first process also extends the mounted ext4
+filesystem to the size of `disk.img` and trims free space.
+
+On the standard Henge session, `henge-omarchy.service` checks the five
+desktop files against pacman's SHA-256 records and applies the patch to
+copies under `/run`. A modified file, an existing mount or a patch that
+no longer applies leaves the installed desktop in use. The original 4.6.1
+image already has these changes on disk.
+
+Two hooks, `99-henge-desktop.hook` and `01-henge-desktop.hook`, are added
+under `/etc/pacman.d/hooks` without replacing existing files. They unmount
+the copies before pacman replaces Omarchy and prepare new ones afterward.
+They do nothing on a boot without the overlay. If an update is interrupted,
+restart the guest to rebuild the overlay from the installed package.
 
 The Omarchy kernel supports up to four CPUs. henge-ngx edits the
 in-memory device tree for each non-default boot, leaving the installed
@@ -246,7 +294,8 @@ Zink library and GPU check. It requires no guest disk or installer ZIP.
 The build creates `build/omarchy/payload` with the display files and Vulkan
 protocol marker. Xcode bundles the matching device tree, overlay, sources and
 licenses under `Omarchy`, alongside `tools/omarchy/installer.json` and
-`desktop.jpg`. Old Arch installer files have no effect on the build. The recovery
+`desktop.jpg`. Rebuild after changing `display-init.c`, `omarchy-overlay.sh`
+or `omarchy.patch`. Xcode checks their combined hash for stale overlays. The recovery
 compositor links against the version of libdisplay-info on the published
 disk. Check that dependency again when updating the image.
 
@@ -266,10 +315,16 @@ runs the native graphics test against simulator Metal. Set
 `SIMULATOR_UDID` if more than one device is booted. This checks the
 transport, memory, textures and client cleanup without booting a guest.
 
+On a disposable 4.6.3 guest, copy `tests/test_omarchy_overlay.sh` to Shared.
+Run `bash ~/Shared/test_omarchy_overlay.sh` from a terminal. It checks all five
+mounts, the Firefox launcher and the original package checksums underneath
+the mounts. Repeat on an upgraded 4.6.1 guest and again after a reboot.
+
 For an optional end-to-end test, put `tests/test_arch_guest.sh` in
 Shared and run `bash ~/Shared/test_arch_guest.sh` from an Omarchy terminal on
 an encoding-capable device. To check a specific boot, pass the CPU count and
-memory in GB, e.g. `bash ~/Shared/test_arch_guest.sh 4 8`. It checks
+memory in GB, e.g. `bash ~/Shared/test_arch_guest.sh 4 8`. It checks the
+expanded root filesystem and Omarchy's update space requirement, then tests
 Vulkan presentation, Zink, the OpenGL
 software fallback and FFmpeg Vulkan scaling when GPU rendering is enabled,
 then verifies video decode, encode, audio and resizing with synthetic media.

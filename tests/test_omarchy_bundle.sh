@@ -9,7 +9,8 @@ app="$tmp/Henge.app"
 src="$tmp/build/omarchy/payload"
 gpu="$tmp/build/arch-gpu"
 tree=e74203ab3939e5ae3f8699097d60b1731d4d84539f84fece6913dd050e201e6a.dtb
-mkdir -p "$tools" "$app"/{ArchLinux,Omarchy} "$tmp/build/arch-wayland/payload"
+mkdir -p "$tools" "$tmp/tools/arch" "$app"/{ArchLinux,Omarchy} "$tmp/build/arch-wayland/payload"
+cp tools/arch/{display-init.c,omarchy-overlay.sh,omarchy.patch} "$tmp/tools/arch/"
 cp tools/omarchy/{bundle.sh,installer.json,desktop.jpg} "$tools/"
 cp "$tools/installer.json" "$tmp/build/arch-wayland/payload/"
 echo saved > "$app/henge-helper.tar.gz"
@@ -26,6 +27,11 @@ echo 0xdf686034u > "$src/graphics-v1"
 for name in "$tree" display.cpio.gz labwc-source.tar.gz labwc.LICENSE mesa.LICENSE wlroots.LICENSE old.dtb; do
     echo "$name" > "$src/display/$name"
 done
+# A cached pre-resize overlay still passes the GPU protocol check.
+if bash "$tools/bundle.sh" "$app" 2>/dev/null; then exit 1; fi
+echo stale > "$src/display/display-init.sha256"
+if bash "$tools/bundle.sh" "$app" 2>/dev/null; then exit 1; fi
+cat "$tmp/tools/arch"/{display-init.c,omarchy-overlay.sh,omarchy.patch} | shasum -a 256 | cut -d' ' -f1 > "$src/display/display-init.sha256"
 echo unused > "$src/installer.json"
 echo unused > "$src/display/installer.zip"
 mkdir "$app/ArchLinux"
@@ -37,6 +43,13 @@ cmp "$app/Omarchy/desktop.jpg" "$tools/desktop.jpg"
 cmp "$app/Omarchy/display/$tree" "$src/display/$tree"
 cmp "$app/Omarchy/display/display.cpio.gz" "$src/display/display.cpio.gz"
 [[ $(find "$app/Omarchy" -type f | wc -l) -eq 9 ]]
+
+# Changing either guest input requires a new overlay even when PID 1 matches.
+for file in omarchy-overlay.sh omarchy.patch; do
+    echo stale >> "$tmp/tools/arch/$file"
+    if bash "$tools/bundle.sh" "$app" 2>/dev/null; then exit 1; fi
+    cp "tools/arch/$file" "$tmp/tools/arch/"
+done
 
 # A Mac-only build can reuse a build directory with a complete overlay.
 HENGE_VULKAN=0 bash "$tools/bundle.sh" "$app"

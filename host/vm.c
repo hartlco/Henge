@@ -542,8 +542,17 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     if (hv_disk_open(&disk, c->disk, 0, 0) != 0) return fail(err, errlen, "Cannot open the disk image.");
     if (is_linux) {
         uint16_t magic = 0;
-        if (disk.size != (8ull << 30) || hv_disk_read(&disk, 1024 + 56, &magic, sizeof magic) || magic != 0xef53)
+        if (disk.size < (8ull << 30) || hv_disk_read(&disk, 1024 + 56, &magic, sizeof magic) || magic != 0xef53)
             return fail(err, errlen, "The Omarchy disk has no recognizable ext4 filesystem. The disk was left unchanged.");
+        /* Grow the validated, open image before virtio reads its capacity. The
+           installer ships 8 GiB and the updater needs 10 GiB free. Only the
+           length changes here. The guest extends ext4 on the next mount. */
+        const uint64_t capacity = 64ull << 30;
+        if (disk.size < capacity) {
+            if (ftruncate(disk.fd, capacity) || fsync(disk.fd))
+                return fail(err, errlen, "Cannot expand the Omarchy disk. Check free storage on this device and try again.");
+            disk.size = capacity;
+        }
     }
     if (!is_linux && hv_disk_open(&aux, c->aux, c->aux_offset ? c->aux_offset : 16384, 0) != 0)
         return fail(err, errlen, "Cannot open the auxiliary storage.");

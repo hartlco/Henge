@@ -13,12 +13,19 @@ dst="$app/Omarchy"
 rm -rf "$app/ArchLinux" "$dst"
 [[ -d "$src" && ${HENGE_VULKAN:-1} != 0 ]] || exit 0  # Mac-only build
 
-# The Omarchy 4.6.1-1 disk supplies its own Vulkan driver and base tree.
+# The Omarchy disk supplies its own Vulkan driver and base tree.
 # The overlay and host must both speak the protocol pinned by that disk.
 tree=e74203ab3939e5ae3f8699097d60b1731d4d84539f84fece6913dd050e201e6a.dtb
 revision=$(awk '/^#define HVK_REVISION/ {print $3}' "$gpu/generated/vk-protocol.inc")
 if [[ "$revision" != 0xdf686034u || "$revision" != "$(cat "$src/graphics-v1")" ]]; then
     echo "error: Omarchy GPU protocol mismatch. Rebuild with bash tools/arch/build.sh." >&2
+    exit 1
+fi
+
+# A cached overlay can match the GPU but lack the disk resize or desktop patches.
+init_hash=$(cat "$assets/../arch"/{display-init.c,omarchy-overlay.sh,omarchy.patch} | shasum -a 256 | cut -d' ' -f1)
+if [[ ! -s "$src/display/display-init.sha256" || "$init_hash" != "$(cat "$src/display/display-init.sha256")" ]]; then
+    echo "error: Omarchy boot overlay is out of date. Rebuild with bash tools/arch/build.sh." >&2
     exit 1
 fi
 

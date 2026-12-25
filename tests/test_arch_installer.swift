@@ -66,6 +66,7 @@ import Foundation
             try await installer.install(from: .file(archive)) { _ in }
         }
         try installer.validateDisk()
+        precondition(RangedDownload.size(of: installer.disk) == 8 << 30)
         precondition(installer.installed && installer.received == 0)
         let after = try Data(contentsOf: index)
         precondition(original == after && fm.fileExists(atPath: archive.path))
@@ -101,6 +102,20 @@ import Foundation
             try check.close()
             let kernel = try Data(contentsOf: installer.kernel)
             precondition(result == Data("my new work".utf8) && kernel == Data("kernel".utf8))
+            // After a boot, even a repair must preserve data above the original 8 GiB.
+            try f.truncate(atOffset: 64 << 30)
+            try f.seek(toOffset: 12 << 30)
+            try f.write(contentsOf: Data("after growth".utf8))
+            try installer.validateDisk()
+            try await installer.install(from: .download) { _ in fatalError("unexpected network activity") }
+            try fm.removeItem(at: installer.tree)
+            try await installer.install(from: .file(archive)) { _ in }
+            precondition(installer.installed && RangedDownload.size(of: installer.disk) == 64 << 30)
+            let repaired = try FileHandle(forReadingFrom: installer.disk)
+            try repaired.seek(toOffset: 12 << 30)
+            let kept = try repaired.read(upToCount: 12)
+            try repaired.close()
+            precondition(kept == Data("after growth".utf8))
             try f.truncate(atOffset: 16)
             do {
                 try await installer.install(from: .file(archive)) { _ in }

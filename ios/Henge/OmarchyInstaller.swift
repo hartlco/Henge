@@ -29,7 +29,9 @@ struct OmarchyInstaller: Sendable {
     let directory: URL
     let assets: URL
     let manifest: Manifest
-    static let diskBytes: UInt64 = 8 << 30
+    /// Only extraction uses the original size. The VM expands the validated
+    /// sparse image on first boot, including disks from previous releases.
+    static let imageBytes: UInt64 = 8 << 30
     // Include extraction, the populated disk and the default RAM file.
     static let setupGiB: Int64 = 10
 
@@ -85,7 +87,8 @@ struct OmarchyInstaller: Sendable {
 
     func validateDisk() throws {
         let info = try disk.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
-        guard info.isRegularFile == true, info.isSymbolicLink != true, info.fileSize == Int(Self.diskBytes) else {
+        guard info.isRegularFile == true, info.isSymbolicLink != true,
+              let size = info.fileSize, size >= Int(Self.imageBytes) else {
             throw Failure("The existing Omarchy disk has an unexpected size or type. henge-ngx has kept it unchanged.")
         }
     }
@@ -237,7 +240,7 @@ struct OmarchyInstaller: Sendable {
         } else {
             let seed = stage.appendingPathComponent("arch.hvsparse.xz")
             let prepared = stage.appendingPathComponent("disk.img")
-            let result = hv_sparse_install_xz(seed.path, prepared.path, Self.diskBytes) { done, total in
+            let result = hv_sparse_install_xz(seed.path, prepared.path, Self.imageBytes) { done, total in
                 if Task.isCancelled { return 1 }
                 progress(.disk(Double(done) / Double(max(total, 1))))
                 return 0

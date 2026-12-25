@@ -84,7 +84,7 @@ struct OmarchyCard: View {
             }
         }
         VStack(alignment: .leading, spacing: 12) {
-            Label("Omarchy has its own 8 GiB disk. It grows as you use it.", systemImage: "internaldrive")
+            Label("Omarchy has its own disk. It grows as you use it, up to 64 GiB.", systemImage: "internaldrive")
             Label("Open Shared from the Henge menu or in Files under henge-ngx → Shared.", systemImage: "folder")
             Label("Shut down Omarchy to switch machines. A paused Mac stays saved.", systemImage: "power")
             Label("Super + Space opens the Omarchy menu. Super + Enter opens Terminal. To use left Option for Super, choose Henge → Swap Left Alt and Super.", systemImage: "keyboard")

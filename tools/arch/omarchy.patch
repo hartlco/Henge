@@ -1,0 +1,150 @@
+The following changes apply to Omarchy. Upstream license follows.
+
+Copyright (c) David Heinemeier Hansson
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+--- a/usr/share/omarchy/shell/Ui/OverlayWindow.qml
++++ b/usr/share/omarchy/shell/Ui/OverlayWindow.qml
+@@ -65,7 +65,7 @@
+   // units of 1/120; compare in those units to tolerate floating point rounding.
+   readonly property bool scaleReady: !!targetMonitor
+     && (focusConfirmed || targetMonitor === Hyprland.focusedMonitor)
+-    && Math.round(devicePixelRatio * 120) === Math.round(targetMonitor.scale * 120)
++    && Math.round(devicePixelRatio * 120) === Math.round(Math.min(targetMonitor.scale, 1.5) * 120)
+   readonly property bool strictReady: geometryReady && scaleReady
+   property bool revealFallbackReady: false
+   readonly property bool contentReady: strictReady || (surfaceReady && revealFallbackReady)
+@@ -154,7 +154,19 @@
+     }
+   }
+ 
+-  visible: shown && !remapping && hasLiveScreen
++  // Release the previous overlay swapchain while Henge is rotating
++  // or resizing. Keep the menu state and remap at the settled geometry.
++  Timer {
++    id: resizeGuard
++    interval: 180
++  }
++  Connections {
++    target: Quickshell.screens[0] ?? null
++    function onWidthChanged() { if (window.shown) resizeGuard.restart() }
++    function onHeightChanged() { if (window.shown) resizeGuard.restart() }
++    function onDevicePixelRatioChanged() { if (window.shown) resizeGuard.restart() }
++  }
++  visible: shown && !remapping && hasLiveScreen && !resizeGuard.running
+   anchors { top: true; left: true; bottom: true; right: true }
+   color: "transparent"
+   exclusionMode: ExclusionMode.Ignore
+--- a/usr/share/omarchy/shell/plugins/background/Background.qml
++++ b/usr/share/omarchy/shell/plugins/background/Background.qml
+@@ -487,25 +487,16 @@
+         onTriggered: panel.readyFrames += 1
+       }
+ 
+-      // Decode the wallpaper at the size this screen can show, not the size
+-      // it was shipped at. With PreserveAspectCrop Qt takes sourceSize as the
+-      // area to cover, so this is the smallest decode that still fills the
+-      // screen. Stock wallpapers go up to 10456x3455 (144 MB as RGBA); a
+-      // 1080p laptop paid all of that for the 8 MB it can display, and paid
+-      // it up to three times over during a transition. The images wait for
+-      // the window's size and the wallpaper's native size so nothing is ever
+-      // decoded at native size first, and a wallpaper smaller than the screen
+-      // is decoded at its own size rather than scaled up to cover the screen.
+-      readonly property bool sized: width > 0 && height > 0
+-      readonly property int decodeWidth: sized ? Math.ceil(width * screen.devicePixelRatio) : 0
+-      readonly property int decodeHeight: sized ? Math.ceil(height * screen.devicePixelRatio) : 0
+-
++      // Decode a single bounded texture per wallpaper. Keep it across
++      // rotations and let the scene graph crop it for the current screen.
++      // This also keeps extreme aspect ratios inside the Metal budget.
+       function decodeSize(path) {
+-        if (!sized || !path) return Qt.size(0, 0)
++        if (!path) return Qt.size(0, 0)
+         var native = root.nativeSizes[path]
+         if (native === undefined) return Qt.size(0, 0)
+-        if (native.width > 0 && (native.width < decodeWidth || native.height < decodeHeight)) return Qt.size(native.width, native.height)
+-        return Qt.size(decodeWidth, decodeHeight)
++        if (!native.width || !native.height) return Qt.size(1280, 720)
++        var scale = Math.min(1, 1920 / Math.max(native.width, native.height))
++        return Qt.size(Math.max(1, Math.floor(native.width * scale)), Math.max(1, Math.floor(native.height * scale)))
+       }
+ 
+       function maybeStartReveal() {
+--- a/usr/share/omarchy/shell/services/BackgroundIntro.qml
++++ b/usr/share/omarchy/shell/services/BackgroundIntro.qml
+@@ -13,7 +13,7 @@
+   id: root
+ 
+   property var host: null
+-  property bool cover: true
++  property bool cover: false
+   readonly property bool sessionConsumed: String(sessionMarker.text() || "").trim() === (Quickshell.env("OMARCHY_SESSION_ID") || Quickshell.env("HYPRLAND_INSTANCE_SIGNATURE"))
+   property bool startupSettled: sessionConsumed
+   property bool startupPending: !sessionConsumed
+@@ -23,7 +23,7 @@
+   property string themeToken: ""
+   property string transitionToken: ""
+   readonly property string startupBackgroundPath: Quickshell.env("OMARCHY_STARTUP_BACKGROUND")
+-  property string themeBackground: sessionConsumed && !Util.isVideoPath(startupBackgroundPath) ? startupBackgroundPath : ""
++  property string themeBackground: ""
+   property var themeNativeSize: null
+   property string themeColors: ""
+   property string themeShell: ""
+@@ -411,8 +411,8 @@
+           anchors.fill: parent
+           source: root.themeBackground ? Util.fileUrl(root.themeBackground) : ""
+           sourceSize: {
+-            var w = Math.ceil((parent.width || modelData.width) * modelData.devicePixelRatio)
+-            var h = Math.ceil((parent.height || modelData.height) * modelData.devicePixelRatio)
++            var w = Math.ceil(parent.width || modelData.width)
++            var h = Math.ceil(parent.height || modelData.height)
+             var native = root.themeNativeSize
+             return native && (native.width < w || native.height < h) ? Qt.size(native.width, native.height) : Qt.size(w, h)
+           }
+--- a/usr/share/omarchy/shell/plugins/notifications/Service.qml
++++ b/usr/share/omarchy/shell/plugins/notifications/Service.qml
+@@ -1627,7 +1627,8 @@
+           Math.max(service.notificationWidth, Math.round(screen.width * 0.6)))
+       readonly property bool stepAside: service.fullscreenOn(String(modelData.name))
+       readonly property bool hasSomethingToShow: showingNotifications && toasts.count > 0
+-      visible: !stepAside || hasSomethingToShow
++      // A transparent, full-height layer still needs multiple GPU buffers.
++      visible: hasSomethingToShow || takesKeyboard
+       color: "transparent"
+ 
+       WlrLayershell.namespace: "omarchy-notifications"
+--- a/usr/bin/omarchy-launch-webapp
++++ b/usr/bin/omarchy-launch-webapp
+@@ -4,6 +4,14 @@
+ # omarchy:args=<url>
+ 
+ browser=$(omarchy-cmd-default-browser)
++
++# The compact Henge image includes Firefox. Keep the desktop shortcuts
++# and open their URLs in a regular browser window on this configuration.
++if [[ $browser == firefox.desktop && $# == 1 ]]; then
++    case "$1" in
++        http://*|https://*|file://*) exec firefox --new-window "$1" ;;
++    esac
++fi
+ 
+ case $browser in
+ chromium* | google-chrome* | brave* | microsoft-edge* | opera* | vivaldi* | helium*) browsers=("$browser") ;;

@@ -316,10 +316,11 @@ static void check_arch_tree(void) {
 /* The boot protocol and arbitration can be exercised with a tiny spinning
    kernel. The graphical smoke test uses the installed Omarchy disk. */
 static void check_arch(const char *dir, const char *rom, const char *disk, const char *aux) {
-    char image[256], tree[256], linux_disk[256], error[256];
+    char image[256], tree[256], linux_disk[256], small_disk[256], error[256];
     snprintf(image, sizeof image, "%s/Image", dir);
     snprintf(tree, sizeof tree, "%s/test.dtb", dir);
     snprintf(linux_disk, sizeof linux_disk, "%s/arch", dir);
+    snprintf(small_disk, sizeof small_disk, "%s/arch-small", dir);
     uint64_t header[10] = {0x14000000u, 0, sizeof header}; /* b . */
     memcpy((uint8_t *)header + 56, "ARM\x64", 4);
     uint8_t blob[72] = {0xd0, 0x0d, 0xfe, 0xed, 0, 0, 0, 72};
@@ -329,12 +330,22 @@ static void check_arch(const char *dir, const char *rom, const char *disk, const
     write_file(linux_disk, NULL, 8ull << 30);
     setenv("HV_ARCH_METAL", "0", 1);
     uint64_t ticket = 0, other = 0, generation = henge_vm_generation();
+    struct stat original, current;
     check("Omarchy rejects an unformatted disk", henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, 2048, 2, 1,
-          &ticket, error, sizeof error) != 0 && !ticket && henge_vm_can_start());
+          &ticket, error, sizeof error) != 0 && !ticket && henge_vm_can_start() &&
+          !stat(linux_disk, &current) && current.st_size == (8ll << 30));
     int fd = open(linux_disk, O_WRONLY);
     uint16_t magic = 0xef53;
+    if (fd < 0 || pwrite(fd, &magic, 2, 1024 + 56) != 2 || fsync(fd) || fstat(fd, &original)) exit(1);
+    close(fd);
+    write_file(small_disk, NULL, 4ull << 30);
+    fd = open(small_disk, O_WRONLY);
     if (fd < 0 || pwrite(fd, &magic, 2, 1024 + 56) != 2) exit(1);
     close(fd);
+    check("Omarchy leaves a truncated disk untouched", henge_vm_prepare_arch(image, tree, NULL, small_disk, NULL, 2048, 2, 1,
+          &ticket, error, sizeof error) != 0 && strstr(error, "ext4") && !ticket && henge_vm_can_start() &&
+          !stat(small_disk, &current) && current.st_size == (4ll << 30));
+    unlink(small_disk);
     check_arch_tree();
     const struct { uint64_t mb; int cpus; } invalid[] = {
         {0, 2}, {1024, 2}, {2560, 2}, {17408, 2}, {UINT64_MAX, 2}, {2048, 0}, {2048, 5}
@@ -344,9 +355,6 @@ static void check_arch(const char *dir, const char *rom, const char *disk, const
               henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, invalid[i].mb, invalid[i].cpus, 0,
                                     &ticket, error, sizeof error) && !ticket && henge_vm_can_start());
     }
-    check("unsupported custom tree suggests restoring default settings",
-          henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, 3072, 3, 0, &ticket, error, sizeof error) &&
-          !ticket && strstr(error, "2 CPUs and 2 GB") && henge_vm_can_start());
     _Alignas(4) uint8_t board[1024];
     size_t length = arch_tree(board, 2, HV_LINUX_LOW_SIZE);
     write_file(tree, board, length);
@@ -356,6 +364,12 @@ static void check_arch(const char *dir, const char *rom, const char *disk, const
                                   &ticket, error, sizeof error)) { fprintf(stderr, "%s\n", error); exit(1); }
         HvVmapple *b = hv_vm_board();
         HvMachine *m = hv_vm_machine();
+        uint64_t sectors;
+        memcpy(&sectors, b->root_blk->vio.config, sizeof sectors);
+        check("Omarchy grows in place and exposes the sparse disk on every boot",
+              !stat(linux_disk, &current) && current.st_ino == original.st_ino &&
+              current.st_blocks == original.st_blocks && current.st_size == (64ll << 30) &&
+              sectors == (64ull << 30) / 512);
         check("configured CPUs start via PSCI", hv_vm_ncpus() == count && b->ncpus == count &&
               !b->cpu[0].off && (count == 1 || b->cpu[count - 1].off));
         uint64_t high = HV_LINUX_HIGH_MEM, size = (mb << 20) - HV_LINUX_LOW_SIZE;
@@ -367,10 +381,14 @@ static void check_arch(const char *dir, const char *rom, const char *disk, const
               henge_vm_can_start() && henge_vm_generation() == generation);
     }
     write_file(tree, blob, sizeof blob);
+    check("unsupported custom tree suggests restoring default settings",
+          henge_vm_prepare_arch(image, tree, NULL, linux_disk, NULL, 3072, 3, 0, &ticket, error, sizeof error) &&
+          !ticket && strstr(error, "2 CPUs and 2 GB") && henge_vm_can_start());
     check("Omarchy rejects malformed device tree", henge_vm_prepare_arch(image, image, NULL, linux_disk, NULL, 2048, 2, 1,
           &ticket, error, sizeof error) != 0 && henge_vm_can_start());
     check("Omarchy rejects a malformed display bundle", henge_vm_prepare_arch(image, tree, image, linux_disk, NULL, 2048, 2, 1,
           &ticket, error, sizeof error) != 0 && henge_vm_can_start());
+    if (truncate(linux_disk, 80ll << 30)) exit(1);
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (!attempt) setenv("HV_NO_ARCH_VULKAN", "1", 1);
         else unsetenv("HV_NO_ARCH_VULKAN");
@@ -379,6 +397,7 @@ static void check_arch(const char *dir, const char *rom, const char *disk, const
         check("Omarchy prepares after a Mac", rc == 0 && ticket && henge_vm_state() == 3 && !henge_vm_can_start());
         if (rc) { fprintf(stderr, "%s\n", error); exit(1); }
         HvVmapple *b = hv_vm_board();
+        check("Omarchy never shrinks a larger disk", b->root_blk->disk->size == (80ull << 30));
         check("Omarchy has its own sound setting", attempt ? (b->snd && b->snd->alsa_delay) : !b->snd);
         check("Omarchy has no Mac devices or auxiliary storage", b->linux_guest && b->root_blk && !b->aux_blk &&
               !b->pvg && !b->rom && !b->usb && !b->vt && !b->prefault_started);

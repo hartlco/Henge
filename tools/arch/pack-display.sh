@@ -8,6 +8,10 @@ dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 mkdir -p "$dir"/{dev,newroot} "$out"
 gcc -static -Os -s -Wall -Wextra -Werror -o "$dir/init" "$src/display-init.c" -lz
+mkdir "$dir/henge-omarchy"
+install -m644 "$src/omarchy-overlay.sh" "$dir/henge-omarchy/overlay.sh"
+install -m644 "$src/omarchy.patch" "$dir/henge-omarchy/"
+cat "$src"/{display-init.c,omarchy-overlay.sh,omarchy.patch} | sha256sum | cut -d' ' -f1 > "$out/display-init.sha256"
 install -m755 "$1" "$dir/libwlroots-0.20.so"
 install -m755 "$2" "$dir/henge-helper"
 install -m755 /build/devel/tmp/labwc-0.20.3/out/labwc "$dir/labwc"
@@ -24,7 +28,7 @@ install -m644 /build/devel/tmp/wlroots-0.20.2/LICENSE "$out/wlroots.LICENSE"
     done
 ) > "$out/mesa.LICENSE"
 cd "$dir"
-touch -d @0 . dev newroot init libwlroots-0.20.so henge-helper labwc libgallium.so henge-gpu
+find . -exec touch -d @0 {} +
 find . -print0 | LC_ALL=C sort -z | cpio --null --quiet --reproducible -o -H newc | gzip -n -9 > "$out/display.cpio.gz"
 size=$(stat -c %s "$out/display.cpio.gz")
 (( size <= 8 * 1024 * 1024 ))
