@@ -61,7 +61,22 @@ To check the cost of the transitions, another B–A–A–B comparison ran `pmse
 
 A separate six-wake trace counted returns to the dispatcher from the fixed mask writes. Of 239,517 returns, 238,545 found a deliverable interrupt and 972 found a masked line. None found both lines low.
 
-## Checking on the M5 iPad
+## M5 iPad test with build 270
+
+The idle spin did not recur in one unplugged session with the fix (`7ea74a6`). The M5 iPad ran macOS 15.8.3 (24H241) with six CPUs, 8 GiB of RAM and a 2816 × 1940 display at 60 Hz. Thermal state stayed normal. The Mac turned its display off at 166.30 s and back on at 196.24 s. It stayed dark for 29.94 s, compared with about 3 s in the original report.
+
+| Time since app launch | Process CPU time | Average cores | Estimated CPU energy | Average CPU power |
+|---|---:|---:|---:|---:|
+| Before display off, 101.89–153.84 s | 5.397 s | 0.104 | 462 mJ | 8.9 mW |
+| After wake, 205.33–257.07 s | 4.359 s | 0.084 | 367 mJ | 7.1 mW |
+
+Each row uses the five complete `[perf]` intervals between 5 and 65 seconds from the corresponding display change. The [full sequence](idle-interrupts-ipad.csv) includes the intervening spikes. The interval containing wake averaged 1.16 cores. The next five ranged from 0.057 to 0.133 cores.
+
+With `HV_STATS=10`, none of the 13 engine reports listed `ISR_EL1` among the 14 busiest registers and no CPU logged `ISR_EL1 spin`. The engine reports cover different intervals from the app samples. In the roughly 65-second report after wake, the guest took 375 interrupts/s, wrote `CNTV_TVAL` 2,011 times/s and spent 97% of its combined CPU time waiting for interrupts. The least busy register listed averaged just 4 operations/s. An unlisted register can still have occasional reads.
+
+This confirms a return to idle in this session. A single wake cannot establish how often the fault recurs or how much battery the fix saves. The logs contain no paired key and frame timestamps for this test.
+
+### Repeating the check
 
 On battery with `HV_STATS=10`, leave Terminal visible on the same macOS 15.8.3 desktop. Try an idle prompt and then the [original Terminal workload](https://github.com/hartlco/henge-ngx/issues/58#issuecomment-7968255139) with `for n in {1..10}; do date; sleep 16; done`. Let the Mac turn its display off after two minutes. Wake it with Shift three seconds later, leave it alone for another minute, then type and pause the Mac.
 
