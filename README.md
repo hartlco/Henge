@@ -108,6 +108,12 @@ in henge-ngx and tap **Share a Folder from Files**. Pick a folder on your iPad,
 in iCloud Drive or on a connected drive or SD card. It appears inside
 **My Shared Files**. Edits in macOS change the original files.
 
+For photos, select that folder directly in your Mac app. Henge passes through
+the original files, including their embedded capture dates. On macOS Sequoia
+with a recognized shared-folder driver, it also reports each file's creation
+date when the source provides one. The two dates can differ. An app that
+copies a photo may give the new file a different creation date.
+
 henge-ngx remembers these folders across Mac sessions. After reconnecting a
 drive, open **Details** again. Swipe left on a folder there to stop sharing it.
 Omarchy sees only the default **Shared** folder.

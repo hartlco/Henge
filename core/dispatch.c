@@ -925,6 +925,12 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
         return 0;
     case HV_OP_NATIVE:
         return hv_native_call(cpu, info->pc, info->insn);
+    case HV_OP_FS_GETATTR:
+        hv_shared_getattr(cpu, info->pc, info->insn);
+        return 0;
+    case HV_OP_FS_SETATTR:
+        hv_shared_setattr(cpu, info->pc, info->insn);
+        return 0;
     case HV_OP_MRS:
         return hv_sysreg_mrs(cpu, info->insn, info->pc);
     case HV_OP_MSR:

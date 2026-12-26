@@ -237,6 +237,85 @@ static void check_rows(void) {
     assert(s->formats == 2 && s->bad_format == 1 && !memcmp(ram[10], &f, sizeof f));
 }
 
+static int sample_birth(struct HvVfsTable *t, uint64_t id, uint64_t ino, uint64_t stamp[2]) {
+    assert(!t && !(cpu.pc_state->walk_seq & 1));
+    if (id != 23 || ino != 37) return 0;
+    if (scenario == REMAP) ((uint64_t *)ram[LENGTH])[12]++; /* no longer this file */
+    stamp[0] = 1620277689;
+    stamp[1] = 123456789;
+    return 1;
+}
+
+/* Run the driver's attribute dispatch in EL1 with a date that straddles
+   two pages. Match only the known sequence and never modify guest code. */
+static void check_shared_date(int match, int requested, int writable, int change) {
+    static const uint32_t dispatch[] = {
+        0xf94006a8, 0x37500368, 0x370003e8, 0x37080488, 0x37100528,
+        0x371805c8, 0x37200668, 0x37280708, 0x374807a8, 0x37380848,
+        0x374008e8, 0x37680988, 0x37700a68, 0x37780b48, 0x368800c8,
+        0xf9403268, 0xf9005aa8
+    };
+    const uint64_t kernel = 0xfffffff000000000ull;
+    const uint64_t rw = 3 | (1 << 10) | (1ull << 53);
+    reset();
+    cpu.el = 1;
+    cpu.ttbr1_el1 = BASE;
+    cpu.tcr_el1 |= 28u << 16 | 1u << 30;
+    cpu.pc = kernel + CODE * PAGE;
+    ((uint64_t *)ram[0])[0] = PA(1) | 3;
+    leaf[CODE] = PA(CODE) | 3 | (1 << 10) | (2 << 6);
+    leaf[LENGTH] = PA(LENGTH) | rw;
+    leaf[DST] = PA(DST) | rw;
+    leaf[DST + 1] = PA(DST + 1) | rw | (writable ? 0 : 1 << 7);
+    uint32_t *insn = (uint32_t *)ram[CODE];
+    memcpy(insn, dispatch, sizeof dispatch);
+    if (!match) insn[16] ^= 1;
+    cpu.x[19] = kernel + LENGTH * PAGE;
+    cpu.x[21] = kernel + (DST + 1) * PAGE - 0x68;
+    uint64_t *node = (uint64_t *)ram[LENGTH];
+    node[1] = 23, node[12] = 37;
+    uint64_t *attr = (uint64_t *)(ram[DST] + PAGE - 0x68);
+    uint64_t *nsec = (uint64_t *)ram[DST + 1];
+    attr[0] = 7, attr[1] = requested ? 1 << 12 : 0, attr[12] = 42, *nsec = 43;
+    machine.shared_birthtime = sample_birth;
+    scenario = change;
+    machine.stop_pc = cpu.pc + 0x50;
+    assert(hv_run(&cpu) == HV_EXIT_HALT && cpu.pc == machine.stop_pc);
+    int ok = match && requested && writable;
+    int supplied = ok && change == NORMAL;
+    assert(attr[0] == (supplied ? 0x1007 : 7) && attr[1] == cpu.x[8]);
+    assert(attr[12] == (supplied ? 1620277689 : 42) && *nsec == (supplied ? 123456789 : 43));
+    assert(insn[0] == dispatch[0]);
+
+    /* A creation-only write must reach SETATTR even with no other
+       attributes pending. Preserve the request's file handle and IDs. */
+    static const uint32_t setter[] = {
+        0x37400108, 0x37200208, 0x37680388, 0x377004a8, 0x377805a8,
+        0x35000697, 0x52800014, 0x14000048, 0x110006f7, 0x321e02b5,
+        0xb9404ac9, 0xb90073f5, 0xb900c3e9, 0xf94002c9, 0xb2780129, 0xf90002c9
+    };
+    cpu.pc = kernel + CODE * PAGE + 0x200;
+    memcpy(ram[CODE] + 0x200, setter, sizeof setter);
+    if (!match) insn[0x200 / 4 + 15] ^= 1;
+    cpu.x[22] = cpu.x[21];
+    cpu.x[21] = 64; /* FATTR_FH */
+    cpu.x[23] = 0;
+    attr[0] = 7, attr[12] = 0x100000035, *nsec = 456;
+    cpu.sp_el0 = cpu.sp = kernel + (DST + 1) * PAGE + 0x100;
+    uint32_t *req = (uint32_t *)(ram[DST + 1] + 0x170);
+    memset(req, 0, 88);
+    req[0] = 64, req[2] = 16, req[19] = 501, req[20] = 20;
+    machine.stop_pc = cpu.pc + 0xe4;
+    machine.stop_pc2 = cpu.pc + 0x18;
+    assert(hv_run(&cpu) == HV_EXIT_HALT && cpu.pc == (ok ? machine.stop_pc : machine.stop_pc2));
+    assert(attr[0] == (ok ? 0x1007 : 7) && cpu.x[23] == (unsigned)ok);
+    assert(req[0] == (ok ? HV_FATTR_BIRTHTIME | 64 : 64) && req[0] == cpu.x[21]);
+    assert(req[1] == (ok ? 53 : 0) && req[18] == (unsigned)ok && req[21] == (ok ? 456 : 0));
+    assert(req[2] == 16 && req[19] == 501 && req[20] == 20);
+    machine.stop_pc = machine.stop_pc2 = ~0ull;
+    machine.shared_birthtime = NULL;
+}
+
 /* The interval macOS's display timers step by: the one asked for, not the aligned one, which can be left at 0. */
 static uint64_t timer_interval(int on, uint32_t last) {
     static const uint32_t next[] = {0xf9406e96, 0xeb1502e8, 0x540009a4, 0xeb16011f, 0x5400096c, 0xf9407688, 0xd342fd08,
@@ -419,6 +498,12 @@ int main(void) {
         assert(last_refresh(1, 9990, 0, SELECT) == 0 && told_refresh == 0);
     }
     assert(hv_knob_set(&machine, "HV_SUPERBLOCKS", 0));
+    check_shared_date(1, 1, 1, NORMAL);
+    check_shared_date(1, 0, 1, NORMAL);
+    check_shared_date(1, 1, 0, NORMAL);
+    check_shared_date(1, 1, 1, REMAP);
+    assert(hv_knob_set(&machine, "HV_SUPERBLOCKS", 1));
+    check_shared_date(0, 1, 1, NORMAL);
     hv_machine_free(&machine);
     puts("native calls: ok");
     return 0;

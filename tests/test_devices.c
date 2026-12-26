@@ -674,6 +674,12 @@ static void test_virtio_fs(const char *dir) {
     check("export waits for open file", stat(source, &identity) == 0 &&
           hv_virtio_fs_file_open(f, identity.st_dev, identity.st_ino) == 1, 1);
     check("same inode on a different volume", hv_virtio_fs_file_open(f, identity.st_dev + 1, identity.st_ino), 0);
+    uint64_t stamp[2] = {0};
+    check("shared creation date", m.shared_birthtime &&
+          m.shared_birthtime(m.shared_files, hello, identity.st_ino, stamp) &&
+          stamp[0] == (uint64_t)identity.st_birthtimespec.tv_sec &&
+          stamp[1] == (uint64_t)identity.st_birthtimespec.tv_nsec, 1);
+    check("mismatched inode has no creation date", m.shared_birthtime(m.shared_files, hello, identity.st_ino + 1, stamp), 0);
     uint64_t rd[5] = {fh, 0, 4096};
     char text[64] = {0};
     check("READ", (uint32_t)fs_call(15, hello, rd, 40, text, sizeof text, &n), 0);
@@ -781,6 +787,13 @@ static void test_virtio_fs(const char *dir) {
     check("the same node again", fs_lookup(1, "Card", &err, NULL), top);
     check("its listing is the card's", fs_lists(top, "card.txt"), 1);
     uint64_t cardfile = fs_lookup(top, "card.txt", &err, NULL);
+    struct stat picture = {0};
+    char photo[1200];
+    snprintf(photo, sizeof photo, "%s/card.txt", card);
+    check("added folder creation date", !stat(photo, &picture) &&
+          m.shared_birthtime(m.shared_files, cardfile, picture.st_ino, stamp) &&
+          stamp[0] == (uint64_t)picture.st_birthtimespec.tv_sec &&
+          stamp[1] == (uint64_t)picture.st_birthtimespec.tv_nsec, 1);
     fh = fs_open(cardfile, 0, &err);
     rd[0] = fh;
     memset(text, 0, sizeof text);
@@ -813,6 +826,22 @@ static void test_virtio_fs(const char *dir) {
     check("put back with an added folder", (uint32_t)hv_virtio_fs_set_state(f, saved, len), 0);
     free(saved);
     check("its node still reads the card", fs_lists(top, "card.txt"), 1);
+    check("no stale date after restoring", m.shared_birthtime(m.shared_files, cardfile, picture.st_ino, stamp), 0);
+    uint64_t attr[13] = {0};
+    check("GETATTR refreshes the creation date", !fs_call(3, cardfile, NULL, 0, attr, sizeof attr, &n) &&
+          n == sizeof attr && attr[2] == picture.st_ino && attr[7] == (uint64_t)picture.st_ctimespec.tv_sec &&
+          m.shared_birthtime(m.shared_files, cardfile, picture.st_ino, stamp) &&
+          stamp[0] == (uint64_t)picture.st_birthtimespec.tv_sec, 1);
+    uint32_t setdate[22] = {HV_FATTR_BIRTHTIME, 1620277689, [21] = 123456789};
+    check("set creation date on added folder's file", !fs_call(4, cardfile, setdate, sizeof setdate, attr, sizeof attr, &n) &&
+          m.shared_birthtime(m.shared_files, cardfile, picture.st_ino, stamp) &&
+          stamp[0] == setdate[1] && stamp[1] == setdate[21], 1);
+    setdate[1]++, setdate[21] = 1000000000;
+    check("invalid creation date rejected", fs_call(4, cardfile, setdate, sizeof setdate, attr, sizeof attr, &n) == -22, 1);
+    check("host kept creation and modification dates", !stat(photo, &identity) &&
+          identity.st_birthtimespec.tv_sec == 1620277689 && identity.st_birthtimespec.tv_nsec == 123456789 &&
+          identity.st_mtimespec.tv_sec == picture.st_mtimespec.tv_sec &&
+          identity.st_mtimespec.tv_nsec == picture.st_mtimespec.tv_nsec, 1);
 
     /* Shared again (the iPad does so each time Details opens): the same folder changes nothing; another folder at the
        same path (a drive connected anew) replaces it, and the old node is stale. */

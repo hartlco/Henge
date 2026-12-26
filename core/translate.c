@@ -2622,6 +2622,25 @@ int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t a
     return -1;
 }
 
+/* AppleVirtIOFS VNOPGetAttr on Sequoia. Match the entire dispatch on
+   va_active through the file ID load/store. x19 is the locked FSNode,
+   x21 the vnode_attr. Unknown drivers keep their original behaviour. */
+static const uint32_t fs_getattr[] = {
+    LDR_X(8, 21, 8),
+    0x37500368, 0x370003e8, 0x37080488, 0x37100528, 0x371805c8,
+    0x37200668, 0x37280708, 0x374807a8, 0x37380848, 0x374008e8,
+    0x37680988, 0x37700a68, 0x37780b48, 0x368800c8,
+    LDR_X(8, 19, 0x60), STR_X(8, 21, 0xb0),
+};
+
+/* VNOPSetAttr's remaining va_active tests, count check and group-ID
+   conversion. At this point the request on the stack is initialized. */
+static const uint32_t fs_setattr[] = {
+    0x37400108, 0x37200208, 0x37680388, 0x377004a8, 0x377805a8,
+    0x35000697, 0x52800014, 0x14000048, 0x110006f7, 0x321e02b5,
+    0xb9404ac9, 0xb90073f5, 0xb900c3e9, 0xf94002c9, 0xb2780129, 0xf90002c9
+};
+
 /* Two places in macOS's QuartzCore where WindowServer loses track of when the display refreshes next. Both are the same
    in 15.6.1 (24G90) and 15.8.3 (24H241).
 
@@ -2734,6 +2753,15 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         e->cur_i = i;
         e->u_prev = e->u_live, e->u_live = 0;
         uint32_t n0 = e->n;
+        if (__builtin_expect(code[i] == fs_getattr[0] || code[i] == fs_setattr[0], 0) &&
+            (b->flags & HV_BLOCK_EL1) && m->shared_birthtime) {
+            int get = code[i] == fs_getattr[0];
+            size_t len = get ? sizeof fs_getattr : sizeof fs_setattr;
+            if (avail - i >= len / 4 && !memcmp(code + i, get ? fs_getattr : fs_setattr, len)) {
+                if (i) break; /* start a fresh block so no register caching crosses the helper */
+                put_helper(e, pc, (uint32_t)(b->pa >> HV_TLB_PAGE_BITS), get ? HV_OP_FS_GETATTR : HV_OP_FS_SETATTR);
+            }
+        }
         if (__builtin_expect(code[i] == TIMER_ALIGNED || code[i] == SHOWN_TIME || (!i && code[i] == SHOWN_AGO), 0)) {
             const uint32_t *fixed = fix_display_timer(b, code, i, max, avail);
             if (fixed) { /* start over: what was planned and written may depend on the load */

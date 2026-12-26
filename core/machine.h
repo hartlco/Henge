@@ -7,6 +7,10 @@
 #include "cpu.h"
 #include "jit_region.h"
 
+/* Henge's Mac FUSE_SETATTR extension. In the three reserved 32-bit words:
+   creation seconds (low, high), nanoseconds. */
+#define HV_FATTR_BIRTHTIME (1u << 31)
+
 /* Guest physical memory: RAM regions backed by host memory, and MMIO regions
    handled by device callbacks. The fast path only ever sees RAM. */
 typedef struct HvRam {
@@ -399,6 +403,9 @@ typedef struct HvMachine {
     /* Timer-only tick (no device lock or device polling): called immediately on timer MSR writes. */
     uint64_t (*timer_tick)(struct HvMachine *m, HvCpu *cpu);
     void *tick_opaque;
+    /* AppleVirtIOFS's FUSE replies have no creation-time field. */
+    struct HvVfsTable *shared_files;
+    int (*shared_birthtime)(struct HvVfsTable *, uint64_t node, uint64_t ino, uint64_t stamp[2]);
     /* GIC CPU interface system registers (ICC_*_EL1), reg = op0:op1:CRn:CRm:op2. */
     uint64_t (*icc_read)(struct HvMachine *m, HvCpu *cpu, uint32_t reg);
     void (*icc_write)(struct HvMachine *m, HvCpu *cpu, uint32_t reg, uint64_t v);

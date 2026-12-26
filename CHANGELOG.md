@@ -6,6 +6,14 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### Shared folders
+- On supported macOS Sequoia guests, **My Shared Files** now reports the
+  original file creation date, including for folders added through
+  **Share a Folder from Files**. Mac apps can also set a creation date
+  on writable copies. Photos retain their embedded capture dates.
+- Removed the separate photo import command from build 273. Use the same
+  shared folder for photos as for other files.
+
 ### Omarchy
 - Omarchy updates require 10 GiB free. On the next start, henge-ngx expands
   the original 8 GiB disk to 64 GiB in place, even when full. The disk stays

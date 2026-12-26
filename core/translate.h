@@ -30,6 +30,8 @@ enum {
     HV_OP_VIMAGE_PROFILE, /* observation only, always resume at this instruction */
     HV_OP_VIMAGE_FORMAT,
     HV_OP_VIMAGE_INFO,
+    HV_OP_FS_GETATTR,  /* supply creation time before the driver's usual attribute reads */
+    HV_OP_FS_SETATTR,  /* carry an explicitly requested creation time in SETATTR */
 };
 
 #define HV_MAX_BLOCK_INSNS 128

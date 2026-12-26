@@ -104,13 +104,13 @@ static int user_range(uint64_t va, uint64_t n) {
 
 static int entry_mapped(HvCpu *cpu, uint64_t pc, uint32_t page) {
     HvWalk w;
-    hv_mmu_walk(cpu, pc, HV_ACC_EXEC, 0, &w);
+    hv_mmu_walk(cpu, pc, HV_ACC_EXEC, cpu->el, &w);
     return !w.fsc && !w.w && w.attr == 0xff && (w.pa >> HV_TLB_PAGE_BITS) == page;
 }
 
 static int resolve(HvCpu *cpu, Span *span, HvAccess acc) {
     HvWalk w;
-    hv_mmu_walk(cpu, span->va, acc, 0, &w);
+    hv_mmu_walk(cpu, span->va, acc, cpu->el, &w);
     if (w.fsc || w.attr != 0xff || !hv_phys_ptr(cpu->m, w.pa, span->n)) return 0;
     if (acc == HV_ACC_WRITE) {
         HvRam *r = hv_ram_lookup(cpu->m, w.pa);
@@ -119,6 +119,85 @@ static int resolve(HvCpu *cpu, Span *span, HvAccess acc) {
     }
     span->pa = w.pa;
     return 1;
+}
+
+/* An aligned kernel word can't straddle a page. Only keep its host
+   pointer inside the walk barrier, never across the device lock. */
+static uint64_t *fs_word(HvCpu *cpu, uint64_t addr, HvAccess acc, uint64_t *pa) {
+    Span s = {.va = addr, .n = 8};
+    if ((addr & 7) || addr >> 48 != 0xffff || !resolve(cpu, &s, acc)) return NULL;
+    if (pa) *pa = s.pa;
+    return hv_phys_ptr(cpu->m, s.pa, 8);
+}
+
+enum { VA_CREATE_TIME = 1u << 12 }; /* VNODE_ATTR_va_create_time */
+
+/* FSNode.nodeid and its cached fuse_attr.ino identify one file on this
+   VM's share. Recheck both and the request after dropping the walk barrier. */
+static uint64_t shared_request(HvCpu *cpu, uint64_t *ino) {
+    uint64_t *active = fs_word(cpu, cpu->x[21] + 8, HV_ACC_READ, NULL);
+    if (!active || !(*active & VA_CREATE_TIME)) return 0;
+    uint64_t *id = fs_word(cpu, cpu->x[19] + 8, HV_ACC_READ, NULL);
+    uint64_t *fileid = fs_word(cpu, cpu->x[19] + 0x60, HV_ACC_READ, NULL);
+    if (!id || !fileid) return 0;
+    *ino = *fileid;
+    return *id;
+}
+
+void hv_shared_getattr(HvCpu *cpu, uint64_t pc, uint32_t physical_page) {
+    HvMachine *m = cpu->m;
+    if (cpu->el != 1 || !m->shared_birthtime) return;
+    uint64_t attr = cpu->x[21], ino, stamp[2];
+    hv_mmu_bulk_begin(cpu);
+    uint64_t id = shared_request(cpu, &ino);
+    hv_mmu_bulk_end(cpu);
+    if (!id || !m->shared_birthtime(m->shared_files, id, ino, stamp)) return;
+
+    hv_mmu_bulk_begin(cpu);
+    uint64_t pa[3], again;
+    uint64_t *supported = fs_word(cpu, attr, HV_ACC_WRITE, &pa[0]);
+    uint64_t *sec = fs_word(cpu, attr + 0x60, HV_ACC_WRITE, &pa[1]);
+    uint64_t *nsec = fs_word(cpu, attr + 0x68, HV_ACC_WRITE, &pa[2]);
+    int ok = supported && sec && nsec && !(*supported & VA_CREATE_TIME) && entry_mapped(cpu, pc, physical_page) &&
+             shared_request(cpu, &again) == id && again == ino;
+    if (ok) {
+        *sec = stamp[0];
+        *nsec = stamp[1];
+        *supported |= VA_CREATE_TIME;
+    }
+    hv_mmu_bulk_end(cpu);
+    if (ok) for (int i = 0; i < 3; i++) hv_dma_written(m, pa[i], 8);
+}
+
+/* VNOPSetAttr has already tested writability. x22 is the vnode_attr,
+   w21 the FUSE valid bits, w23 the number of attributes being changed.
+   The driver still issues its own request and returns its normal error. */
+void hv_shared_setattr(HvCpu *cpu, uint64_t pc, uint32_t physical_page) {
+    if (cpu->el != 1 || !cpu->m->shared_birthtime || !(cpu->x[8] & VA_CREATE_TIME)) return;
+    uint64_t attr = cpu->x[22], req = cpu->sp + 0x70;
+    hv_mmu_bulk_begin(cpu);
+    uint64_t pa[4];
+    uint64_t *active = fs_word(cpu, attr + 8, HV_ACC_READ, NULL);
+    uint64_t *sec = fs_word(cpu, attr + 0x60, HV_ACC_READ, NULL);
+    uint64_t *nsec = fs_word(cpu, attr + 0x68, HV_ACC_READ, NULL);
+    uint64_t *supported = fs_word(cpu, attr, HV_ACC_WRITE, &pa[0]);
+    uint64_t *flags = fs_word(cpu, req, HV_ACC_WRITE, &pa[1]);
+    uint64_t *uid = fs_word(cpu, req + 72, HV_ACC_WRITE, &pa[2]);
+    uint64_t *gid = fs_word(cpu, req + 80, HV_ACC_WRITE, &pa[3]);
+    int ok = active && *active == cpu->x[8] && sec && nsec && *nsec < 1000000000 &&
+             supported && flags && *flags == cpu->x[21] && uid && !(uint32_t)*uid && gid && !(*gid >> 32) &&
+             entry_mapped(cpu, pc, physical_page);
+    if (ok) {
+        uint64_t time = *sec, ns = *nsec;
+        cpu->x[21] |= HV_FATTR_BIRTHTIME;
+        *flags = cpu->x[21] | (time << 32);
+        *uid |= time >> 32;
+        *gid |= ns << 32;
+        *supported |= VA_CREATE_TIME;
+        cpu->x[23]++;
+    }
+    hv_mmu_bulk_end(cpu);
+    if (ok) for (int i = 0; i < 4; i++) hv_dma_written(cpu->m, pa[i], 8);
 }
 
 static int append(HvCpu *cpu, Plan *p, uint64_t va, size_t len, HvAccess acc) {

@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/attr.h>
 #include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -105,6 +106,8 @@ _Static_assert(sizeof(AttrOut) == 104, "fuse_attr_out");
 _Static_assert(sizeof(OpenOut) == 16, "fuse_open_out");
 _Static_assert(sizeof(ReadIn) == 40, "fuse_read_in");
 _Static_assert(sizeof(SetattrIn) == 88, "fuse_setattr_in");
+_Static_assert(offsetof(SetattrIn, padding) == 4 && offsetof(SetattrIn, unused4) == 72 &&
+               offsetof(SetattrIn, unused5) == 84, "Mac creation time in reserved SETATTR words");
 _Static_assert(sizeof(StatfsOut) == 80, "fuse_kstatfs");
 _Static_assert(sizeof(InitOut) == 64, "fuse_init_out");
 _Static_assert(sizeof(Dirent) == 24, "fuse_dirent");
@@ -143,6 +146,8 @@ static uint64_t now_ns(void) {
 typedef struct Node {
     uint64_t id, parent, nlookup;
     uint64_t dev, ino;
+    uint64_t guest_ino;
+    struct timespec birth;
     uint32_t kids;           /* nodes that have this one as their parent: it stays while they do */
     uint32_t extra;          /* an added folder's serial: this node is that folder, at the top of the share */
     char *name;              /* in the parent; NULL for the root */
@@ -468,7 +473,24 @@ static uint64_t guest_ino(struct HvVfsTable *t, uint64_t dev, uint64_t ino) {
     return ino ^ ((h >> 48 | 1) << 48);
 }
 
-static void fill_attr(struct HvVfsTable *t, Attr *a, const struct stat *st) {
+/* FUSE 7.36 has only atime, mtime and ctime (inode change, not creation).
+   Keep birthtime from the same stat as the driver's cached fuse_attr. No
+   path lookup or file access on the CPU thread. Node IDs aren't reused.
+   Like the timestamps in the reply this is refreshed by GETATTR, including
+   after a restore. The source filesystem is authoritative. */
+static int shared_birthtime(struct HvVfsTable *t, uint64_t id, uint64_t ino, uint64_t stamp[2]) {
+    pthread_mutex_lock(&t->mu);
+    Node *n = node_get(t, id);
+    int found = n && n->guest_ino == ino && (n->birth.tv_sec || n->birth.tv_nsec);
+    if (found) {
+        stamp[0] = n->birth.tv_sec;
+        stamp[1] = n->birth.tv_nsec;
+    }
+    pthread_mutex_unlock(&t->mu);
+    return found;
+}
+
+static void fill_attr(struct HvVfsTable *t, uint64_t id, Attr *a, const struct stat *st) {
     memset(a, 0, sizeof *a);
     a->ino = guest_ino(t, (uint64_t)st->st_dev, st->st_ino);
     a->size = (uint64_t)st->st_size;
@@ -482,6 +504,15 @@ static void fill_attr(struct HvVfsTable *t, Attr *a, const struct stat *st) {
     a->gid = t->linux_guest ? 1000 : st->st_gid;
     a->rdev = (uint32_t)st->st_rdev;
     a->blksize = (uint32_t)st->st_blksize;
+    if (!t->linux_guest) {
+        pthread_mutex_lock(&t->mu);
+        Node *n = node_get(t, id);
+        if (n) {
+            n->guest_ino = a->ino;
+            n->birth = st->st_birthtimespec;
+        }
+        pthread_mutex_unlock(&t->mu);
+    }
 }
 
 /* How long the guest may trust a name or attributes before asking again: short, as the device side can change the
@@ -492,7 +523,7 @@ static void fill_entry(struct HvVfsTable *t, EntryOut *e, uint64_t id, const str
     memset(e, 0, sizeof *e);
     e->nodeid = id;
     e->entry_valid = e->attr_valid = VALID_SEC;
-    fill_attr(t, &e->attr, st);
+    fill_attr(t, id, &e->attr, st);
 }
 
 static uint64_t handle_add(struct HvVfsTable *t, Handle *h) {
@@ -839,7 +870,7 @@ static void do_getattr(struct HvVfsTable *t, Req *r) {
     handle_put(t, h);
     if (e) return (void)(r->error = lerr(-e));
     AttrOut ao = {.attr_valid = VALID_SEC};
-    fill_attr(t, &ao.attr, &st);
+    fill_attr(t, r->in.nodeid, &ao.attr, &st);
     reply(r, &ao, sizeof ao);
 }
 
@@ -861,6 +892,8 @@ static void do_setattr(struct HvVfsTable *t, Req *r) {
 static void setattr_with(struct HvVfsTable *t, Req *r, const SetattrIn *in, int base, const char *path, int fd) {
     SetattrIn s = *in;
     int e;
+    int birth = !t->linux_guest && (s.valid & HV_FATTR_BIRTHTIME);
+    if (birth && s.unused5 >= 1000000000) return (void)(r->error = -22);
     if (s.valid & FATTR_MODE) {
         if (fd >= 0 ? fchmod(fd, (mode_t)(s.mode & 07777)) : fchmodat(base, path, (mode_t)(s.mode & 07777), AT_SYMLINK_NOFOLLOW_ANY))
             return (void)(r->error = lerr(errno));
@@ -888,11 +921,21 @@ static void setattr_with(struct HvVfsTable *t, Req *r, const SetattrIn *in, int 
         if (fd >= 0 ? futimens(fd, ts) : utimensat(base, path, ts, AT_SYMLINK_NOFOLLOW_ANY))
             return (void)(r->error = lerr(errno));
     }
+    if (birth) {
+        /* Set creation last: moving mtime back can also move birthtime. */
+        struct attrlist attrs = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_CRTIME};
+        struct timespec ts = {(time_t)((uint64_t)s.unused4 << 32 | s.padding), s.unused5};
+        int k = fd >= 0 ? fd : openat(base, path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC);
+        if (k < 0) return (void)(r->error = lerr(errno));
+        e = fsetattrlist(k, &attrs, &ts, sizeof ts, 0) ? errno : 0;
+        if (k != fd) close(k);
+        if (e) return (void)(r->error = lerr(e));
+    }
     struct stat st;
     e = fd >= 0 ? (fstat(fd, &st) ? -errno : 0) : stat_node(t, r->in.nodeid, &st);
     if (e) return (void)(r->error = lerr(-e));
     AttrOut ao = {.attr_valid = VALID_SEC};
-    fill_attr(t, &ao.attr, &st);
+    fill_attr(t, r->in.nodeid, &ao.attr, &st);
     reply(r, &ao, sizeof ao);
 }
 
@@ -1713,6 +1756,10 @@ HvVirtioFs *hv_virtio_fs_create(HvMachine *m, struct HvPcie *bus, const char *fo
         return NULL;
     }
     hv_pcie_attach(bus, &v->pci);
+    if (!linux_guest) {
+        m->shared_files = t;
+        m->shared_birthtime = shared_birthtime;
+    }
     fprintf(stderr, "virtio-fs: sharing %s as '%s'%s\n", folder, tagbuf, t->nocache ? " (reads and writes skip the host's cache)" : "");
     return f;
 }
@@ -1721,6 +1768,11 @@ void hv_virtio_fs_destroy(HvVirtioFs *f) {
     if (!f) return;
     hv_virtio_fs_stop(f);
     struct HvVfsTable *t = f->t;
+    HvMachine *m = f->vio.m;
+    if (m && m->shared_files == t) {
+        m->shared_birthtime = NULL;
+        m->shared_files = NULL;
+    }
     if (t) {
         table_clear(t);
         free(t->nodes[ROOT_ID]);
